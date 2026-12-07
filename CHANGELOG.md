@@ -4,6 +4,28 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.8.0] — 2026-12-07
+
+### Added
+
+- **告警恢复事件（`resolve`）**：`match` 块内可声明 `resolve after <dur> { ... }` 或 `resolve after <dur> hysteresis <pct>%`。引擎按「规则 + 实体」维护告警生命周期，条件回落到恢复门槛且持续满足 `after` 后，在**同一条告警身份**上输出一条恢复记录，用于「告警结束/指标回落时再推一条通知」。不需要新增反向规则，因此不会翻倍规则与通知配置，也沿用现有降噪与限速。
+- **恢复记录契约字段**：恢复记录携带 `__wfu_status="resolved"`、`__wfu_episode_id`（16 hex）、`__wfu_episode_start_time`、`__wfu_episode_end_time`；普通告警记录保持原有字段集（缺省即 firing，旧消费侧无需改动）。`yield` 中可引用 `@__wfu_status` / `@__wfu_episode_*`。
+- **新指标 `alert.resolved_total` / `alert.episodes_dropped_total`**：恢复发射数，以及因容量上限被拒收的告警 episode 数（分片规则按规矩求和）。
+- **内联测试 DSL 支持生命周期断言**：`expect { hit[i].status == "firing"/"resolved"; }`；`close_trigger = eos/flush` 时对仍在打开的 episode 收尾。
+
+### Changed
+
+- **告警 episode 上限跨分片共享**：`limits.max_instances` 对告警生命周期 episode 的上限改为**跨分片总量**（此前每分片各占一份，总数可达 N 倍）。容量不足时拒收新 episode 并计入 `alert.episodes_dropped_total`，**不伪造**恢复事件（由消费侧看门狗兼容）。
+- **`resolve` 的恢复判定使用事件时间**：按首个不成立窗口起算，连续不成立达到 `after` 才恢复；窗口内再次命中会重置计时。无事件到达的窗口不创建实例，因此「实体停报」不会被判为恢复。
+
+### Breaking
+
+- **`wf_lang::plan::MatchPlan` 新增 `resolve: Option<ResolvePlan>`**，**`wf_cep::cep::CloseOutput` 新增 `resolved: Option<EpisodeResolution>`**，**`wf_engine::alert::OutputRecord` 新增 `lifecycle: AlertLifecycle`**（新公开类型 `AlertStatus` / `AlertLifecycle` / `EpisodeResolution`）。直接构造这些结构体字面量的下游需补对应空值（`resolve: None` / `resolved: None` / `lifecycle: Default::default()`）；空值语义与 2.7.x 完全一致，不写 `resolve` 的规则输出逐字节不变。
+
+### Notes
+
+- `resolve` 当前仅支持 `:fixed` 窗口的单 stage `match` 规则，且与 `on event<accu>`、`conv`、管道 stage 互斥；显式 `resolve { ... }` 步骤必须与 `on event` 结构镜像（仅比较符与阈值可不同）。
+
 ## [2.7.0] — 2026-11-15
 
 ### Added
