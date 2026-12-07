@@ -65,6 +65,9 @@ pub enum HitAssert {
     EntityType { value: String },
     /// `entity_id == STRING`
     EntityId { value: String },
+    /// `status == STRING` —— 告警生命周期状态（`"firing"` / `"resolved"`）。
+    /// 未写 `resolve` 的规则恒为 `"firing"`。
+    Status { value: String },
     /// `field(STRING) cmp_op expr`
     Field {
         name: String,

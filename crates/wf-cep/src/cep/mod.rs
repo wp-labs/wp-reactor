@@ -377,6 +377,10 @@ impl CepStateMachine {
         let watermark_nanos = self.watermark_nanos;
         let mut out = Vec::with_capacity(self.episodes.len());
         for (scope, ep) in self.episodes.drain() {
+            // 共享账本：收尾同样释放 episode 槽位（与 resolved 路径一致）。
+            if let Some(shared) = &self.shared {
+                shared.release_episode();
+            }
             out.push(CloseOutput {
                 rule_name: rule_name.clone(),
                 scope_key: InstanceKey::sliding(&scope).scope_key_values(),
@@ -438,12 +442,25 @@ impl CepStateMachine {
                 ep.false_since = None;
                 return None;
             }
-            // 新 episode：受 `max_instances` 约束（跨分片共享账本归 Phase 3）。
-            if let Some(max) = self.limits.as_ref().and_then(|l| l.max_instances)
-                && self.episodes.len() >= max
-            {
-                self.episodes_dropped += 1;
-                return None;
+            // 新 episode：`max_instances` 上限走**跳分片共享账本**（CAS 精确，
+            // 否则每 shard 各占 `max` → N 倍）；无分片时用本机 episode 数。
+            // 无上限时有共享账本也要镜像计数（保证 resolved/drain 时 release 平衡）。
+            match self.limits.as_ref().and_then(|l| l.max_instances) {
+                Some(max) => {
+                    let allowed = match &self.shared {
+                        Some(shared) => shared.try_reserve_episode(max),
+                        None => self.episodes.len() < max,
+                    };
+                    if !allowed {
+                        self.episodes_dropped += 1;
+                        return None;
+                    }
+                }
+                None => {
+                    if let Some(shared) = &self.shared {
+                        shared.add_episode();
+                    }
+                }
             }
             self.episodes.insert(
                 scope.clone(),
@@ -468,6 +485,9 @@ impl CepStateMachine {
         };
         if window_end.saturating_sub(false_since) >= after_nanos {
             self.episodes.remove(scope);
+            if let Some(shared) = &self.shared {
+                shared.release_episode();
+            }
             return Some(EpisodeResolution {
                 starts_at,
                 ends_at: last_firing_at,

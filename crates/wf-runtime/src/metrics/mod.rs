@@ -167,6 +167,8 @@ pub(crate) struct MetricsSnapshot {
     rule_cursor_gaps: BTreeMap<String, BTreeMap<String, u64>>,
     rule_stats_over_limit: BTreeMap<String, u64>,
     alert_emitted: BTreeMap<String, u64>,
+    alert_resolved: BTreeMap<String, u64>,
+    alert_episodes_dropped: BTreeMap<String, u64>,
     alert_emitted_detail: BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>>,
     alert_channel_send_failed: u64,
     alert_sink_dispatch_failed: u64,
@@ -491,6 +493,14 @@ pub struct RuntimeMetrics {
     rule_stats_over_limit_total: BTreeMap<String, AtomicU64>,
 
     alert_emitted_total: BTreeMap<String, AtomicU64>,
+    /// 告警生命周期恢复事件发射数（`__wfu_status="resolved"` 的记录）。
+    /// 是 `emitted_total` 的子集（resolved 也计入 emitted_total），单独导出便于
+    /// 观察恢复率；未写 `resolve` 的规则恒为 0。
+    alert_resolved_total: BTreeMap<String, AtomicU64>,
+    /// episode 因 `max_instances` / 内存淘汰被丢弃的累计数（按 shard 报 delta）。
+    /// 丢弃**不伪造 resolved**，消费侧 watchdog 兜底；此指标用于发现“告警永远
+    /// 不恢复”的容量缺口。
+    alert_episodes_dropped_total: BTreeMap<String, AtomicI64>,
     alert_emitted_detail_shards: Vec<Mutex<AlertDetailByRule>>,
     alert_channel_send_failed_total: AtomicU64,
     alert_sink_dispatch_failed_total: AtomicU64,

@@ -1,6 +1,6 @@
 # 告警生命周期（firing / resolved）设计
 
-> **状态：Phase 1 ✅ / Phase 2a ✅ / Phase 2b ✅ / Phase 2c ✅（yield 元字段、flush 收尾）；尾项：专用指标与 wfgen oracle**
+> **状态：Phase 1 ✅ / Phase 2a ✅ / Phase 2b ✅ / Phase 2c ✅（yield 元字段、flush 收尾）/ 专用指标 ✅；尾项：wfgen oracle**
 >
 > | 阶段 | 范围 | 状态 |
 > |---|---|---|
@@ -8,7 +8,8 @@
 > | Phase 2a | `wf-cep`：episode 状态机、`fired_in_window`、`CloseOutput.resolved`、`close_bench_resolve` | ✅ |
 > | Phase 2b | `wf-engine` 契约字段/列 + `build_episode_id` + 行式 close；`wf-runtime` builder 接线 | ✅ |
 > | Phase 2c | `@__wfu_status`/`@__wfu_episode_*` 在 yield 中可引用；`drain_resolved_episodes` + flush 收尾；端到端用例 | ✅ |
-> | 尾项 | 专用 `alert_resolved_total` 指标；wfgen oracle（跨仓、需升 tag） | ⏳ |
+> | 指标 | `alert_resolved_total`（emitted 子集）+ `alert_episodes_dropped_total` | ✅ |
+> | 尾项 | wfgen oracle（跨仓、需升 tag）；firing 记录带 `episode_id` | ⏳ |
 >
 > 实现要点与偏差（相对正文）：
 > - `resolve` 仅支持裸 `on event { ... }` 形态；`seq`/`any` 后写 `resolve` 为**语法错误**。
@@ -328,7 +329,8 @@ close → **不会**判定为 false。
 | 场景 | 处理 |
 |---|---|
 | 热加载（`reload = Drop`，`wfl-design.md` §11.1） | reload 的 rule task 走 **drain + flush**，`drain_resolved_episodes` 对 open episodes 输出 resolved |
-| `max_instances` / `drop_oldest` 淘汰 | 淘汰 episode 时**不伪造 resolved**；计数 `alert_episodes_dropped_total`，由 watchdog 兜底 |
+| `max_instances` 超限（新 episode 拒收） | **不伪造 resolved**；计入 `alert_episodes_dropped_total`，由 watchdog 兜底 |
+| 内存 `drop_oldest`（实例级淘汰） | 实例被驱逐、episode 保留（体量 3×i64，受跳分片共享的 `max_instances` 约束），**不伪造 resolved**；实例级驱逐由 evictor 指标观察 |
 | 正常停机（`close_all(Flush)`） | 对 open episodes 输出 resolved（`drain_resolved_episodes`，与 flush 出的尾部告警同批） |
 | `max_throttle` 抑制 | 不改变 episode 状态（§7.5） |
 
@@ -423,14 +425,14 @@ yield alerts (
 | Parser | `wf-lang/src/wfl_parser/match_p/steps.rs` | `parse_ordered_block` 补 `opt(resolve_block)`；`OnEventBody` → `struct MatchBody` |
 | Plan | `wf-lang/src/plan.rs` | `MatchPlan.resolve: Option<ResolvePlan>`（`None` = 旧行为，零分支差异） |
 | Checker | `wf-lang/src/checker/rules/resolve.rs`（新增） | R1–R8；`hysteresis` 展开为显式 `StepPlan` |
-| 测试 DSL | `wf-lang/src/wfl_parser/tests/*` | `expect { hit[0].status == "resolved"; }` —— **未实现**：当前 inline DSL 只支持 score/origin/entity/yield 字段断言，生命周期靠引擎级 `resolve_e2e` 用例覆盖 |
+| 测试 DSL | `wf-lang/src/wfl_parser/contract/expect.rs`、`wf-engine/src/match_engine/contract.rs` | `expect { hit[i].status == "resolved"; }`（`HitAssert::Status`）；EOS/Flush 收尾 `drain_resolved_episodes` |
 | CEP 状态 | `wf-cep/src/cep/state.rs` | `Instance.fired_in_window: bool`；`CepStateMachine.episodes: EngineHashMap<ScopeKey, Episode>` |
 | CEP close | `wf-cep/src/cep/expiry.rs`、`close.rs`、`mod.rs` | 三态判定（§7.5）；`skip_close` 增加 episode 门控（§10.2.1）；`resolved: Option<EpisodeResolution { starts_at, ends_at }>`；`drain_resolved_episodes` |
 | 输出 | `wf-cep/src/cep/types.rs` | `CloseOutput.resolved`（`None` = 普通 close；`Some` = 同身份恢复事件） |
 | 告警 | `wf-engine/src/alert/types.rs`、`column_batch*.rs` | `AlertLifecycle { status, episode_id, episode_start, episode_end }`；4 列（`Const`/`Rows` 折叠纪律） |
 | 常量 | `wf-lang/src/wfu_meta.rs` | 4 个 `WFU_*` 常量 + `WfuMetaField` 变体 |
 | 运行时 | `wf-runtime/src/engine_task/rule_task/*` | flush / reload / evict 三处收尾（§7.8） |
-| 指标 | `wf-runtime/src/metrics.rs` | 暂未新增专用指标：resolved 计入 `emitted_total`；`alert_resolved_total` / `alert_episodes_dropped_total` 列入尾项 |
+| 指标 | `wf-runtime/src/metrics/*` | `alert.resolved_total`（`emitted_total` 的子集，按 rule）+ `alert.episodes_dropped_total`（按 rule，shard delta） |
 | 对拍 | `wfgen/src/oracle/mod.rs` | 真值模拟器同步 episode 状态机 |
 
 ---
@@ -508,9 +510,10 @@ episodes: EngineHashMap<ScopeKey, Episode>,   // 不是 HashMap<Vec<Value>, _>
 | 10 万 | ~15 MB |
 | 100 万 | ~150 MB ← 危险区 |
 
-必须接入现有资源治理：计入 `SharedLimits` 的 `max_instances` 账本、参与
-`drop_oldest`、支持 `disk_provider`（redb）落盘；淘汰时**不伪造 resolved**，
-计 `alert_episodes_dropped_total`。
+必须接入现有资源治理：**已接入** `SharedLimits` 的 episode 共享账本
+（`try_reserve_episode` / `release_episode`，跳分片 CAS 精确，恢复/收尾释放）；
+`drop_oldest`（episode 级）与 `disk_provider`（redb）落盘仍未接入；拒收时
+**不伪造 resolved**，计 `alert_episodes_dropped_total`。
 
 #### 4. 禁止 `resolve` + `on event<accu>`
 
@@ -552,7 +555,8 @@ release 构建，10 万活跃 episode，固定 1m 桶，安静桶收口耗时：
 3. perf-diag 墙梯（`recv/decode/floor/rules/emit`）：新增启用 `resolve` 的用例，
    确认 `rules` 档只涨 close 评估、`emit` 档只涨新增列。
 4. `wf-examples/performance/memory_stability`：高基数 key + `resolve`，确认
-   `max_instances` 正确约束、`alert_episodes_dropped_total` 有读数。
+   `max_instances`（跳分片共享 episode 账本）正确约束、`alert_episodes_dropped_total` 有读数。
+   （跨分片账本已有单测：`resolve_lifecycle::episode_budget_is_shared_across_shards`。）
 5. 确定性：`wfgen` oracle 加 episode 状态机后，**未启用 `resolve` 的规则输出逐字节一致**。
 
 ---
@@ -617,6 +621,8 @@ Alertmanager 的"resolved 重发 5 分钟"不必照搬（消费侧状态是持�
 - [ ] `wfgen` oracle：未启用规则的 30M 级输出逐字节一致（需先发 `wf-reactor` tag）
 - [ ] memory_stability：百万级 key + `resolve` 不突破 `max_instances`
 - [x] 契约文档更新：`close` vs `resolved` 语义对照、4 个新字段、`@status`
+- [x] 指标：`alert.resolved_total` / `alert.episodes_dropped_total` 有读数，且随 flush 增量上报
+- [x] inline 测试 DSL：`hit[i].status == "firing"/"resolved"` 断言 + EOS/Flush drain
 - [ ] 消费侧对齐：按 `episode_id` 幂等、`send_resolved` 开关、watchdog 兜底
 
 ---

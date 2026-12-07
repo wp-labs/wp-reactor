@@ -603,3 +603,79 @@ test joined_where for enriched {
         result.failures
     );
 }
+
+// ---------------------------------------------------------------------------
+// 生命周期（resolve）inline 契约：`hit[i].status` 断言 + EOS 收尾 drain
+// ---------------------------------------------------------------------------
+
+#[test]
+fn contract_asserts_lifecycle_status_firing_then_resolved() {
+    // 1m fixed 桶：fire count>=2，resolve count<=1、after 1m。
+    // 桶 0 两行 → firing；tick 收口后桶 1 一行（不命中）→ tick 收口 → resolved。
+    let source = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 2; }
+        resolve after 1m { e | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield security_alerts (sip = e.sip, fail_count = 2)
+}
+
+test lifecycle for cpu_level {
+    input {
+        row(e, sip = "10.0.0.1");
+        row(e, sip = "10.0.0.1");
+        tick(1m);
+        row(e, sip = "10.0.0.1");
+        tick(1m);
+    }
+    expect {
+        hits == 2;
+        hit[0].status == "firing";
+        hit[1].status == "resolved";
+    }
+}
+"#;
+    let result = run_contract_from_source(source);
+    assert!(result.passed, "failures: {:?}", result.failures);
+    assert_eq!(result.output_count, 2);
+}
+
+#[test]
+fn contract_status_assertion_detects_mismatch() {
+    // 对照：把 resolved 断言成 firing 必须失败（证明断言真的生效）。
+    let source = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 2; }
+        resolve after 1m { e | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield security_alerts (sip = e.sip, fail_count = 2)
+}
+
+test lifecycle_bad for cpu_level {
+    input {
+        row(e, sip = "10.0.0.1");
+        row(e, sip = "10.0.0.1");
+        tick(1m);
+        row(e, sip = "10.0.0.1");
+        tick(1m);
+    }
+    expect {
+        hits == 2;
+        hit[1].status == "firing";
+    }
+}
+"#;
+    let result = run_contract_from_source(source);
+    assert!(!result.passed, "status 断言不一致必须失败");
+    assert!(
+        result.failures.iter().any(|f| f.contains("hit[1].status")),
+        "failures: {:?}",
+        result.failures
+    );
+}

@@ -191,6 +191,7 @@ impl RuleTask {
             append_sample_remaining: AtomicU32::new(EMIT_METRIC_SAMPLE_INTERVAL),
             last_reported_instances: AtomicI64::new(0),
             last_reported_rejections: AtomicI64::new(0),
+            last_reported_episodes_dropped: AtomicI64::new(0),
             last_reported_memory: AtomicI64::new(0),
             pending_alerts: std::sync::Mutex::new(PendingAlertColumns::new(lifecycle_columns)),
             pipe_state: std::sync::Mutex::new(PipeState::Uninit),
@@ -1071,6 +1072,19 @@ impl RuleTask {
             let rej_delta = (cur_rej - last_rej).max(0);
             if rej_delta > 0 {
                 metrics.adjust_rule_instances_rejected(rule_name, rej_delta);
+            }
+            // episode 丢弃（`max_instances` / 内存淘汰）——不伪造 resolved，
+            // 只让容量缺口可观测（告警“永不恢复”的信号）。
+            let cur_ep = match &self.machine {
+                Some(machine) => machine.episodes_dropped() as i64,
+                None => self.last_reported_episodes_dropped.load(Ordering::Relaxed),
+            };
+            let last_ep = self
+                .last_reported_episodes_dropped
+                .swap(cur_ep, Ordering::Relaxed);
+            let ep_delta = (cur_ep - last_ep).max(0);
+            if ep_delta > 0 {
+                metrics.adjust_alert_episodes_dropped(rule_name, ep_delta);
             }
         }
     }

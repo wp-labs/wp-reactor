@@ -134,6 +134,9 @@ impl RuleTask {
             // Exact total is cheap (one relaxed atomic); the allocation-heavy
             // detail map + e2e histogram are sampled 1-in-N (batch).
             metrics.inc_alert_emitted_total(&record.rule_name);
+            if record.lifecycle.status == AlertStatus::Resolved {
+                metrics.inc_alert_resolved_total(&record.rule_name);
+            }
             let now_nanos = self.cached_wall_nanos.load(Ordering::Relaxed);
             let sample = self.emit_sample_remaining.load(Ordering::Relaxed);
             if sample == 0 {
@@ -241,6 +244,9 @@ impl RuleTask {
             let now_nanos = self.cached_wall_nanos.load(Ordering::Relaxed);
             for record in &records {
                 metrics.inc_alert_emitted_total(&record.rule_name);
+                if record.lifecycle.status == AlertStatus::Resolved {
+                    metrics.inc_alert_resolved_total(&record.rule_name);
+                }
                 let sample = self.emit_sample_remaining.load(Ordering::Relaxed);
                 if sample == 0 {
                     self.emit_sample_remaining

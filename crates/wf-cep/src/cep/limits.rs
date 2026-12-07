@@ -24,6 +24,13 @@ pub struct SharedLimits {
     emit_window_start: AtomicI64,
     /// Delta-mirror of live instances across all shards (for `max_instances`).
     instance_count: AtomicUsize,
+    /// Live alert episodes across all shards (lifecycle `resolve`)。
+    ///
+    /// episode 可能比实例活得更久（每个 episode 只需首个命中桶的实例创建、
+    /// 实例随后到期移除，episode 保留直到恢复），所以不能直接用
+    /// `instance_count` 约束它。分片下只有共享账本才能让 `max_instances` 的
+    /// episode 上限成为**跨分片总量**（否则每 shard 各占 `max` → N 倍）。
+    episode_count: AtomicUsize,
     /// Delta-mirror of estimated memory across all shards (for `max_memory_bytes`).
     estimated_memory_bytes: AtomicUsize,
     /// `FailRule` is a rule-wide latch: any shard failing fails the rule.
@@ -117,6 +124,39 @@ impl SharedLimits {
         self.instance_count.load(Ordering::Relaxed)
     }
 
+    /// Try to open one episode slot. Exact CAS: fails once at the cross-shard cap.
+    pub fn try_reserve_episode(&self, max: usize) -> bool {
+        loop {
+            let cur = self.episode_count.load(Ordering::Acquire);
+            if cur >= max {
+                return false;
+            }
+            if self
+                .episode_count
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    /// Mirror one newly opened episode when there is no `max_instances` cap
+    /// (keeps the shared count in sync with reality so release stays balanced).
+    pub fn add_episode(&self) {
+        self.episode_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Close one episode (resolved / drained).
+    pub fn release_episode(&self) {
+        self.episode_count.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Live episodes across all shards.
+    pub fn episode_count(&self) -> usize {
+        self.episode_count.load(Ordering::Relaxed)
+    }
+
     /// Add an instance's base estimated bytes to the shared budget.
     pub fn add_memory(&self, bytes: usize) {
         self.estimated_memory_bytes
@@ -197,6 +237,27 @@ mod tests {
         assert!(!shared.try_reserve_instance(2));
         shared.release_instance();
         assert!(shared.try_reserve_instance(2));
+    }
+
+    #[test]
+    fn shared_episode_budget_is_exact_at_cap_and_tracked() {
+        let shared = SharedLimits::new();
+        assert!(shared.try_reserve_episode(2));
+        assert!(shared.try_reserve_episode(2));
+        assert_eq!(shared.episode_count(), 2);
+        assert!(!shared.try_reserve_episode(2), "跨分片总量到顶即拒收");
+        // 恢复一个 episode → 释放槽位，后续可再开。
+        shared.release_episode();
+        assert_eq!(shared.episode_count(), 1);
+        assert!(shared.try_reserve_episode(2));
+
+        // 无上限时用 add/release 镜像实际数量（保证 release 平衡）。
+        let uncapped = SharedLimits::new();
+        uncapped.add_episode();
+        uncapped.add_episode();
+        assert_eq!(uncapped.episode_count(), 2);
+        uncapped.release_episode();
+        assert_eq!(uncapped.episode_count(), 1);
     }
 
     #[test]

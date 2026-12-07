@@ -252,6 +252,17 @@ fn execute_test_run(
         }
     }
 
+    // 生命周期收尾：open episode 以 resolved 吐出（与运行时 flush 语义一致，
+    // 供 `expect { hit[i].status == "resolved" }` 断言）。`Timeout` 模拟水位推进
+    // 收口、不是 flush，不在此 drain。
+    if !matches!(close_trigger, Some(CloseTrigger::Timeout)) {
+        for close in sm.drain_resolved_episodes() {
+            if let Ok(Some(alert)) = executor.execute_close(&close) {
+                alerts.push(alert);
+            }
+        }
+    }
+
     alerts
 }
 
@@ -420,6 +431,15 @@ fn validate_hit_assert(
             ));
         }
         HitAssert::EntityId { .. } => {}
+        HitAssert::Status { value } => {
+            let actual = output.lifecycle.status.as_str();
+            if actual != value.as_str() {
+                failures.push(format!(
+                    "hit[{}].status: expected {:?}, got {:?}",
+                    index, value, actual
+                ));
+            }
+        }
         HitAssert::Field { name, cmp, value } => {
             // Field assertion on yield outputs (validates against the record's
             // evaluated `yield (...)` fields). Only Eq/Ne supported for now.

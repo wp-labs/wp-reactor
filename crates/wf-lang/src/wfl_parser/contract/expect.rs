@@ -91,10 +91,11 @@ fn hit_assert(input: &mut &str) -> ModalResult<HitAssert> {
         hit_assert_origin,
         hit_assert_entity_type,
         hit_assert_entity_id,
+        hit_assert_status,
         hit_assert_field,
     ))
     .context(StrContext::Expected(StrContextValue::Description(
-        "hit assertion (score|origin|entity_type|entity_id|field)",
+        "hit assertion (score|origin|entity_type|entity_id|status|field)",
     )))
     .parse_next(input)
 }
@@ -131,6 +132,14 @@ fn hit_assert_entity_id(input: &mut &str) -> ModalResult<HitAssert> {
     ws_skip.parse_next(input)?;
     let value = hit_assert_eq_string(input)?;
     Ok(HitAssert::EntityId { value })
+}
+
+/// `status == STRING`（告警生命周期：`"firing"` / `"resolved"`）
+fn hit_assert_status(input: &mut &str) -> ModalResult<HitAssert> {
+    kw("status").parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    let value = hit_assert_eq_string(input)?;
+    Ok(HitAssert::Status { value })
 }
 
 /// `== "STRING"` 尾部（调用方已消费关键字与空白）——
@@ -305,5 +314,36 @@ mod tests {
         expect_err("expect { hits >= 1 }"); // 缺 `;`
         expect_err("expect { hit[0].score == 1;"); // 缺 `}`
         expect_err("expect { hit[0].bogus == 1; }"); // 未知断言关键字
+    }
+
+    #[test]
+    fn expect_block_status_assertion() {
+        let stmts =
+            expect_of("expect { hit[0].status == \"firing\"; hit[1].status == \"resolved\"; }");
+        assert_eq!(stmts.len(), 2);
+        match &stmts[0] {
+            ExpectStmt::HitAssert { index, assert } => {
+                assert_eq!(*index, 0);
+                assert_eq!(
+                    *assert,
+                    HitAssert::Status {
+                        value: "firing".into()
+                    }
+                );
+            }
+            other => panic!("expected HitAssert, got {other:?}"),
+        }
+        match &stmts[1] {
+            ExpectStmt::HitAssert { index, assert } => {
+                assert_eq!(*index, 1);
+                assert_eq!(
+                    *assert,
+                    HitAssert::Status {
+                        value: "resolved".into()
+                    }
+                );
+            }
+            other => panic!("expected HitAssert, got {other:?}"),
+        }
     }
 }

@@ -212,6 +212,12 @@ impl MetricsSnapshot {
         for (rule, v) in &self.alert_emitted {
             out.push(metric("alert", "emitted_total", rule, *v));
         }
+        for (rule, v) in &self.alert_resolved {
+            out.push(metric("alert", "resolved_total", rule, *v));
+        }
+        for (rule, v) in &self.alert_episodes_dropped {
+            out.push(metric("alert", "episodes_dropped_total", rule, *v));
+        }
         // Sampled (1/64) per-machine/per-scope breakdown, exported under its
         // own name so it can never be mistaken for the authoritative total.
         for (rule, by_machine) in &self.alert_emitted_detail {

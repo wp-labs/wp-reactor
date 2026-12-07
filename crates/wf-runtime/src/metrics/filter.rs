@@ -34,6 +34,8 @@ pub(crate) enum MetricForm {
 /// `docs/useage/config/metrics.md`.
 pub(crate) const EXTERNAL_CONSUMER_METRICS: &[(&str, &str, MetricForm)] = &[
     ("alert", "emitted_total", MetricForm::Labelled),
+    ("alert", "resolved_total", MetricForm::Labelled),
+    ("alert", "episodes_dropped_total", MetricForm::Labelled),
     ("alert", "dispatch_total", MetricForm::Global),
     ("window", "append_total", MetricForm::Labelled),
     ("window", "acked_lag", MetricForm::Labelled),

@@ -88,8 +88,13 @@ fn bucket_ts(bucket: u64, offset_ns: i64) -> i64 {
 
 /// 向第 `bucket` 个桶注入 `n` 条事件（偏移 1..=n ns）。
 fn feed(sm: &mut CepStateMachine, bucket: u64, n: usize) {
+    feed_sip(sm, "10.0.0.1", bucket, n);
+}
+
+/// 向指定 `sip` 的第 `bucket` 个桶注入 `n` 条事件。
+fn feed_sip(sm: &mut CepStateMachine, sip: &str, bucket: u64, n: usize) {
     for i in 1..=n {
-        let _ = sm.advance_at("e", &ev("10.0.0.1"), bucket_ts(bucket, i as i64));
+        let _ = sm.advance_at("e", &ev(sip), bucket_ts(bucket, i as i64));
     }
 }
 
@@ -373,6 +378,69 @@ fn drain_uses_last_firing_bucket_end() {
     assert_eq!(close.last_event_nanos, bucket_ts(3, 0));
     assert_eq!(close.window_start_time_nanos, bucket_ts(0, 0));
     assert_eq!(close.window_end_time_nanos, bucket_ts(3, 0));
+}
+
+#[test]
+fn episode_budget_is_shared_across_shards() {
+    // 分片下 episode 上限必须是**跳分片总量**：实例槽位可能已释放（实例到期），
+    // 但 episode 仍存活，所以不能直接用实例计数约束。共享账本 CAS 精确。
+    use wf_lang::plan::{ExceedAction, LimitsPlan};
+
+    let limits = LimitsPlan {
+        max_memory_bytes: None,
+        max_instances: Some(1),
+        max_throttle: None,
+        on_exceed: ExceedAction::Throttle,
+        disk_provider: None,
+        max_disk_bytes: None,
+    };
+    let shared = crate::cep::SharedLimits::new();
+    let plan = plan_default(Duration::from_secs(120));
+    let mut a = CepStateMachine::with_limits_shared(
+        "r".into(),
+        plan.clone(),
+        None,
+        Some(limits.clone()),
+        shared.clone(),
+    );
+    let mut b =
+        CepStateMachine::with_limits_shared("r".into(), plan, None, Some(limits), shared.clone());
+
+    // shard a：桶 0 命中 → 开 episode，实例到期释放（实例槽位归零）。
+    feed_sip(&mut a, "10.0.0.1", 0, 3);
+    let _ = close_bucket(&mut a, 0);
+    assert_eq!(a.episode_count(), 1);
+    assert_eq!(shared.episode_count(), 1, "共享账本记录跨分片 episode");
+
+    // shard b：实例槽位空闲（a 的实例已移除）可录用，但 episode 已到顶 → 拒收。
+    feed_sip(&mut b, "10.0.0.2", 0, 3);
+    let _ = close_bucket(&mut b, 0);
+    assert_eq!(b.episode_count(), 0, "跨分片 episode 上限已满");
+    assert_eq!(b.episodes_dropped(), 1, "拒收计入本分片 delta");
+    assert_eq!(shared.episode_count(), 1);
+
+    // shard a 恢复：先收口桶 1（释放实例槽位，否则 max_instances=1 会拒掉桶 2 实例），
+    // 再收口桶 2。after=2m，桶 1 末只走了 1m → 不恢复。
+    feed_sip(&mut a, "10.0.0.1", 1, 1);
+    let no_resolve = close_bucket(&mut a, 1);
+    assert!(
+        no_resolve.iter().all(|o| o.resolved.is_none()),
+        "after 未到不恢复"
+    );
+    feed_sip(&mut a, "10.0.0.1", 2, 1);
+    let outs = close_bucket(&mut a, 2);
+    assert_eq!(
+        outs.iter().filter(|o| o.resolved.is_some()).count(),
+        1,
+        "after=2m、连续两个回落桶后恢复"
+    );
+    assert_eq!(shared.episode_count(), 0, "恢复释放共享槽位");
+
+    // shard b 再命中 → 现在可以开 episode。
+    feed_sip(&mut b, "10.0.0.2", 3, 3);
+    let _ = close_bucket(&mut b, 3);
+    assert_eq!(b.episode_count(), 1);
+    assert_eq!(shared.episode_count(), 1);
 }
 
 #[test]

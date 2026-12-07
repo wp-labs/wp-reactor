@@ -220,6 +220,8 @@ impl RuntimeMetrics {
             rule_cursor_gap_total: gap_map,
             rule_stats_over_limit_total: rule_map("rule", "stats_over_limit_total"),
             alert_emitted_total: rule_map_all("alert", "emitted_total"),
+            alert_resolved_total: rule_map("alert", "resolved_total"),
+            alert_episodes_dropped_total: rule_map_i64("alert", "episodes_dropped_total"),
             alert_emitted_detail_shards: (0..ALERT_DETAIL_SHARDS)
                 .map(|_| Mutex::new(BTreeMap::new()))
                 .collect(),
@@ -445,6 +447,20 @@ impl RuntimeMetrics {
         }
     }
 
+    /// 恢复事件发射数（`emitted_total` 的子集）。只对写 `resolve` 的规则非 0。
+    pub fn inc_alert_resolved_total(&self, rule: &str) {
+        if let Some(v) = self.alert_resolved_total.get(rule) {
+            v.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// episode 丢弃计数（`max_instances` / 内存淘汰），按 shard delta 累加。
+    pub fn adjust_alert_episodes_dropped(&self, rule: &str, delta: i64) {
+        if let Some(v) = self.alert_episodes_dropped_total.get(rule) {
+            v.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
     /// Per-machine/per-scope detail — allocation + sharded mutex per call.
     /// Callers on hot alert paths should sample this (see rule_task emit).
     pub fn inc_alert_emitted_detail(&self, rule: &str, machine_id: &str, scope_key: &str) {
@@ -642,6 +658,8 @@ impl RuntimeMetrics {
             rule_cursor_gaps: self.drain_gap_map(&self.rule_cursor_gap_total),
             rule_stats_over_limit: self.drain_map(&self.rule_stats_over_limit_total),
             alert_emitted: self.drain_map(&self.alert_emitted_total),
+            alert_resolved: self.drain_map(&self.alert_resolved_total),
+            alert_episodes_dropped: self.read_gauge_map(&self.alert_episodes_dropped_total),
             alert_emitted_detail: self.drain_emitted_detail(),
             alert_channel_send_failed: self.drain_counter(&self.alert_channel_send_failed_total),
             alert_sink_dispatch_failed: self.drain_counter(&self.alert_sink_dispatch_failed_total),
@@ -1024,5 +1042,47 @@ mod tests {
         assert_eq!(d["src"]["late"], 5);
         assert_eq!(d["src"]["other"], 1);
         assert!(m.drain_receiver_window_misses().is_empty());
+    }
+
+    #[test]
+    fn resolved_and_episodes_dropped_are_exported() {
+        // 生命周期尾项指标：resolved 计入 emitted_total 的同时单独可见；
+        // episodes_dropped 按 delta 累加、跨快照累积导出。
+        let m = RuntimeMetrics::new(&["r1".to_string()], &[], &[], BTreeMap::new());
+        m.inc_alert_emitted_total("r1");
+        m.inc_alert_resolved_total("r1");
+        m.adjust_alert_episodes_dropped("r1", 3);
+
+        let find = |records: &[MetricsRecord], stage: &str, name: &str| -> Option<String> {
+            records
+                .iter()
+                .find(|r| {
+                    r.field_value("stage") == Some(stage) && r.field_value("name") == Some(name)
+                })
+                .and_then(|r| r.field_value("value"))
+                .map(str::to_string)
+        };
+        let records = m.snapshot().to_records();
+        assert_eq!(
+            find(&records, "alert", "emitted_total").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            find(&records, "alert", "resolved_total").as_deref(),
+            Some("1"),
+            "resolved 是 emitted 的子集，两者都导出"
+        );
+        assert_eq!(
+            find(&records, "alert", "episodes_dropped_total").as_deref(),
+            Some("3")
+        );
+
+        // episodes_dropped 是累积量：第二次 snapshot 仍为 3（不是增量）。
+        m.adjust_alert_episodes_dropped("r1", 2);
+        let records2 = m.snapshot().to_records();
+        assert_eq!(
+            find(&records2, "alert", "episodes_dropped_total").as_deref(),
+            Some("5")
+        );
     }
 }

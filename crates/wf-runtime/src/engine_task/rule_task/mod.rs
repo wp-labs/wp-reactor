@@ -28,7 +28,7 @@ use arrow::datatypes::{DataType, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use tokio::sync::mpsc;
 
-use wf_engine::alert::{AlertColumnBatch, AlertColumnBuilder, OutputRecord};
+use wf_engine::alert::{AlertColumnBatch, AlertColumnBuilder, AlertStatus, OutputRecord};
 use wf_engine::match_engine::{
     CepStateMachine, CloseReason, ColumnarEvent, DeferredLeft, Event, ExecutionPath,
     ExecutionPathContext, FieldIndex, FieldSource, GuardMasks, JoinRow, RuleExecutor, StepResult,
@@ -498,6 +498,8 @@ pub(super) struct RuleTask {
     last_reported_instances: AtomicI64,
     /// Last reported `max_instances`/`max_memory` rejection count（同上按 shard 报 delta）。
     last_reported_rejections: AtomicI64,
+    /// Last reported episode 丢弃计数（`max_instances` / 内存淘汰；按 shard 报 delta）。
+    last_reported_episodes_dropped: AtomicI64,
     /// Last value reported to the `rule_memory_bytes` gauge（同 delta 语义：
     /// 内存可增可减 + recalibrate 校正，收口时最后一次上报对冲归零）。
     last_reported_memory: AtomicI64,

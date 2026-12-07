@@ -1689,6 +1689,8 @@ match<host:1m:fixed> {
 | RL10 | 显式 `resolve { ... }` 必须与 `on event` **结构镜像**（步骤数/分支数相同，每分支 source/field/guard/transforms/measure 相同），仅 `cmp`/`threshold` 可不同——运行时直接把恢复条件作用在事件步累加器上。 |
 | RL11 | `resolve` 与 `conv`（sort/top/dedup）暂互斥：conv 会把恢复事件从命中列表里截断。 |
 
+> 内联测试 DSL：`expect { hit[i].status == "firing" / "resolved"; }`；`close_trigger = eos/flush` 时对 open episode 收尾 drain（真实运行时 flush 语义）。
+
 ---
 
 ## 13. 示例（从原设计迁移后的标准写法）
