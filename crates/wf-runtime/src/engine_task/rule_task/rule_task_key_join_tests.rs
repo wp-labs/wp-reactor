@@ -94,6 +94,7 @@ fn q4_key_join_plan() -> _Plan {
         }],
         close_steps: vec![],
         close_mode: CloseMode::Or,
+        resolve: None,
         tracked_bind_aliases: std::collections::HashSet::new(),
         tracked_bind_fields: empty_tracked_bind_fields(),
         field_modes: Default::default(),

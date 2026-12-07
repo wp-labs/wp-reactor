@@ -30,6 +30,7 @@ fn session_plan(gap_secs: u64) -> wf_lang::plan::MatchPlan {
         }],
         close_steps: vec![],
         close_mode: CloseMode::Or,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: std::collections::HashMap::new(),
         field_modes: Default::default(),

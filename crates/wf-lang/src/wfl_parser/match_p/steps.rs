@@ -9,26 +9,27 @@ use winnow::prelude::*;
 use winnow::token::literal;
 
 use crate::ast::*;
-use crate::parse_utils::{ident, kw, ws_skip};
+use crate::parse_utils::{duration_value, ident, kw, number_literal, ws_skip};
 
 use super::branch::parse_or_branches;
 use super::seq::seq_block_body;
 use super::window::field_ref;
 
-/// on event 主体的解析结果：`(有序步骤, close 块, seq 子句, 模式)`——
-/// seq 形态下 `on_event` 为空；`match_p/mod.rs` 直接解构使用。
-pub(super) type OnEventBody = (
-    Vec<MatchStep>,
-    Option<CloseBlock>,
-    Option<SeqClause>,
-    MatchMode,
-);
+/// match body 的解析结果：`on event` 三种形态（有序/`seq`/`any`）、close 块、
+/// `resolve` 子句与匹配模式。`match_p/mod.rs` 直接按字段组装 [`MatchClause`]。
+pub(super) struct MatchBody {
+    pub on_event: Vec<MatchStep>,
+    pub on_close: Option<CloseBlock>,
+    pub resolve: Option<ResolveClause>,
+    pub seq: Option<SeqClause>,
+    pub match_mode: MatchMode,
+}
 
 /// 解析 match body 的三种形态（accu 已消费）：
-///   `on event { ... } [close]`        — ordered (default, backward compat)
-///   `on event seq [mods] { ... }`     — ordered + within/not/consec/skip
-///   `on event any { ... }`            — unordered co-occurrence
-pub(super) fn parse_on_event_body(input: &mut &str) -> ModalResult<OnEventBody> {
+///   `on event { ... } [close] [resolve]`  — ordered (default, backward compat)
+///   `on event seq [mods] { ... }`         — ordered + within/not/consec/skip
+///   `on event any { ... }`               — unordered co-occurrence
+pub(super) fn parse_on_event_body(input: &mut &str) -> ModalResult<MatchBody> {
     ws_skip.parse_next(input)?;
 
     if opt(kw("seq")).parse_next(input)?.is_some() {
@@ -38,15 +39,26 @@ pub(super) fn parse_on_event_body(input: &mut &str) -> ModalResult<OnEventBody> 
                 "seq block body",
             )))
             .parse_next(input)?;
-        Ok((Vec::new(), None, Some(seq), MatchMode::Seq))
+        Ok(MatchBody {
+            on_event: Vec::new(),
+            on_close: None,
+            resolve: None,
+            seq: Some(seq),
+            match_mode: MatchMode::Seq,
+        })
     } else if opt(kw("any")).parse_next(input)?.is_some() {
         // `on event any { ... }` — unordered co-occurrence
         let steps = parse_any_block(input)?;
-        Ok((steps, None, None, MatchMode::Any))
+        Ok(MatchBody {
+            on_event: steps,
+            on_close: None,
+            resolve: None,
+            seq: None,
+            match_mode: MatchMode::Any,
+        })
     } else {
-        // bare `on event { ... } [close]` — ordered (backward compat)
-        let body = parse_ordered_block(input)?;
-        Ok(body)
+        // bare `on event { ... } [close] [resolve]` — ordered (backward compat)
+        parse_ordered_block(input)
     }
 }
 
@@ -59,8 +71,9 @@ fn parse_any_block(input: &mut &str) -> ModalResult<Vec<MatchStep>> {
     .parse_next(input)
 }
 
-/// 裸 `{ ... } [close]`（backward compat 有序）——块体 + 可选 on/and close。
-fn parse_ordered_block(input: &mut &str) -> ModalResult<OnEventBody> {
+/// 裸 `{ ... } [close] [resolve]`（backward compat 有序）——块体 + 可选
+/// on/and close + 可选 resolve。
+fn parse_ordered_block(input: &mut &str) -> ModalResult<MatchBody> {
     let on_event = cut_err(on_event_block)
         .context(StrContext::Expected(StrContextValue::Description(
             "'on event' block",
@@ -68,7 +81,15 @@ fn parse_ordered_block(input: &mut &str) -> ModalResult<OnEventBody> {
         .parse_next(input)?;
     ws_skip.parse_next(input)?;
     let on_close = opt(close_block).parse_next(input)?;
-    Ok((on_event, on_close, None, MatchMode::Seq))
+    ws_skip.parse_next(input)?;
+    let resolve = opt(resolve_block).parse_next(input)?;
+    Ok(MatchBody {
+        on_event,
+        on_close,
+        resolve,
+        seq: None,
+        match_mode: MatchMode::Seq,
+    })
 }
 
 /// 收集 `{ ... }` 内条目直到 `}`（`}` 由调用方消费）：条目为空或解析失败
@@ -150,6 +171,68 @@ fn match_steps(input: &mut &str) -> ModalResult<Vec<MatchStep>> {
     collect_until_close(input, "match step", match_step)
 }
 
+/// `resolve after <dur> (hysteresis <pct>% | { <steps> })` — 告警恢复条件。
+///
+/// `after` 的时间基准是**事件时间**（条件连续不成立时长），由运行时按窗口
+/// 关闭节拍推进；此处只做语法解析，语义约束见 checker `resolve` 校验。
+fn resolve_block(input: &mut &str) -> ModalResult<ResolveClause> {
+    kw("resolve").parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    cut_err(kw("after"))
+        .context(StrContext::Expected(StrContextValue::Description(
+            "'after' in `resolve after <dur>`",
+        )))
+        .parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    let after = cut_err(duration_value)
+        .context(StrContext::Expected(StrContextValue::Description(
+            "duration after `resolve after`",
+        )))
+        .parse_next(input)?;
+    ws_skip.parse_next(input)?;
+
+    if let Some(hysteresis_percent) = opt(hysteresis_tail).parse_next(input)? {
+        ws_skip.parse_next(input)?;
+        return Ok(ResolveClause {
+            after,
+            hysteresis_percent: Some(hysteresis_percent),
+            steps: Vec::new(),
+        });
+    }
+
+    let steps = preceded(
+        ws_skip,
+        delimited(cut_err(literal("{")), match_steps, cut_err(literal("}"))),
+    )
+    .context(StrContext::Expected(StrContextValue::Description(
+        "'{ ... }' resolve steps (or `hysteresis <pct>%`)",
+    )))
+    .parse_next(input)?;
+    Ok(ResolveClause {
+        after,
+        hysteresis_percent: None,
+        steps,
+    })
+}
+
+/// `hysteresis <number> %` — 百分比迟滞（返回百分数，如 `10%` → 10.0）。
+fn hysteresis_tail(input: &mut &str) -> ModalResult<f64> {
+    kw("hysteresis").parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    let pct = cut_err(number_literal)
+        .context(StrContext::Expected(StrContextValue::Description(
+            "percentage value after `hysteresis`",
+        )))
+        .parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    cut_err(literal("%"))
+        .context(StrContext::Expected(StrContextValue::Description(
+            "'%' after hysteresis percentage",
+        )))
+        .parse_next(input)?;
+    Ok(pct)
+}
+
 /// `step_branch { "||" step_branch } ";"`
 fn match_step(input: &mut &str) -> ModalResult<MatchStep> {
     let branches = parse_or_branches(input)?;
@@ -176,6 +259,15 @@ mod tests {
         match_clause_only
             .parse_next(&mut s)
             .unwrap_or_else(|e| panic!("match_clause_only failed for {input:?}: {e:?}"))
+    }
+
+    /// 断言 `match` 子句解析失败（与 `match_p::tests::clause_err` 同义，本模块本地版）。
+    fn clause_err(input: &str) {
+        let mut s = input;
+        assert!(
+            match_clause_only.parse_next(&mut s).is_err(),
+            "expected match_clause_only error for {input:?}"
+        );
     }
 
     #[test]
@@ -380,5 +472,71 @@ mod tests {
     fn match_step_requires_semicolon() {
         let mut s = "a | count >= 1 || b | count >= 2";
         assert!(match_step.parse_next(&mut s).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // resolve（告警生命周期）
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn resolve_after_explicit_steps() {
+        let mc = match_only(
+            "match<a:1m:fixed> { on event { e | count >= 3; } \
+             resolve after 2m { e | count <= 1; } }",
+        );
+        let r = mc.resolve.expect("resolve clause");
+        assert_eq!(r.after, std::time::Duration::from_secs(120));
+        assert_eq!(r.hysteresis_percent, None);
+        assert_eq!(r.steps.len(), 1);
+        assert_eq!(r.steps[0].branches.len(), 1);
+    }
+
+    #[test]
+    fn resolve_after_hysteresis_percent() {
+        let mc = match_only(
+            "match<a:1m:fixed> { on event { e | avg > 8; } resolve after 3m hysteresis 10% }",
+        );
+        let r = mc.resolve.expect("resolve clause");
+        assert_eq!(r.after, std::time::Duration::from_secs(180));
+        assert_eq!(r.hysteresis_percent, Some(10.0));
+        assert!(r.steps.is_empty(), "hysteresis 形态无显式步骤");
+
+        // 小数百分比
+        let mc = match_only(
+            "match<a:1m:fixed> { on event { e | avg > 8; } resolve after 3m hysteresis 2.5% }",
+        );
+        assert_eq!(mc.resolve.expect("resolve").hysteresis_percent, Some(2.5));
+    }
+
+    #[test]
+    fn resolve_coexists_with_close_block() {
+        let mc = match_only(
+            "match<a:1m:fixed> { on event { e | count >= 1; } \
+             and close { e | count >= 2; } resolve after 2m { e | count <= 1; } }",
+        );
+        assert!(mc.on_close.is_some(), "close 块仍正常解析");
+        assert!(mc.resolve.is_some(), "resolve 与 close 共存");
+    }
+
+    #[test]
+    fn resolve_absent_is_none() {
+        let mc = match_only("match<a:1m:fixed> { on event { e | count >= 1; } }");
+        assert!(mc.resolve.is_none(), "旧语法零影响");
+    }
+
+    #[test]
+    fn resolve_rejects_malformed() {
+        // 缺 `after`
+        clause_err(
+            "match<a:1m:fixed> { on event { e | count >= 1; } resolve 2m { e | count <= 1; } }",
+        );
+        // 既无 hysteresis 也无步骤块
+        clause_err("match<a:1m:fixed> { on event { e | count >= 1; } resolve after 2m }");
+        // hysteresis 缺 `%`
+        clause_err(
+            "match<a:1m:fixed> { on event { e | count >= 1; } resolve after 2m hysteresis 10 }",
+        );
+        // 空步骤块
+        clause_err("match<a:1m:fixed> { on event { e | count >= 1; } resolve after 2m { } }");
     }
 }

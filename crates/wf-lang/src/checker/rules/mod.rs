@@ -2,6 +2,7 @@ mod conv_check;
 mod joins;
 mod keys;
 mod limits;
+mod resolve;
 mod scope_build;
 mod score_entity;
 mod steps;
@@ -125,6 +126,7 @@ pub(crate) fn check_rule(rule: &RuleDecl, schemas: &[WindowSchema], errors: &mut
                 schemas,
                 &rule.lets,
                 true,
+                false,
                 name,
                 errors,
             );
@@ -202,6 +204,7 @@ pub(crate) fn check_rule(rule: &RuleDecl, schemas: &[WindowSchema], errors: &mut
                     schemas,
                     &[],
                     false,
+                    true,
                     name,
                     errors,
                 );
@@ -228,6 +231,7 @@ pub(crate) fn check_rule(rule: &RuleDecl, schemas: &[WindowSchema], errors: &mut
                 schemas,
                 &[],
                 false,
+                true,
                 name,
                 errors,
             );
@@ -253,6 +257,7 @@ pub(crate) fn check_rule(rule: &RuleDecl, schemas: &[WindowSchema], errors: &mut
             schemas,
             &[],
             false,
+            true,
             name,
             errors,
         );
@@ -268,6 +273,17 @@ pub(crate) fn check_rule(rule: &RuleDecl, schemas: &[WindowSchema], errors: &mut
 
     // Check conv (L3: requires fixed window)
     conv_check::check_conv(rule, name, errors);
+
+    // `resolve` 与 conv（sort/top/dedup）暂不组合：conv 的 top/dedup 会把恢复
+    // 事件从命中列表里截断（P2b 限制，运行时未接入生命周期列的列式 close）。
+    if rule.conv.is_some() && rule.match_clause.resolve.is_some() {
+        errors.push(CheckError {
+            severity: Severity::Error,
+            rule: Some(name.to_string()),
+            test: None,
+            message: "`resolve` is not supported together with `conv` yet".to_string(),
+        });
+    }
 }
 
 fn populate_stat_labels(scope: &mut Scope<'_>, match_clause: &MatchClause) {
@@ -552,6 +568,7 @@ fn check_stage(
     schemas: &[WindowSchema],
     lets: &[crate::ast::LetDecl],
     derived_ok: bool,
+    is_pipeline_stage: bool,
     rule_name: &str,
     errors: &mut Vec<CheckError>,
 ) {
@@ -586,6 +603,15 @@ fn check_stage(
             &mut labels_seen,
         );
     }
+
+    resolve::check_resolve(
+        match_clause,
+        scope,
+        lets,
+        is_pipeline_stage,
+        rule_name,
+        errors,
+    );
 
     // `on event<accu>` — within-window accumulation: scoped to a single `on event`
     // step with no close block and no seq chain (multi-step accumulation and

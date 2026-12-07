@@ -713,6 +713,8 @@ impl RuleTask {
                 let watermark = final_wm.max(machine.watermark_nanos());
                 let mut qualifying: Vec<_> = raw.into_iter().filter(close_is_qualified).collect();
                 qualifying.extend(extra.into_iter().filter(close_is_qualified));
+                // 收尾：open episode 全部以 resolved 吐出（不入 conv 去重）。
+                qualifying.extend(machine.drain_resolved_episodes());
                 if let Some(sink) = self.conv_sink.as_ref() {
                     // P3-D: log when the conv stage is gone (drained closes dropped).
                     if sink
@@ -741,6 +743,8 @@ impl RuleTask {
                 closes.extend(
                     machine.close_all_with_conv(CloseReason::Flush, self.conv_plan.as_ref()),
                 );
+                // 收尾：open episode 全部以 resolved 吐出（不受 conv 影响）。
+                closes.extend(machine.drain_resolved_episodes());
                 (rule_name, closes, false)
             }
         };

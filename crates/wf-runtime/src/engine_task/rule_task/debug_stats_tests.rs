@@ -20,6 +20,7 @@ fn output_record(target: &str) -> OutputRecord {
         event_time_nanos: 0,
         machine_id: Arc::from(""),
         scope_key: "".into(),
+        lifecycle: Default::default(),
     }
 }
 

@@ -134,6 +134,7 @@ fn minimal_rule_plan(name: &str) -> RulePlan {
             event_steps: vec![],
             close_steps: vec![],
             close_mode: CloseMode::And,
+            resolve: None,
             match_mode: MatchMode::Seq,
             accu: false,
             seq: None,

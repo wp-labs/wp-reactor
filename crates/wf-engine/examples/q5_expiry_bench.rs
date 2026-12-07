@@ -51,6 +51,7 @@ fn build_plan(window_dur: Duration) -> MatchPlan {
         }],
         close_steps: vec![],
         close_mode: wf_lang::ast::CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: std::collections::HashMap::new(),
         field_modes: Default::default(),

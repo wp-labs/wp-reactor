@@ -134,6 +134,7 @@ fn q5_plan(window_spec: WindowSpec) -> MatchPlan {
             branches: vec![branch()],
         }],
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: std::collections::HashSet::new(),
         tracked_bind_fields: std::collections::HashMap::new(),
         field_modes: Default::default(),
@@ -283,6 +284,7 @@ fn make_close(scope: Vec<Value>, m: f64) -> CloseOutput {
         last_event_nanos: 0,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     }
 }
 

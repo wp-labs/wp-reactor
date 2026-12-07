@@ -376,6 +376,7 @@ fn join_close_with_joins() {
         last_event_nanos: 0,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let alert = exec.execute_close_with_joins(&close, &wl).unwrap().unwrap();
@@ -677,6 +678,7 @@ fn join_asof_close_uses_last_event_nanos() {
         last_event_nanos: last_event,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let alert = exec.execute_close_with_joins(&close, &wl).unwrap().unwrap();
@@ -784,6 +786,7 @@ fn join_interval_inner_close_miss_suppresses() {
         last_event_nanos: 30_000_000_000,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let result = exec.execute_close_with_joins(&close, &wl).unwrap();
@@ -853,6 +856,7 @@ fn join_interval_inner_close_hit_outputs() {
         last_event_nanos: 30_000_000_000,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let alert = exec.execute_close_with_joins(&close, &wl).unwrap().unwrap();
@@ -921,6 +925,7 @@ fn join_plain_inner_close_miss_suppresses() {
         last_event_nanos: 30_000_000_000,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let result = exec.execute_close_with_joins(&close, &wl).unwrap();

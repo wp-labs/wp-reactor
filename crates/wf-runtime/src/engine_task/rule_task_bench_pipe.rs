@@ -251,6 +251,7 @@ fn q4a_stage_bench() {
             event_time_nanos: NANOS + i as i64,
             machine_id: Arc::from(""),
             scope_key: Arc::from(""),
+            lifecycle: Default::default(),
         })
         .collect();
 

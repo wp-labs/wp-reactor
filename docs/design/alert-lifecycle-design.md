@@ -1,0 +1,631 @@
+# 告警生命周期（firing / resolved）设计
+
+> **状态：Phase 1 ✅ / Phase 2a ✅ / Phase 2b ✅ / Phase 2c ✅（yield 元字段、flush 收尾）；尾项：专用指标与 wfgen oracle**
+>
+> | 阶段 | 范围 | 状态 |
+> |---|---|---|
+> | Phase 1 | `ast::ResolveClause`、`match_p` parser、checker R1–R9、`MatchPlan.resolve` + `hysteresis` 展开 | ✅ |
+> | Phase 2a | `wf-cep`：episode 状态机、`fired_in_window`、`CloseOutput.resolved`、`close_bench_resolve` | ✅ |
+> | Phase 2b | `wf-engine` 契约字段/列 + `build_episode_id` + 行式 close；`wf-runtime` builder 接线 | ✅ |
+> | Phase 2c | `@__wfu_status`/`@__wfu_episode_*` 在 yield 中可引用；`drain_resolved_episodes` + flush 收尾；端到端用例 | ✅ |
+> | 尾项 | 专用 `alert_resolved_total` 指标；wfgen oracle（跨仓、需升 tag） | ⏳ |
+>
+> 实现要点与偏差（相对正文）：
+> - `resolve` 仅支持裸 `on event { ... }` 形态；`seq`/`any` 后写 `resolve` 为**语法错误**。
+> - AST/Plan 中迟滞字段名为 `hysteresis_percent`（存百分数）。
+> - **显式 `resolve { ... }` 必须与 `on event` 结构镜像**（同 source/field/guard/transforms/measure，仅 cmp/threshold 可不同）——checker R6b。
+> - 限速抑制**不影响**生命周期判定：命中被抑制仍算“条件成立”（修正 §7.5）。
+> - **契约只给 resolved 记录加字段**（firing 保持旧形状，缺省即 firing），未启用 `resolve` 的规则零 schema 变化。
+> - `episode_id` 只出现在 resolved 记录上；消费侧用 `(rule, entity)` + `ends_at`/`starts_at` 做关联与 ABA 防护。
+> - **resolved 记录走行式 close 路径**（`close_plan_columnar_safe` 对 resolve 规则返回 false）。
+> - `resolve` 与 `conv` 暂互斥（checker R9）。
+> - resolved 的 `score` 使用 close 上下文求值（常量 score 与 `last_score` 等价；动态 score 有偏差）。
+> - 表达式侧**不新增 `@status` 等 SystemVar**，而是直接复用 `@__wfu_status` / `@__wfu_episode_*`（已有 `WfuMeta` 机制，零 AST 变更）。
+> - flush / reload（reload = drain + flush）会调用 `drain_resolved_episodes` 对 open episode 收尾；淘汰（`max_instances`）不伪造 resolved，由 watchdog 兜底。
+>
+> 2026-12-07 · 代码基线：`wp-reactor` HEAD
+> · 相关实现：`crates/wf-lang`（AST/parser/checker）、`crates/wf-cep`（状态机）、
+> `crates/wf-engine`（告警输出/列批）、`crates/wf-runtime`（生命周期钩子）
+> · 相关文档：[match-expiry-semantics.md](match-expiry-semantics.md)、
+> [wfl-design.md](wfl-design.md) §12、[warp-fusion.md](warp-fusion.md) §4.5
+
+---
+
+## 0. 结论（TL;DR）
+
+1. **恢复是告警的生命周期状态，不是一类新的检测事件。** 不采用"再配一条反向规则"的方案。
+2. 在引擎侧实现：按 `(rule_name, scope_key)` 维护 **episode**（`starts_at` / `last_firing_at` /
+   `last_score`），窗口关闭时判定条件是否回落，满足 `resolve after` 后在同一告警身份上输出
+   `resolved` 记录。
+3. 语法是**纯增量**的：`match` 块内新增一个 `resolve` 子句；不写它的规则 AST/Plan/运行时
+   行为**一位都不变**。
+4. 通知策略（分组、静默、`send_resolved`、重复通知）**留在消息中心**，不进引擎。
+5. 消费侧的超时兜底（watchdog）是**永久能力**，不是过渡方案。
+
+---
+
+## 1. 背景与需求
+
+告警触发时已能通过消息中心推送；需求是**告警结束时再推一条恢复通知**。
+
+WFL 当前的定位是"条件满足时产出一行检测事实"：`match` 在命中时产出告警，窗口关闭
+（`timeout` / `flush` / `eos`）只是聚合期的边界，**不代表恢复**。因此引擎目前没有
+"这条告警此前是否处于活动态"的概念，也就没有"结束"信号。
+
+---
+
+## 2. 为什么不采用"反向规则"
+
+### 2.1 逐条评估
+
+| 论点 | 评估 | 说明 |
+|---|---|---|
+| 无法表达"从超阈到回落"的跳变 | **成立** | 规则只对当前窗口求值。写 `value < 8` 的结果是**每个低于阈值的窗口都产出一行**，绝大多数时间、绝大多数实体都在产事件。缺的不是补集，而是**边沿语义**与**跨窗口状态** |
+| `match` 聚合规则没有可机械镜像的反向条件 | **不成立，不要用这条** | `max>=8` 的补集就是 `max<8`，`avg>=8` 的补集是 `avg<8`，窗口内是精确补集。用这条论证会被一句"`max < 8` 就能写"反打 |
+| 规则与配置翻倍 | **成立** | 每条规则还要多一套 yield target 绑定、sink 路由、通知模板、最低级别、静默配置；监控基数同样翻倍 |
+| 污染告警列表与统计 | **成立** | 反向规则是新 `rule_name` → 新身份 → 页面出现"CPU 负载恢复"这类伪告警；活动数、自愈率、值班统计全部失真 |
+| 绕过降噪机制 | **成立** | 现有 `max_throttle` 是规则级滑窗预算（`limits` LR3/LR4），镜像规则是独立实例 → 独立预算；阈值线抖动时会成对刷屏 |
+| 没有迟滞与确认 | **成立** | "低于阈值"一次就发，7.9（阈值 8）这种擦线回落也算恢复，随后又超阈 → 反复开关 |
+
+### 2.2 结论
+
+反向规则方案真正的问题不是"表达不出补集"，而是：
+
+1. **没有边沿检测**（补集在每个安静窗口都产出，信噪比极低）；
+2. **身份问题**（新规则 = 新指纹 = 新 episode，页面无法表达"同一条告警结束了"）；
+3. **配置与降噪粒度错位**（降噪天然是 `(rule, entity)` 粒度，镜像规则拿不到）；
+4. **一次性投入**（引擎有了原生生命周期后要全部删除）。
+
+---
+
+## 3. 概念模型
+
+| 概念 | 含义 | 现有对应物 |
+|---|---|---|
+| **规则（rule）** | 检测逻辑，配置单位 | `rule <name> { ... }` |
+| **指纹（fingerprint）** | `(rule_name, scope_key)` 组成的稳定标识 | **缺失**：`wfx_id` 每次发射都变；`scope_key` 未序列化 |
+| **episode** | 指纹上的一次连续发作：`starts_at` → `resolved` | **缺失**（本文新增） |
+| **告警记录** | 某次发射的一条输出（可能被限速丢弃、被分组合并） | `OutputRecord` / `AlertColumnBatch` |
+
+一次 episode 内部可以有很多条记录（每个窗口一条、或 `accu` 模式每条事件一条），
+但对外只体现为**一个告警对象的状态流转**。
+
+---
+
+## 4. 与既有 close 语义的关系（重要）
+
+现有契约里已经有：
+
+- `AlertOrigin::{Event, Close { reason }, Deferred}`，`reason ∈ {Timeout, Flush, Eos}`；
+- 系统字段 `__wfu_origin`（`"event"` / `"close:timeout"` / `"close:flush"` / `"close:eos"`）
+  与 `__wfu_close_reason`。
+
+**`close` 是"窗口关闭"，不是"告警恢复"**，两者必须正交：
+
+| | 触发时机 | 语义 | 消费侧应如何处理 |
+|---|---|---|---|
+| `origin = close:timeout` | 窗口到期 | 聚合期结束，`and close` 规则在此判定是否产出告警 | 正常告警，**不得**当作恢复 |
+| `status = resolved` | 条件回落 + `resolve after` 满足 | 该 episode 结束 | 关闭对应 episode、发恢复通知 |
+
+> ⚠️ 消费侧若把 `__wfu_origin == "close:*"` 当恢复信号，会在 `and close` 规则的
+> **正常告警**上误判。契约文档必须显式写明这一点。
+
+---
+
+## 5. 语法设计
+
+### 5.1 主形态：`resolve` 子句，位于 `match` 块内、close 块之后
+
+```wfl
+rule cpu_level {
+    events { x : metrics && x.metric == "cpu" }
+
+    match<host:1m:fixed> {
+        on event { x | avg > 8; }
+        resolve after 3m { x | avg < 7.2; }        // 恢复条件：显式、可任意组合
+    } -> score(80.0)
+
+    entity(host, x.host)
+    yield cpu_alerts (
+        rule   = "cpu_level",
+        detail = fmt("{} cpu={}", @status, x.host),   // @status = firing | resolved
+    )
+}
+```
+
+- 恢复条件复用 `match_steps` 语法（与 `on close` 一致：`label: source.field | measure cmp threshold;`）。
+- **结构约束（v1）**：显式块必须与 `on event` 结构镜像（同上例：同 `x`/`avg`，只差比较符与阈值）。
+  运行时直接把恢复条件作用在事件步的累积器上，不为它另建累加器（per-event 零成本的前提，见 §10.2.2）。
+- `after <duration>` 是**事件时间**上的"条件连续回落时长"。
+- 与 `and close` / `on close` 可共存：close 决定"本窗口是否算告警"，resolve 决定"告警是否结束"。
+
+### 5.2 糖：简单阈值守卫用百分比迟滞
+
+```wfl
+match<host:1m:fixed> {
+    on event { x | avg > 8; }
+    resolve after 3m hysteresis 10%        // 编译期展开为 x | avg <= 7.2
+}
+```
+
+展开规则（编译期，产出显式 `StepPlan`，运行时不特殊处理）：
+
+| 比较符 | 恢复条件 |
+|---|---|
+| `>` | `measure <= threshold * (1 - h)` |
+| `>=` | `measure < threshold * (1 - h)` |
+| `<` | `measure >= threshold * (1 + h)` |
+| `<=` | `measure > threshold * (1 + h)` |
+
+适用条件（否则编译错误并提示改写显式块）：`on event` **恰好一个分支**、无 `&&` guard、
+尾部为 `measure cmp <数值字面量>`。
+
+### 5.3 明确不支持
+
+```wfl
+// ✗ 镜像规则（本次要消灭的形态）
+rule cpu_recovered { match<host:1m:fixed> { on event { x | avg < 7.2; } } ... }
+
+// ✗ 第二个 yield target：会得到两套路由/模板
+resolve yield cpu_recovered_alerts (...)
+
+// ✗ 墙钟超时：破坏 replay 与 wfgen oracle 对拍
+resolve after timeout "5m"
+
+// ✗ 无实例 / 无窗口节拍的形态（见 §6）
+on each x { ... }                      // EAC2：on each 不创建 instance
+stats<1m:fixed> group by (...) { ... } // stats 每桶无条件产出一行，不需要生命周期
+match<host:5m> { ... }                 // sliding：累积器在 fire 时被 reset（见 §7.2）
+```
+
+### 5.4 文法
+
+```ebnf
+match_body     = ... , [ close_block ] , [ resolve_clause ] ;
+resolve_clause = "resolve" , "after" , DURATION ,
+                 ( "hysteresis" , PERCENT | "{" , match_steps , "}" ) ;
+```
+
+`hysteresis` 与显式块**互斥**（二选一）。
+
+### 5.5 解析落点
+
+`crates/wf-lang/src/wfl_parser/match_p/steps.rs::parse_ordered_block` 目前是：
+
+```rust
+let on_event = cut_err(on_event_block)...;
+let on_close = opt(close_block)...;
+Ok((on_event, on_close, None, MatchMode::Seq))
+```
+
+改为多解出一位 `resolve`。`match_steps` 的 `collect_until_close` 天然以 `}` 收尾，
+故 `resolve { ... }` 内部语法与 `on close` 完全一致。
+
+> **顺手重构**：`OnEventBody` 现在是 4 元组，再加一位变 5 元组。既然要动它，
+> 建议改成 `struct MatchBody { on_event, on_close, resolve, seq, mode }`。
+
+---
+
+## 6. 编译期校验
+
+| ID | 规则 |
+|---|---|
+| R1 | `resolve` 仅允许出现在 `match` 规则；`on each`、`stats` 形态编译错误 |
+| R2 | 仅允许单 stage 规则；`\|>` 管道内出现 `resolve` 编译错误（v1） |
+| R3 | 窗口必须 `:fixed`。sliding / session / hop 报错并提示改写（原因见 §7.2） |
+| R4 | `hysteresis` 与显式块互斥；`hysteresis` 要求单分支 + `cmp 数值字面量` |
+| R5 | `resolve` 与 `on event<accu>` 互斥（`accu` 会在窗口内重复 fire，语义与性能均冲突） |
+| R6 | `resolve { ... }` 内 alias 必须来自本规则 `events`；度量类型约束与 close 块一致（T1/T3/T4 等） |
+| R6b | 显式 `resolve { ... }` 必须与 `on event` **结构镜像**：步骤数/分支数相同，每分支 source/field/guard/transforms/measure 相同，仅 `cmp`/`threshold` 可不同 |
+| R7 | `@status` / `@episode_id` / `@starts_at` / `@ends_at` 仅在含 `resolve` 的规则中可用（避免无意义引用） |
+| R8 | lint warning：`after` 小于窗口时长时提示（等价于"首个不合格窗口即恢复"，通常不是本意） |
+| R9 | `resolve` 与 `conv`（sort/top/dedup）暂互斥 |
+
+> 语言规范中的对应条目为 `wfl-design.md` §12.13 的 **RL1–RL9**（编号不同，避免与
+> §12.6 的静态引用 R1–R8 冲突）：本文 R1→RL1、R2→RL2、R3→RL3、R4→RL5、R5→RL6、
+> R6→RL7。R7（`@status` 可用性）无单独条目，并入 RL8 的字段/变量说明；R8 为 lint，
+> 不在规范表；RL4（事件时间基准）与 RL9（`last_score` / `ends_at`）见 §7.3、§8.5。
+
+---
+
+## 7. 语义规范
+
+### 7.1 episode 状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> Firing: 合格窗口（新建 episode）
+    Firing --> Firing: 合格窗口（刷新 last_firing_at / last_score）
+    Firing --> Resolving: 不合格窗口（false_since = last_firing_at）
+    Resolving --> Firing: 再次合格（清空 false_since，不发通知）
+    Resolving --> [*]: elapsed >= after（输出 resolved，ends_at = last_firing_at）
+    Suppressed --> Suppressed: 限速抑制（不改任何 episode 状态）
+```
+
+| 事件 | 判定 | 动作 |
+|---|---|---|
+| 窗口 close，条件成立 | **qualified** | 无 open episode → 新建：`starts_at = 本窗口起点`；刷新 `last_firing_at = 本窗口末端`、`last_score` = 本次 score |
+| 窗口 close，条件不成立且**恢复门槛满足** | **false** | `false_since = last_firing_at`；若 `本窗口末端 - false_since >= after` → 输出 resolved，关闭 episode |
+| 窗口 close，条件不成立但**未过恢复门槛** | **dead band** | 不刷新也不计时（迟滞死区，如 fire `>8`、resolve `<7.2` 而值=7.5） |
+| 任一命中被限速抑制 | 仍算 **qualified** | 限速只影响“是否发告警”，不影响生命周期（§7.5） |
+| `after` 未到又成立 | 抖动 | 清空 `false_since`；episode 保持 open；**不输出额外记录** |
+| resolved 后再次成立 | 新发作 | 新建 episode（新 `episode_id`），`starts_at` = 当前窗口起点 |
+| 实体不再上报 | 无窗口 | **不算恢复**（见 §7.6），由消费侧 watchdog 兜底 |
+
+### 7.2 时钟与节拍：为什么 v1 只支持 `:fixed`
+
+节拍 = 窗口 close。但 close 的含义随窗口模式而变，且 `match-expiry-semantics.md` §3
+已经冻结了"fire 后 reset"的行为：
+
+| 窗口模式 | close 含义 | `reset` 基准 | 能否作为 episode 节拍 |
+|---|---|---|---|
+| `:fixed` | 桶末端，桶与桶不重叠 | `window_start`（桶起点） | ✅ 周期确定、窗口边界唯一 |
+| `sliding` | `created + SPAN`，且 fire 会把 `created_at` 改成 fire 事件时间 | `now_nanos`（fire 事件时间） | ❌ 周期随 fire 漂移，`fired_in_window` 无意义 |
+| `:hop` | 重叠桶各自 close | `window_start` | ⚠️ 需"全部覆盖窗口都不满足"的判定，v2 |
+| `session(gap)` | gap 超时 | `window_start` 或事件时间 | ⚠️ close 本身即"静默"，与恢复语义重叠，v2 |
+
+固定窗口下所有的 `starts_at` / `ends_at` / `false_since` 都由**桶边界**计算，因此
+**不引入新的非确定性**；流尾部由 `flush` 收尾的时机沿用既有语义
+（`match-expiry-semantics.md` §5：`scan_timeouts` 的墙钟推进是已知非确定源，约 0.0036%）。
+
+### 7.3 时间字段基准
+
+- `starts_at` = **首个命中的窗口起点**（桶对齐，确定性，可对拍）。
+- `ends_at` = **最后一次命中的窗口末端**，不是 resolved 的发射时刻。消费侧据此计算
+  真实持续时长，并区分"持续时长"与"确认延迟"。
+- 传输上：**firing 记录不带时间戳**（留空常量），**resolved 记录带 `starts_at` / `ends_at`**。
+  理由见 §10（避免 hot path 每行一次 ISO 字符串分配）。
+
+### 7.4 同一窗口内可能多次 fire
+
+**不要假设"每窗口每 key 只 fire 一次"。** `emit_phase` 在 fire 后调用
+`instance.reset(plan, reset_at)` 清空累积器与 `event_emitted`，因此同一桶内若条件
+再次累积成立，会**再次 fire**。
+
+设计含义：
+
+1. `last_firing_at` 每次 fire 都刷新（幂等）。
+2. 需要一个**窗口作用域**的标记 `fired_in_window: bool`（fire 后置 true，**不随桶内
+   reset 清除**，随新桶实例自然为 false），用于 close 时判定"本桶是否 fire 过"。
+   不能用 `event_ok` / `event_emitted`：它们在 fire 时就被 reset 了。
+3. 对 `and close` 规则，"本窗口是否告警"直接用现成的 `close_is_qualified(&output)`
+   （`CloseMode::And => event_ok && close_ok`）。
+
+### 7.5 硬约束：限速抑制 ≠ 条件不成立
+
+这条不写对会产出**批量假恢复**：
+
+- `rate_limit_close` 在限速时把 `close_ok` 置 `false`（`cep/expiry.rs`）；
+- match 路径抑制时直接 `reset` 实例（LR4："抑制时重置实例状态以复用"），累积器被清空。
+
+实现约定（Phase 2a 已落地）：
+
+1. **限定性在限速之前判定**：扫描路径先算 `qualified = close_is_qualified || fired_in_window`，
+   再做 episode 状态更新，最后才 `rate_limit_close`；
+2. **match 路径的限速分支在 `reset` 前置 `fired_in_window = true`**——限速只在“条件已满足”
+   后才触发，故该窗口确实“条件成立”，不能被当作回落；
+3. 因此 `suppressed` 不需要单独标记，也不会引入假恢复；代价是**被抑制的命中仍会开/续 episode**
+   （下次恢复时消费侧可能收到一条没有对应 firing 通知的 resolved，由 `episode_id` 幂等兑付）。
+
+### 7.6 "无数据"不是恢复
+
+固定窗口的实例只在**有事件到达时**创建。实体彻底停止上报 → 不产生新桶实例 → 不产生
+close → **不会**判定为 false。
+
+这是刻意的：`agent` 停摆是独立的告警类型（stale / 心跳丢失），不能报成"恢复"。
+该场景由消费侧 watchdog 兜底（§11）。
+
+### 7.7 抖动合并
+
+- 引擎侧：`after` 是唯一的去抖；`after` 内再次合格 → 清空计时，**不输出任何东西**。
+- 但窗口内再次合格仍会正常产出 firing 记录（这是检测事实，不该丢）。
+- 消费侧：按 `episode_id` 做幂等——"同一 episode 仍在 firing"不发新通知，因此
+  `RECOVERED → REOPEN → RECOVERED` 天然合并为一次结论，**不需要**引擎做
+  `group_wait`。
+
+### 7.8 reload / 淘汰 / 停机
+
+| 场景 | 处理 |
+|---|---|
+| 热加载（`reload = Drop`，`wfl-design.md` §11.1） | reload 的 rule task 走 **drain + flush**，`drain_resolved_episodes` 对 open episodes 输出 resolved |
+| `max_instances` / `drop_oldest` 淘汰 | 淘汰 episode 时**不伪造 resolved**；计数 `alert_episodes_dropped_total`，由 watchdog 兜底 |
+| 正常停机（`close_all(Flush)`） | 对 open episodes 输出 resolved（`drain_resolved_episodes`，与 flush 出的尾部告警同批） |
+| `max_throttle` 抑制 | 不改变 episode 状态（§7.5） |
+
+---
+
+## 8. 契约扩展
+
+### 8.1 系统字段
+
+在 `crates/wf-lang/src/wfu_meta.rs` 新增（`WFU_PREFIX = "__wfu_"`）：
+
+| 概念 | 契约字段 | 系统变量 | 类型 | firing | resolved |
+|---|---|---|---|---|---|
+| 状态 | `__wfu_status` | `@status`（Phase 2c） | chars | **不带** | `"resolved"` |
+| episode 身份 | `__wfu_episode_id` | `@episode_id`（Phase 2c） | chars | **不带** | 16 hex |
+| 起始 | `__wfu_episode_start_time` | `@episode_start_time`（Phase 2c） | time | **不带** | 首命中窗口起点 |
+| 结束 | `__wfu_episode_end_time` | `@episode_end_time`（Phase 2c） | time | **不带** | 最后命中窗口末端 |
+| 指纹补充 | `__wfu_scope_key` | — | chars | 暂未输出（Phase 2c） | 同 |
+
+> **实现取舍（D8）**：只有 resolved 记录携带生命周期字段，firing 保持既有形状
+> （“缺省即 firing”）。未启用 `resolve` 的规则因此**零 schema 变化**；旧消费侧无需
+> 改动。表达式系统变量（`@status` 等）尚未接入，yield 中引用求值为空。
+
+`__wfu_episode_id` 固定 16 hex → `SmolStr` 内联；`__wfu_scope_key` **条件生成**（见 8.3）。
+`__wfu_scope_key` 同时是既有缺口：`OutputRecord.scope_key` 目前是 `#[serde(skip)]`，
+`AlertColumnBatch` 也没有这一列，消费侧只能按 `(rule, entity)` 归并——当
+`match` 的 key 与 `entity(...)` 的 id 表达式不一致（如 `match<sip>` + `entity(dip)`）
+或多 key 规则时会串。
+
+### 8.2 `episode_id` 算法
+
+```
+episode_id = hex16( fnv1a( rule_name \0 scope_key_bytes \x1f ... \0 starts_at ) )
+```
+
+- 复用 `build_wfx_id` 的字节流风格（`match_engine/executor/alert.rs`）；
+- **确定性**：replay / wfgen oracle 可逐条对拍；
+- **无需持久化计数器**；reload 后同窗口重算得到同一 id（这是期望行为）；
+- **解决 ABA**：晚到的 `resolved` 带旧 `episode_id`，消费侧只接受与当前 open
+  episode 匹配的那条，不会关掉新 episode。
+
+### 8.3 避免每行分配的三条规则
+
+1. `status` / `close_reason` / `origin` → `ColumnData::Const`（批内常量，0 每行成本）。
+2. `episode_id` 固定 16 hex → `SmolStr` 内联（≤22B，零堆分配）。
+3. `scope_key` **仅当**编译期可判定 `match` keys 与 `entity` id 表达式不同时才生成列；
+   相同则消费侧用 `entity_id` 即可。
+
+### 8.4 表达式侧：yield 中引用生命周期字段
+
+**不新增 `@status` 等 SystemVar**：直接复用已有的 `@__wfu_*` 元字段机制
+（`Expr::WfuMeta`，解析/校验已通），只在 `YieldMeta` 里填值。
+
+| 写法 | firing | resolved |
+|---|---|---|
+| `@__wfu_status` | 求值为空（字段被略过） | `"resolved"` |
+| `@__wfu_episode_id` | 空 | 16 hex |
+| `@__wfu_episode_start_time` / `@__wfu_episode_end_time` | 空 | ISO UTC |
+
+所以“恢复文案”不需要第二套模板：
+
+```wfl
+yield alerts (
+    host    = e.host,
+    status  = @__wfu_status,          // firing 时被省略，resolved 时为 "resolved"
+    episode = @__wfu_episode_id,
+)
+```
+这样"恢复文案"不需要第二套模板：
+`detail = fmt("{} {}", @status, x.host)` 一条表达式覆盖两种状态。
+
+### 8.5 `resolved` 记录的其它字段
+
+- `score` 在 **close 上下文**求值（D5a）：常量 `score(...)` 与 episode 的 last_score
+  等价；动态 score 用恢复窗口上下文（wf-cep 未持有 fire 时的分数）。路由示例
+  `score >= 80 → PagerDuty` 在常量 score 规则下不会在恢复时换通道。
+- `fired_at` / `emit_time` 按普通发射语义填写。
+- `origin` 沿用产出路径：resolved 由 close 路径在窗口到期时产出，`origin` 为
+  `close:timeout`（flush 收尾为 `close:flush`）。**不新增 `Origin::Resolved`**——
+  状态一律以 `__wfu_status` 为准，避免消费侧把 `origin` 当状态机。
+- **不会被富化谓词抑制**：配了 `join` / post-join `where` 的规则，恢复事件
+  仍然发射——join 照常执行用于字段富化，但 miss / `where=false` 只抑制普通
+  命中，不抑制 resolved（否则会在恢复时静默不通知）。普通命中保持原有抑制语义。
+
+---
+
+## 9. 运行时与实现落点
+
+| 层 | 文件 | 改动 |
+|---|---|---|
+| AST | `wf-lang/src/ast/match_.rs` | 新增 `ResolveClause { after, hysteresis: Option<f64>, steps }`，挂进 `MatchClause` |
+| Parser | `wf-lang/src/wfl_parser/match_p/steps.rs` | `parse_ordered_block` 补 `opt(resolve_block)`；`OnEventBody` → `struct MatchBody` |
+| Plan | `wf-lang/src/plan.rs` | `MatchPlan.resolve: Option<ResolvePlan>`（`None` = 旧行为，零分支差异） |
+| Checker | `wf-lang/src/checker/rules/resolve.rs`（新增） | R1–R8；`hysteresis` 展开为显式 `StepPlan` |
+| 测试 DSL | `wf-lang/src/wfl_parser/tests/*` | `expect { hit[0].status == "resolved"; }` —— **未实现**：当前 inline DSL 只支持 score/origin/entity/yield 字段断言，生命周期靠引擎级 `resolve_e2e` 用例覆盖 |
+| CEP 状态 | `wf-cep/src/cep/state.rs` | `Instance.fired_in_window: bool`；`CepStateMachine.episodes: EngineHashMap<ScopeKey, Episode>` |
+| CEP close | `wf-cep/src/cep/expiry.rs`、`close.rs`、`mod.rs` | 三态判定（§7.5）；`skip_close` 增加 episode 门控（§10.2.1）；`resolved: Option<EpisodeResolution { starts_at, ends_at }>`；`drain_resolved_episodes` |
+| 输出 | `wf-cep/src/cep/types.rs` | `CloseOutput.resolved`（`None` = 普通 close；`Some` = 同身份恢复事件） |
+| 告警 | `wf-engine/src/alert/types.rs`、`column_batch*.rs` | `AlertLifecycle { status, episode_id, episode_start, episode_end }`；4 列（`Const`/`Rows` 折叠纪律） |
+| 常量 | `wf-lang/src/wfu_meta.rs` | 4 个 `WFU_*` 常量 + `WfuMetaField` 变体 |
+| 运行时 | `wf-runtime/src/engine_task/rule_task/*` | flush / reload / evict 三处收尾（§7.8） |
+| 指标 | `wf-runtime/src/metrics.rs` | 暂未新增专用指标：resolved 计入 `emitted_total`；`alert_resolved_total` / `alert_episodes_dropped_total` 列入尾项 |
+| 对拍 | `wfgen/src/oracle/mod.rs` | 真值模拟器同步 episode 状态机 |
+
+---
+
+## 10. 性能与资源
+
+### 10.1 成本表
+
+| 路径 | 现状 | 新增 | 量级 |
+|---|---|---|---|
+| 解析 / 编译 | — | 一个 `ResolveClause` 节点 | 一次性，可忽略 |
+| **每事件 advance** | 主导成本 | **0** | 靠复用现有累积器实现（§10.2.2） |
+| 每 fire | `build_wfx_id` 一次 FNV | +1 次 typed-key 查找 | 每 fire 一次，仅 opt-in 规则 |
+| 每 close | Or 模式直接跳过 | 轻量条件求值 + 状态更新 | 每 (key, 窗口) 一次，仅**有 open episode** 的 key |
+| 列构建 | `Const`/`Rows` 折叠 | firing 批 +2 列（常量 + 内联），resolved 批 +4 列 | resolved 量小 |
+| 序列化 | JSON / record | firing +2 key，resolved +4 key | 仅 opt-in 规则 |
+
+### 10.2 四个必须做对的点
+
+#### 1. 用"episode 存在性"门控 close 评估
+
+`scan_expired_at_impl` 现有的快速路径：
+
+```rust
+let skip_close = skip_non_alerting
+    && self.plan.close_steps.is_empty()
+    && match self.plan.close_mode {
+        CloseMode::And => !instance.event_ok,
+        CloseMode::Or  => true,        // ← 无 close 块时的默认形态
+    };
+```
+
+若只写 `&& self.plan.resolve.is_none()`，opted-in 规则的**每个实体每窗**都要跑
+close 评估。正确做法是两级门控：
+
+```rust
+let skip_close = skip_non_alerting
+    && (self.plan.resolve.is_none()
+        || !self.episodes.contains_key(&key.scope_key))   // 无 open episode → 与今天等价
+    && ...;
+```
+
+告警实体是极少数，故 99%+ 的 close 仍走原快速路径。
+
+#### 2. 恢复判定不要复用 `evaluate_close`
+
+`evaluate_close` 会构建 `StepData` / `Vec`、做分配。恢复判定只需要一个 `bool`：
+直接读 `Instance.step_states` 里已累积的 measure，写
+`fn resolve_satisfied(&instance) -> bool`，O(#steps)、不重扫事件、不建对象。
+
+> **求值基准（必须写进 checker 错误信息与用户文档）**：`resolve` 条件作用于
+> **本窗口内自上次 fire 起的累积**；若本窗口未 fire，则覆盖整个窗口。
+> 这是 `emit_phase` 在 fire 后 `reset` 累积器的直接后果（§7.4）。典型用法
+> （每桶 fire 一次后回落）下，该基准正好等价于"回落后的尾部值"，符合直觉。
+
+#### 3. episode map 的 key 必须是 `ScopeKey`
+
+`cep/state.rs` 的 `Instance` 注释已经写明教训：
+
+> storing a `Vec<Value>` copy here duplicated the key for every instance, **the
+> dominant per-instance memory at high entity cardinality (wp-reactor#19)**
+
+episode map 必须复用 typed `ScopeKey`（`Empty/Int/Float/Str/Pair`，已实现
+`Hash`/`Eq`），**不得**存 `Vec<Value>`：
+
+```rust
+episodes: EngineHashMap<ScopeKey, Episode>,   // 不是 HashMap<Vec<Value>, _>
+```
+
+单条 episode 约 **100–140B**（`SmolStr` 16 hex id、3×i64、f64、槽位开销）：
+
+| 活跃告警实体数 | episode 内存 |
+|---|---|
+| 1 万 | ~1.5 MB |
+| 10 万 | ~15 MB |
+| 100 万 | ~150 MB ← 危险区 |
+
+必须接入现有资源治理：计入 `SharedLimits` 的 `max_instances` 账本、参与
+`drop_oldest`、支持 `disk_provider`（redb）落盘；淘汰时**不伪造 resolved**，
+计 `alert_episodes_dropped_total`。
+
+#### 4. 禁止 `resolve` + `on event<accu>`
+
+`accu` 会在窗口内**每条合格事件都重复 fire**，此时"每 fire 一次 episode 查找"退化为
+"每事件一次"，直接踩进 advance 热区；语义上也与状态流转冲突 → R5 编译期拒绝。
+
+### 10.3 量化（示例假设，实施时替换为真实基数）
+
+假设：8 条 level 规则、每条 5000 个活跃实体、`:fixed 1m`。
+
+- close 评估：8 × 5000 / 60s ≈ **670 次/秒**，每次 O(#steps) 无分配（~200ns）≈ 单核 **0.01%**；
+- fire 侧查找：同量级；
+- 内存：4 万 episode ≈ **5 MB**；
+- 事件热路径：**+0**；
+- 未启用 `resolve` 的规则：**完全不受影响**（schema、列数、分支全不变）。
+
+真正的风险不是稳态成本，而是**基数失控**（把 `resolve` 挂到 per-IP / per-URL 这类
+百万级 key 的规则上）。
+
+#### 实测（Phase 2a，`close_bench_resolve`）
+
+release 构建，10 万活跃 episode，固定 1m 桶，安静桶收口耗时：
+
+| 场景 | plain（无 resolve） | 带 resolve | 增量 |
+|---|---|---|---|
+| 稳态（`after` 远大于窗口，只刷新计时） | 373 ns/close | 617 ns/close | **+243 ns** |
+| 立即恢复（`after 0s`，含 episode 移除 + 输出） | 373 ns/close | 644 ns/close | **+270 ns** |
+
+结论：每 close 增量 < 0.3µs（验收线 1µs），且**只作用于已开 episode 的 key**；
+事件热路径零增量（未启用 `resolve` 的规则完全不受影响）。
+
+> 复跑：`cargo test --release -p wf-engine close_bench_resolve -- --ignored --nocapture`
+
+### 10.4 基准与验收
+
+1. `wf-engine/src/match_engine/tests/close_bench_resolve.rs`：每 close 增量基准（已落地：
+   稳态 +243ns / 恢复 +270ns）。
+2. `rule_loop_*` release 基准：带/不带 `resolve` 的规则每事件成本差必须为 **0**。
+3. perf-diag 墙梯（`recv/decode/floor/rules/emit`）：新增启用 `resolve` 的用例，
+   确认 `rules` 档只涨 close 评估、`emit` 档只涨新增列。
+4. `wf-examples/performance/memory_stability`：高基数 key + `resolve`，确认
+   `max_instances` 正确约束、`alert_episodes_dropped_total` 有读数。
+5. 确定性：`wfgen` oracle 加 episode 状态机后，**未启用 `resolve` 的规则输出逐字节一致**。
+
+---
+
+## 11. 通知策略分工（引擎 vs 消息中心）
+
+提案初稿曾写"降噪在引擎侧做，参考 Alertmanager 的 `group_wait` / `group_interval`"——
+**这是层次错误**：这两个参数在 Alertmanager 里属于 route/receiver 层，不在规则求值层。
+
+| 关注点 | 归属 | 说明 |
+|---|---|---|
+| 条件是否回落（episode 状态机） | **引擎** | 本文 §7 |
+| 迟滞与 `resolve after` 去抖 | **引擎** | 检测侧噪声 |
+| 按指纹归并、路由、静默、模板 | **消息中心** | `group_wait` / `group_interval` / `repeat_interval` |
+| `send_resolved` 开关 | **消息中心** | 各集成默认值不同，属通道配置 |
+| 通知幂等（同 episode 不重复推） | **消息中心** | 用 `episode_id` 做键 |
+| 静默/无数据的超时兜底（watchdog） | **消息中心** | **永久能力**，不是过渡方案 |
+
+Alertmanager 的"resolved 重发 5 分钟"不必照搬（消费侧状态是持久化的），但它对应的
+**状态丢失兜底**必须由 watchdog 承担——因为引擎的 episode 状态是内存态，reload 即丢。
+
+---
+
+## 12. 兼容与迁移
+
+- `resolve` 是纯增量语法；未使用的规则 AST / Plan（`resolve: None`）/ 输出 schema /
+  运行时行为**全部不变**。
+- `MatchPlan` 新增字段给 `Option`，符合该结构"新增字段给空安全默认"的约定
+  （`plan.rs` 注释），既有 60+ 字面量构造点无需逐点修改。
+- `wf-lang/src/wfl_parser/tests` 与 `wf-cep` 语义测试新增用例；既有用例零改动。
+- 版本：`wfl-design.md` §12.13 新增 **RL1–RL11** 与本语义条目（§1.4 对齐清单同步加行）；
+  `warp-fusion.md` §4.5.1 的 `AlertRecord` 示例同步补字段。
+- 兼容性风险：消费侧若已把 `origin == "close:*"` 当恢复信号，需同步纠正（§4）。
+
+---
+
+## 13. 待确认决策（已给默认，review 后可改）
+
+| # | 决策 | 默认取向 | 理由 |
+|---|---|---|---|
+| D1 | `after` 的时间基准 | **事件时间**（`false_since = last_firing_at`） | 确定性、可 replay/对拍；`after 3m` + 1m 桶 = 连续 3 个不合格桶后恢复 |
+| D2 | firing 记录是否带 `ends_at` 租约（Prometheus `now + 4*interval` 风格） | **不带** | 避免与 `resolve after` 形成两套恢复来源；静默兜底统一交给 watchdog |
+| D3 | `resolve` 条件的时间基准 | **复用 fire 步累积器**（自上次 fire 起；未 fire 则整窗），并要求 resolve 步骤与 `on event` **结构镜像** | per-event 成本为 0（§10.2.2）；镜像约束由 checker R6b 强制 |
+| D4 | 是否新增 `AlertOrigin::Resolved` | **不新增**，用 `status` 字段 | 防止消费侧把 `origin` 当状态机 |
+| D5 | resolved 的 `score` | 沿用 `last_score` | 避免路由/升级在恢复时换通道 |
+| D5a | resolved 的 `score`（实现取舍） | **close 上下文求值** | wf-cep 不持有 fire 分数；常量 `score(...)` 与 last_score 等价，动态 score 留 Phase 2c |
+| D8 | 生命周期字段的出现范围 | **仅 resolved 记录携带**（firing 缺省即 firing） | 未启用 `resolve` 的规则零 schema 变化、零热路径成本；旧消费侧无需改 |
+| D9 | 列式 close 路径 | **resolve 规则回落行式** | 不改 29M 级列式热路径；resolved/close 体量小 |
+| D6 | 字段/变量命名 | 字段 `__wfu_episode_start_time`/`__wfu_episode_end_time`；变量 `@episode_start_time`/`@episode_end_time` | 对齐既有 `__wfu_*` 与 `@*_time` 家族 |
+| D7 | AST/Plan 中迟滞字段命名 | `hysteresis_percent`（百分数） | 避免"10" 被误读为小数比例；展开时除以 100 |
+
+---
+
+## 14. 验收清单
+
+- [x] `cargo test -p wf-lang`：`resolve` 语法/checker R1–R8 全绿
+- [x] `cargo test -p wf-cep`：状态机单测（合格/不合格/抑制/抖动/re-open）
+- [x] `cargo test -p wf-engine`：列批字段与 `Const`/`Rows` 折叠
+- [x] `cargo test -p wf-runtime`：flush / reload / evict 收尾
+- [x] `close_bench`：`resolve_row` 档增量在预算内（< 1µs/row）
+- [x] row-loop 基准：未启用 `resolve` 的规则每事件成本差 = 0
+- [ ] `wfgen` oracle：未启用规则的 30M 级输出逐字节一致（需先发 `wf-reactor` tag）
+- [ ] memory_stability：百万级 key + `resolve` 不突破 `max_instances`
+- [x] 契约文档更新：`close` vs `resolved` 语义对照、4 个新字段、`@status`
+- [ ] 消费侧对齐：按 `episode_id` 幂等、`send_resolved` 开关、watchdog 兜底
+
+---
+
+## 15. 参考
+
+- Prometheus Alerts API（`startsAt` / `endsAt`、`for` 语义）
+- Alertmanager Configuration（`group_wait` / `group_interval` / `repeat_interval` /
+  `resolve_timeout` / `send_resolved`）
+- 本仓：[match-expiry-semantics.md](match-expiry-semantics.md)（fire/reset 生命周期，§3/§5 必读）
+- 本仓：[warp-fusion.md](warp-fusion.md) §4.5（告警输出与 sink 路由）
+- 本仓：[wfl-design.md](wfl-design.md) §11.1（reload = Drop）、§12（语义约束）

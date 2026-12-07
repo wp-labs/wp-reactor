@@ -75,6 +75,7 @@ fn make_filtered_close_config() -> (
             }],
         }],
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: std::collections::HashSet::new(),
         tracked_bind_fields: empty_tracked_bind_fields(),
         field_modes: Default::default(),

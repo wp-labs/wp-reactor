@@ -246,6 +246,7 @@ fn q19_close_entry(
         last_event_nanos: window_end,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     }
 }
 

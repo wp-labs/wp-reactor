@@ -739,6 +739,7 @@ impl RuleExecutor {
             event_time_nanos: fired_at_nanos,
             machine_id,
             scope_key: Arc::clone(&statics.rule_name),
+            lifecycle: Default::default(),
         }))
     }
 
@@ -820,6 +821,7 @@ impl RuleExecutor {
             event_time_nanos,
             machine_id: Arc::from(""),
             scope_key: Arc::from(""),
+            lifecycle: Default::default(),
         }))
     }
 
@@ -860,6 +862,10 @@ impl RuleExecutor {
             emit_time_nanos: Some(emit_time_nanos),
             first_match_time_nanos: Some(emit_time_nanos),
             time_format: Some(self.output_config().time_format.as_str()),
+            status: None,
+            episode_id: None,
+            episode_start: None,
+            episode_end: None,
         }
     }
 
@@ -897,6 +903,10 @@ impl RuleExecutor {
             emit_time_nanos: Some(event_time_nanos),
             first_match_time_nanos: Some(event_time_nanos),
             time_format: Some(self.output_config().time_format.as_str()),
+            status: None,
+            episode_id: None,
+            episode_start: None,
+            episode_end: None,
         }
     }
 

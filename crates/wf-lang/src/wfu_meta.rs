@@ -12,6 +12,14 @@ pub const WFU_CLOSE_REASON: &str = "__wfu_close_reason";
 pub const WFU_FIRED_AT: &str = "__wfu_fired_at";
 pub const WFU_EMIT_TIME: &str = "__wfu_emit_time";
 pub const WFU_SUMMARY: &str = "__wfu_summary";
+/// 告警生命周期状态：`"firing"`（缺省即 firing）/ `"resolved"`。
+pub const WFU_STATUS: &str = "__wfu_status";
+/// 一次 episode 的稳定身份（16 hex），仅 resolved 事件携带。
+pub const WFU_EPISODE_ID: &str = "__wfu_episode_id";
+/// episode 起始（首命中窗口起点，ISO UTC）。
+pub const WFU_EPISODE_START_TIME: &str = "__wfu_episode_start_time";
+/// episode 结束（最后一次命中窗口末端，ISO UTC）。
+pub const WFU_EPISODE_END_TIME: &str = "__wfu_episode_end_time";
 
 #[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[jumo(kind = "state", domain = "Lang", module = "Lang.LangExpr")]
@@ -26,6 +34,10 @@ pub enum WfuMetaField {
     FiredAt,
     EmitTime,
     Summary,
+    Status,
+    EpisodeId,
+    EpisodeStartTime,
+    EpisodeEndTime,
 }
 
 pub const WFU_META_FIELDS: &[WfuMetaField] = &[
@@ -39,6 +51,10 @@ pub const WFU_META_FIELDS: &[WfuMetaField] = &[
     WfuMetaField::FiredAt,
     WfuMetaField::EmitTime,
     WfuMetaField::Summary,
+    WfuMetaField::Status,
+    WfuMetaField::EpisodeId,
+    WfuMetaField::EpisodeStartTime,
+    WfuMetaField::EpisodeEndTime,
 ];
 
 #[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,6 +86,10 @@ impl WfuMetaField {
             WFU_FIRED_AT => Some(Self::FiredAt),
             WFU_EMIT_TIME => Some(Self::EmitTime),
             WFU_SUMMARY => Some(Self::Summary),
+            WFU_STATUS => Some(Self::Status),
+            WFU_EPISODE_ID => Some(Self::EpisodeId),
+            WFU_EPISODE_START_TIME => Some(Self::EpisodeStartTime),
+            WFU_EPISODE_END_TIME => Some(Self::EpisodeEndTime),
             _ => None,
         }
     }
@@ -86,6 +106,10 @@ impl WfuMetaField {
             Self::FiredAt => WFU_FIRED_AT,
             Self::EmitTime => WFU_EMIT_TIME,
             Self::Summary => WFU_SUMMARY,
+            Self::Status => WFU_STATUS,
+            Self::EpisodeId => WFU_EPISODE_ID,
+            Self::EpisodeStartTime => WFU_EPISODE_START_TIME,
+            Self::EpisodeEndTime => WFU_EPISODE_END_TIME,
         }
     }
 
@@ -100,7 +124,11 @@ impl WfuMetaField {
             | Self::CloseReason
             | Self::FiredAt
             | Self::EmitTime
-            | Self::Summary => BaseType::Chars,
+            | Self::Summary
+            | Self::Status
+            | Self::EpisodeId
+            | Self::EpisodeStartTime
+            | Self::EpisodeEndTime => BaseType::Chars,
         }
     }
 

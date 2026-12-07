@@ -6,6 +6,8 @@
 use super::*;
 
 use super::clause_build::measure_output_name;
+use crate::ast::CmpOp;
+use crate::plan::ResolvePlan;
 
 // ---------------------------------------------------------------------------
 // Match
@@ -58,6 +60,34 @@ pub(super) fn compile_match(
 
     let key_join = resolve_join_key(&keys, &mc.key_mapping, binds, joins, schemas);
 
+    let event_steps: Vec<StepPlan> = if let Some(chain) = &mc.seq {
+        // Chain rules: emit ordered use-steps into event_steps so the existing
+        // ordered progression + fire-and-reset machinery drives execution.
+        // Negation steps are excluded here (enforced via SeqPlan in L2).
+        chain
+            .steps
+            .iter()
+            .filter(|s| !s.neg)
+            .map(|s| StepPlan {
+                branches: vec![compile_branch(
+                    &s.branch,
+                    inject_implicit_stage_labels,
+                    lets,
+                )],
+            })
+            .collect()
+    } else {
+        mc.on_event
+            .iter()
+            .map(|s| compile_step(s, inject_implicit_stage_labels, lets))
+            .collect()
+    };
+
+    let resolve = mc
+        .resolve
+        .as_ref()
+        .map(|r| compile_resolve(r, &event_steps, inject_implicit_stage_labels, lets));
+
     MatchPlan {
         keys,
         key_exprs: Vec::new(), // 调用方（compile_regular_rule #83/#80 内联装配）填充
@@ -69,28 +99,7 @@ pub(super) fn compile_match(
             WindowMode::Session(gap) => WindowSpec::Session(gap),
             WindowMode::Hop { size, slide } => WindowSpec::Hop { size, slide },
         },
-        event_steps: if let Some(chain) = &mc.seq {
-            // Chain rules: emit ordered use-steps into event_steps so the existing
-            // ordered progression + fire-and-reset machinery drives execution.
-            // Negation steps are excluded here (enforced via SeqPlan in L2).
-            chain
-                .steps
-                .iter()
-                .filter(|s| !s.neg)
-                .map(|s| StepPlan {
-                    branches: vec![compile_branch(
-                        &s.branch,
-                        inject_implicit_stage_labels,
-                        lets,
-                    )],
-                })
-                .collect()
-        } else {
-            mc.on_event
-                .iter()
-                .map(|s| compile_step(s, inject_implicit_stage_labels, lets))
-                .collect()
-        },
+        event_steps,
         close_steps: mc
             .on_close
             .as_ref()
@@ -106,6 +115,7 @@ pub(super) fn compile_match(
             .as_ref()
             .map(|cb| cb.mode)
             .unwrap_or(CloseMode::Or),
+        resolve,
         match_mode: mc.match_mode,
         seq: mc.seq.as_ref().map(|chain| SeqPlan {
             consec: chain.consec,
@@ -247,4 +257,68 @@ fn compile_branch(
             },
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Resolve（告警生命周期）
+// ---------------------------------------------------------------------------
+
+/// `resolve after ...` → [`ResolvePlan`]。`hysteresis` 形态在此展开为显式步骤。
+fn compile_resolve(
+    r: &crate::ast::ResolveClause,
+    event_steps: &[StepPlan],
+    inject_implicit_stage_labels: bool,
+    lets: &[crate::ast::LetDecl],
+) -> ResolvePlan {
+    let steps = if let Some(pct) = r.hysteresis_percent {
+        vec![expand_hysteresis(event_steps, pct)]
+    } else {
+        r.steps
+            .iter()
+            .map(|s| compile_step(s, inject_implicit_stage_labels, lets))
+            .collect()
+    };
+    ResolvePlan {
+        after: r.after,
+        hysteresis_percent: r.hysteresis_percent,
+        steps,
+    }
+}
+
+/// `hysteresis <pct>%` 展开：镜像唯一 fire 步骤并翻转比较符 / 缩放阈值。
+///
+/// checker R4 保证：恰好一个 `on event` 步骤、单分支、无 `guard`、阈值为数值字面量。
+fn expand_hysteresis(event_steps: &[StepPlan], pct: f64) -> StepPlan {
+    let mut step = event_steps.first().cloned().unwrap_or_else(|| {
+        debug_assert!(
+            false,
+            "checker R4 guarantees an on-event step for hysteresis"
+        );
+        StepPlan {
+            branches: Vec::new(),
+        }
+    });
+    let fraction = pct / 100.0;
+    for branch in &mut step.branches {
+        let threshold = match &branch.agg.threshold {
+            Expr::Number(v) => *v,
+            _ => {
+                debug_assert!(false, "checker R4 guarantees a numeric literal threshold");
+                continue;
+            }
+        };
+        let (cmp, scaled) = match branch.agg.cmp {
+            // 上界条件：回落到 threshold*(1-h) 以下
+            CmpOp::Gt => (CmpOp::Le, threshold * (1.0 - fraction)),
+            CmpOp::Ge => (CmpOp::Lt, threshold * (1.0 - fraction)),
+            // 下界条件：回升到 threshold*(1+h) 以上
+            CmpOp::Lt => (CmpOp::Ge, threshold * (1.0 + fraction)),
+            CmpOp::Le => (CmpOp::Gt, threshold * (1.0 + fraction)),
+            // 相等类比较没有单调迟滞（checker R4 拒绝）。
+            CmpOp::Eq | CmpOp::Ne => continue,
+        };
+        branch.agg.cmp = cmp;
+        branch.agg.threshold = Expr::Number(scaled);
+    }
+    step
 }

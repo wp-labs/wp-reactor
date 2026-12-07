@@ -260,6 +260,14 @@ pub(super) struct Instance {
     pub(super) current_step: usize,
     pub(super) event_ok: bool,
     pub(super) event_emitted: bool,
+    /// 本窗口（固定桶）是否已有一条**发射成功**的生命周期信号（事件路径 fire 或
+    /// 被限速抑制的 fire）。`event_ok`/`event_emitted` 会被 fire 后的 `reset`
+    /// 清空，不能拿来在 close 时判"本桶是否命中"（见
+    /// `docs/design/alert-lifecycle-design.md` §7.4）。
+    ///
+    /// 只在 `plan.resolve.is_some()` 的规则上被读取；`reset`/`rearm` **不清**
+    /// 它——固定窗口的实例本就一桶一个，跨桶只会新建实例（默认 false）。
+    pub(super) fired_in_window: bool,
     pub(super) step_states: Vec<StepState>,
     pub(super) completed_steps: Vec<super::types::StepData>,
     pub(super) close_step_states: Vec<StepState>,
@@ -306,6 +314,7 @@ impl Instance {
             current_step: 0,
             event_ok: false,
             event_emitted: false,
+            fired_in_window: false,
             step_states,
             completed_steps: Vec::new(),
             close_step_states,

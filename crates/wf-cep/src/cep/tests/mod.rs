@@ -8,6 +8,7 @@ mod coverage_more;
 mod coverage_r4;
 mod derived_key;
 mod first_match_time;
+mod resolve_lifecycle;
 mod value_int;
 
 use super::*;
@@ -48,6 +49,7 @@ fn conv_close(label: &str, measure: f64, scope: Vec<Value>) -> CloseOutput {
         last_event_nanos: 0,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     }
 }
 

@@ -13,7 +13,7 @@ mod seq;
 mod steps;
 mod window;
 
-use self::steps::{OnEventBody, key_block, parse_on_event_body};
+use self::steps::{MatchBody, key_block, parse_on_event_body};
 use self::window::match_params;
 
 /// Parse `match<...> { ... } -> score(expr)`
@@ -46,20 +46,20 @@ pub(super) fn match_clause_only(input: &mut &str) -> ModalResult<MatchClause> {
 fn build_match_clause(
     header: (Vec<FieldRef>, std::time::Duration, WindowMode),
     block_header: (Option<Vec<KeyMapItem>>, bool),
-    body: OnEventBody,
+    body: MatchBody,
 ) -> MatchClause {
     let (keys, duration, window_mode) = header;
     let (key_mapping, accu) = block_header;
-    let (on_event, on_close, seq, match_mode) = body;
     MatchClause {
         keys,
         key_mapping,
         duration,
         window_mode,
-        on_event,
-        on_close,
-        match_mode,
-        seq,
+        on_event: body.on_event,
+        on_close: body.on_close,
+        resolve: body.resolve,
+        match_mode: body.match_mode,
+        seq: body.seq,
         accu,
     }
 }

@@ -20,8 +20,9 @@ mod window;
 // Re-export public types
 pub use limits::SharedLimits;
 pub use types::{
-    AsofLookup, BindData, CloseOutput, CloseReason, Event, FieldSource, JoinKey, MACHINE_ID,
-    MatchedContext, StepData, StepOutcome, StepProgress, StepResult, Value, WindowLookup,
+    AsofLookup, BindData, CloseOutput, CloseReason, EpisodeResolution, Event, FieldSource, JoinKey,
+    MACHINE_ID, MatchedContext, StepData, StepOutcome, StepProgress, StepResult, Value,
+    WindowLookup,
 };
 pub use types::{EngineHashMap, EngineHashSet};
 
@@ -104,6 +105,12 @@ pub struct CepStateMachine {
     /// `push_expiry_candidate` from stacking duplicate heap entries (the
     /// dominant leak on high-fire rules like pass-through count).
     pending_expiry: EngineHashSet<InstanceKey>,
+    /// 告警生命周期状态（`(rule, scope_key)` 粒度），仅在 `plan.resolve.is_some()`
+    /// 时非空。状态**只在窗口关闭时**读写，不进入 per-event 热路径；key 复用
+    /// typed [`ScopeKey`]（不存 `Vec<Value>`，参见 `Instance` 上的内存教训）。
+    episodes: EngineHashMap<ScopeKey, Episode>,
+    /// 因 `max_instances` 上限被拒收的新 episode 数（不伪造 resolved）。
+    episodes_dropped: u64,
     /// Cached estimated memory across active instances.
     ///
     /// This keeps `limits.max_memory` checks O(1) for the common path instead
@@ -158,6 +165,21 @@ fn plan_memory_grows_per_event(plan: &MatchPlan) -> bool {
     })
 }
 
+/// 一条告警的生命周期状态（`(rule, scope_key)` 粒度）。
+///
+/// 只记录恢复判定必需的三元组；`episode_id`（内容哈希）与 `last_score` 由发射侧
+/// （wf-engine）在 Phase 3 按 `(rule, scope_key, starts_at)` 生成/回填，避免 wf-cep
+/// 反向依赖告警输出格式。见 `docs/design/alert-lifecycle-design.md` §7.1。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Episode {
+    /// 首命中窗口起点（桶对齐）。
+    starts_at: i64,
+    /// 最后一次命中窗口末端。
+    last_firing_at: i64,
+    /// 首次判定“条件不成立”时置为 `last_firing_at`；再次命中时清空。
+    false_since: Option<i64>,
+}
+
 impl CepStateMachine {
     /// Create a new state machine for the given rule + plan.
     pub fn new(rule_name: String, plan: MatchPlan, time_field: Option<String>) -> Self {
@@ -171,6 +193,8 @@ impl CepStateMachine {
             plan,
             instances: EngineHashMap::default(),
             pending_expiry: EngineHashSet::default(),
+            episodes: EngineHashMap::default(),
+            episodes_dropped: 0,
             time_field,
             watermark_nanos: 0,
             limits: None,
@@ -205,6 +229,8 @@ impl CepStateMachine {
             plan,
             instances: EngineHashMap::default(),
             pending_expiry: EngineHashSet::default(),
+            episodes: EngineHashMap::default(),
+            episodes_dropped: 0,
             time_field,
             watermark_nanos: 0,
             limits,
@@ -241,6 +267,8 @@ impl CepStateMachine {
             plan,
             instances: EngineHashMap::default(),
             pending_expiry: EngineHashSet::default(),
+            episodes: EngineHashMap::default(),
+            episodes_dropped: 0,
             time_field,
             watermark_nanos: 0,
             limits,
@@ -316,6 +344,136 @@ impl CepStateMachine {
     /// Number of active per-key instances.
     pub fn instance_count(&self) -> usize {
         self.instances.len()
+    }
+
+    /// 当前打开的 episode 数（告警生命周期跟踪；诊断/指标用）。
+    pub fn episode_count(&self) -> usize {
+        self.episodes.len()
+    }
+
+    /// 因 `max_instances` 上限被丢弃的新 episode 数。
+    ///
+    /// 丢弃时**不伪造** resolved（那会是假“已恢复”），由消费侧 watchdog 兜底；
+    /// 见设计文档 §7.8 / §10.2.3。
+    pub fn episodes_dropped(&self) -> u64 {
+        self.episodes_dropped
+    }
+
+    /// 收尾：把所有 open episode 以 `resolved` 事件吐出（reload / shutdown）。
+    ///
+    /// 不合成 firing 记录；`close_reason = Flush`，`event_ok/close_ok = false`，
+    /// 仅靠 `resolved` 携带 episode 身份与时间边界。调用后 episode 表清空。
+    ///
+    /// 注意：回收时没有实例，`machine_id` 为空、`scope_key` 由 typed key 重建
+    /// （数字分量渲染为字符串，与 firing 记录的 `scope_key` 可能存在类型差异）；
+    /// 事件/证据时间跨度回填为 episode 边界，避免 resolved 记录带出 epoch 0 的
+    /// 伪时间（消费侧展示持续时长会用到）。
+    pub fn drain_resolved_episodes(&mut self) -> Vec<CloseOutput> {
+        if self.plan.resolve.is_none() || self.episodes.is_empty() {
+            return Vec::new();
+        }
+        let rule_name = self.rule_name.clone();
+        let close_mode = self.plan.close_mode;
+        let watermark_nanos = self.watermark_nanos;
+        let mut out = Vec::with_capacity(self.episodes.len());
+        for (scope, ep) in self.episodes.drain() {
+            out.push(CloseOutput {
+                rule_name: rule_name.clone(),
+                scope_key: InstanceKey::sliding(&scope).scope_key_values(),
+                close_reason: CloseReason::Flush,
+                event_ok: false,
+                close_ok: false,
+                close_mode,
+                event_emitted: false,
+                event_step_data: Vec::new(),
+                close_step_data: Vec::new(),
+                bind_data: Vec::new(),
+                watermark_nanos,
+                machine_id: String::new(),
+                event_first_time_nanos: ep.starts_at,
+                event_last_time_nanos: ep.last_firing_at,
+                evidence_first_time_nanos: ep.starts_at,
+                evidence_last_time_nanos: ep.last_firing_at,
+                window_start_time_nanos: ep.starts_at,
+                window_end_time_nanos: ep.last_firing_at,
+                first_match_time_nanos: None,
+                last_event_nanos: ep.last_firing_at,
+                row_fields: None,
+                row_field_names: None,
+                resolved: Some(EpisodeResolution {
+                    starts_at: ep.starts_at,
+                    ends_at: ep.last_firing_at,
+                }),
+            });
+        }
+        out
+    }
+
+    /// 窗口关闭时推进 episode 状态；`Some` = 应输出 resolved。
+    ///
+    /// - `qualified`：本窗口条件成立（事件路径 fire 或 close 命中，**包含**被限速
+    ///   抑制的命中——限速影响发射，不影响“条件成立”）；
+    /// - `resolve_holds`：恢复门槛已满足（`resolve` 步骤对事件累积器求值）；
+    ///   两者都不成立时处于迟滞死区（如 fire `>8`、resolve `<7.2` 而值=7.5），
+    ///   既不刷新也不恢复；
+    /// - 条件回落：以首个满足恢复门槛的窗口起算 `false_since = last_firing_at`
+    ///   （事件时间连续不成立 `after` 才恢复，不用墙钟）；
+    /// - 返回 `(starts_at, ends_at)`，`ends_at` 取**最后一次命中窗口末端**。
+    ///
+    /// 仅 `plan.resolve.is_some()` 生效；未启用生命周期的规则此函数立即返回 `None`，
+    /// close 路径行为与引入前完全一致。
+    fn update_episode_on_close(
+        &mut self,
+        scope: &ScopeKey,
+        window_start: i64,
+        window_end: i64,
+        qualified: bool,
+        resolve_holds: bool,
+    ) -> Option<EpisodeResolution> {
+        let after_nanos = self.plan.resolve.as_ref()?.after.as_nanos() as i64;
+
+        if qualified {
+            if let Some(ep) = self.episodes.get_mut(scope) {
+                ep.last_firing_at = window_end;
+                ep.false_since = None;
+                return None;
+            }
+            // 新 episode：受 `max_instances` 约束（跨分片共享账本归 Phase 3）。
+            if let Some(max) = self.limits.as_ref().and_then(|l| l.max_instances)
+                && self.episodes.len() >= max
+            {
+                self.episodes_dropped += 1;
+                return None;
+            }
+            self.episodes.insert(
+                scope.clone(),
+                Episode {
+                    starts_at: window_start,
+                    last_firing_at: window_end,
+                    false_since: None,
+                },
+            );
+            return None;
+        }
+
+        if !resolve_holds {
+            // 迟滞死区：既不刷新也不恢复（保留既有 false_since）。
+            return None;
+        }
+
+        let (starts_at, last_firing_at, false_since) = {
+            let ep = self.episodes.get_mut(scope)?;
+            let fs = *ep.false_since.get_or_insert(ep.last_firing_at);
+            (ep.starts_at, ep.last_firing_at, fs)
+        };
+        if window_end.saturating_sub(false_since) >= after_nanos {
+            self.episodes.remove(scope);
+            return Some(EpisodeResolution {
+                starts_at,
+                ends_at: last_firing_at,
+            });
+        }
+        None
     }
 
     /// 跨分片累计拒收数（诊断/外部查询用；**不要**用它做分片增量上报——
@@ -573,6 +731,15 @@ pub fn close_is_qualified(close: &CloseOutput) -> bool {
         CloseMode::And => close.event_ok && close.close_ok,
         CloseMode::Or => close.close_ok && !close.close_step_data.is_empty(),
     }
+}
+
+/// 本次 close 是否应产出记录：普通命中**或** episode 恢复事件。
+///
+/// 恢复事件不满足 [`close_is_qualified`]，但同样要落到 sink（`__wfu_status =
+/// resolved`）；运行时所有“按 close 过滤产出”的位置都应用本函数而非
+/// `close_is_qualified`。
+pub fn close_produces_output(close: &CloseOutput) -> bool {
+    close.resolved.is_some() || close_is_qualified(close)
 }
 
 // ---------------------------------------------------------------------------

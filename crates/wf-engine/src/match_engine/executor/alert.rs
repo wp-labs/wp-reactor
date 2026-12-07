@@ -152,6 +152,23 @@ pub(super) fn build_wfx_id_split(
     )
 }
 
+/// Stable identity for one alert episode: `(rule_name, scope_key, starts_at)`.
+///
+/// Deterministic (replay / oracle 对拍可重算), no persisted counter needed.
+/// 16 hex, same shape as `wfx_id`; see `docs/design/alert-lifecycle-design.md` §8.2.
+pub(super) fn build_episode_id(rule_name: &str, scope_key: &[Value], starts_at: i64) -> String {
+    let mut hasher = Fnv1a::new();
+    hasher.update(rule_name.as_bytes());
+    hasher.update(b"\x00");
+    for v in scope_key {
+        hash_value_bytes(&mut hasher, v);
+        hasher.update(b"\x1f");
+    }
+    hasher.update(b"\x00");
+    hasher.update(&starts_at.to_le_bytes());
+    hex_encode(&hasher.finalize().to_le_bytes())
+}
+
 fn build_wfx_id_iter<'a>(
     rule_name: &str,
     scope_key: &[Value],

@@ -26,6 +26,7 @@ fn record_with(
         event_time_nanos,
         machine_id: Arc::from(""),
         scope_key: "".into(),
+        lifecycle: Default::default(),
     }
 }
 

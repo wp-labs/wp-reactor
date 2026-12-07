@@ -15,6 +15,7 @@ mod nested_path;
 mod on_each;
 mod pipeline;
 mod provider_joins;
+mod resolve;
 mod scope;
 mod seq;
 mod stats;

@@ -15,12 +15,13 @@ use std::collections::HashMap;
 
 use wf_lang::ast::{CloseMode, CmpOp, Expr, FieldRef, MatchMode, Measure};
 use wf_lang::plan::{
-    AggPlan, BindPlan, BranchPlan, EntityPlan, MatchPlan, RulePlan, ScorePlan, StepPlan,
-    WindowSpec, YieldField, YieldPlan,
+    AggPlan, BindPlan, BranchPlan, EntityPlan, MatchPlan, ResolvePlan, RulePlan, ScorePlan,
+    StepPlan, WindowSpec, YieldField, YieldPlan,
 };
 use wf_lang::{BaseType, FieldType};
 
-use crate::alert::AlertColumnBuilder;
+use crate::alert::{AlertColumnBuilder, AlertStatus, data_record_to_json_string};
+use crate::match_engine::EpisodeResolution;
 use crate::match_engine::RuleExecutor;
 use crate::match_engine::cep::{CloseOutput, CloseReason, EngineHashMap, StepData, Value};
 
@@ -69,6 +70,7 @@ fn simple_plan(keys: Vec<FieldRef>, steps: Vec<StepPlan>) -> MatchPlan {
         event_steps: steps,
         close_steps: vec![],
         close_mode: CloseMode::Or,
+        resolve: None,
         tracked_bind_aliases: std::collections::HashSet::new(),
         tracked_bind_fields: HashMap::new(),
         field_modes: Default::default(),
@@ -142,6 +144,7 @@ fn close_output(event_step_data: Vec<StepData>, close_step_data: Vec<StepData>) 
         last_event_nanos: 123,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     }
 }
 
@@ -325,4 +328,132 @@ fn close_direct_batch_columnar_stage_error_marks_row_failed() {
     assert_eq!(stats.failed, 1);
     assert_eq!(stats.appended, 0);
     assert!(builder.is_empty());
+}
+
+#[test]
+fn resolved_close_emits_lifecycle_contract() {
+    // resolve 规则：resolved close 必须产出记录，并携带 __wfu_status /
+    // __wfu_episode_*；firing 记录保持既有字段集（缺省即 firing）。
+    let mut plan = default_plan();
+    plan.match_plan.resolve = Some(ResolvePlan {
+        after: std::time::Duration::from_secs(120),
+        hysteresis_percent: None,
+        steps: vec![],
+    });
+    let exec = RuleExecutor::new(plan);
+    assert!(exec.lifecycle_enabled());
+    assert!(
+        !exec.close_plan_columnar_safe(),
+        "resolve 规则回落行式 close"
+    );
+
+    let firing = exec
+        .execute_close(&default_close())
+        .unwrap()
+        .expect("普通命中仍产出");
+    assert_eq!(firing.lifecycle.status, AlertStatus::Firing);
+
+    let mut close = default_close();
+    close.resolved = Some(EpisodeResolution {
+        starts_at: 0,
+        ends_at: 60_000_000_000,
+    });
+    let rec = exec
+        .execute_close(&close)
+        .unwrap()
+        .expect("resolved 也产出记录");
+    assert_eq!(rec.lifecycle.status, AlertStatus::Resolved);
+    let id = rec.lifecycle.episode_id.as_deref().expect("episode id");
+    assert_eq!(id.len(), 16, "episode_id 为 16 hex");
+    assert_eq!(
+        rec.lifecycle.episode_start.as_deref(),
+        Some("1970-01-01T00:00:00.000Z")
+    );
+    assert_eq!(
+        rec.lifecycle.episode_end.as_deref(),
+        Some("1970-01-01T00:01:00.000Z")
+    );
+
+    // 行式契约：resolved 带 4 个字段，firing 不带。
+    let firing_json = data_record_to_json_string(&firing.to_data_record().unwrap()).unwrap();
+    assert!(
+        !firing_json.contains("__wfu_status"),
+        "firing 记录保持旧字段集: {firing_json}"
+    );
+    let resolved_json = data_record_to_json_string(&rec.to_data_record().unwrap()).unwrap();
+    assert!(
+        resolved_json.contains("\"__wfu_status\":\"resolved\""),
+        "{resolved_json}"
+    );
+    assert!(resolved_json.contains("\"__wfu_episode_id\""));
+    assert!(resolved_json.contains("\"__wfu_episode_start_time\""));
+    assert!(resolved_json.contains("\"__wfu_episode_end_time\""));
+
+    // 列式契约：同一批中 firing 行不带生命周期字段（列在首条 resolved 时回填），
+    // resolved 行带。
+    let mut builder = AlertColumnBuilder::new_with_lifecycle(Arc::from("alerts"));
+    builder.append_record(&firing).unwrap();
+    builder.append_record(&rec).unwrap();
+    let batch = builder.finish();
+    let rows: Vec<_> = batch.iter_data_records().map(|r| r.unwrap()).collect();
+    assert_eq!(rows.len(), 2);
+    let row0 = data_record_to_json_string(&rows[0]).unwrap();
+    assert!(!row0.contains("__wfu_status"), "firing 行: {row0}");
+    let row1 = data_record_to_json_string(&rows[1]).unwrap();
+    assert!(row1.contains("\"__wfu_status\":\"resolved\""), "{row1}");
+    assert!(row1.contains("\"__wfu_episode_id\""), "{row1}");
+    // 行式与列式必须逐字段一致（含字段顺序）——锁住生命周期列的插入位置。
+    assert_eq!(
+        resolved_json, row1,
+        "to_data_record 与 iter_data_records 的 resolved 记录必须一致"
+    );
+
+    // 跨批复用回归：`finish()` 把列移走后 builder 长期驻留，下一批必须仍带
+    // 生命周期列（否则 flush 后的第二批起会静默丢字段）。
+    builder.append_record(&rec).unwrap();
+    let batch2 = builder.finish();
+    let row = batch2.iter_data_records().next().unwrap().unwrap();
+    let json2 = data_record_to_json_string(&row).unwrap();
+    assert!(
+        json2.contains("\"__wfu_status\":\"resolved\""),
+        "跨批仍带生命周期列: {json2}"
+    );
+}
+
+#[test]
+fn episode_id_is_deterministic_and_identity_scoped() {
+    // episode_id 是 `(rule, scope_key, starts_at)` 的稳定哈希：消费侧据此把
+    // resolved 归并到同一告警身份。同输入必须稳定（重跑/重放一致），任一
+    // 分量变化必须换身份（rule / 实体 / 起始桶）。
+    let build = super::alert::build_episode_id;
+    let scope_a = vec![str_val("host-a")];
+    let scope_b = vec![str_val("host-b")];
+
+    let id = build("cpu_level", &scope_a, 1_000);
+    assert_eq!(id.len(), 16, "16 hex: {id}");
+    assert!(
+        id.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "lowercase hex: {id}"
+    );
+
+    // 同输入 → 同 id（跨调用稳定）。
+    assert_eq!(id, build("cpu_level", &scope_a, 1_000));
+    // 任一分量变化 → 不同 id。
+    assert_ne!(id, build("mem_level", &scope_a, 1_000), "rule 变更换身份");
+    assert_ne!(id, build("cpu_level", &scope_b, 1_000), "实体变更换身份");
+    assert_ne!(id, build("cpu_level", &scope_a, 2_000), "起始桶变更换身份");
+
+    // 值类型不同维度不同：同渲染不同 Value 类型不能碰撞（多列 key 场景）。
+    assert_ne!(
+        build("r", &[num(1.0)], 0),
+        build("r", &[str_val("1")], 0),
+        "数值/字符串同 Literal 也必须是不同身份"
+    );
+    // 多列 key：顺序敏感。
+    assert_ne!(
+        build("r", &[str_val("a"), str_val("b")], 0),
+        build("r", &[str_val("b"), str_val("a")], 0),
+        "key 列顺序不同 → 不同身份"
+    );
 }

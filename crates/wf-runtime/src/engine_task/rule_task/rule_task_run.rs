@@ -146,6 +146,9 @@ impl RuleTask {
             targets
         };
 
+        // 生命周期列：只有写了 `resolve` 的规则启用（其余规则的批 schema 不变）。
+        let lifecycle_columns = executor.lifecycle_enabled();
+
         let task = Self {
             task_id,
             machine,
@@ -189,7 +192,7 @@ impl RuleTask {
             last_reported_instances: AtomicI64::new(0),
             last_reported_rejections: AtomicI64::new(0),
             last_reported_memory: AtomicI64::new(0),
-            pending_alerts: std::sync::Mutex::new(PendingAlertColumns::default()),
+            pending_alerts: std::sync::Mutex::new(PendingAlertColumns::new(lifecycle_columns)),
             pipe_state: std::sync::Mutex::new(PipeState::Uninit),
             each_direct,
             deferred,

@@ -1,0 +1,419 @@
+//! 告警生命周期（episode）语义用例：`match<...:fixed>` + `resolve after` 的
+//! 窗口关闭状态机。设计见 `docs/design/alert-lifecycle-design.md` §7。
+//!
+//! 覆盖：命中建立 episode、连续回落满足 `after` 后输出 resolved、`after` 内抖动
+//! 不恢复、恢复后重新开 episode、迟滞死区不恢复、无命中不建 episode、限速抑制
+//! 仍算"条件成立"（不发假恢复）、conv 不吞 resolved。
+
+use std::time::Duration;
+
+use wf_lang::ast::{CloseMode, CmpOp, Expr, FieldRef, MatchMode, Measure};
+use wf_lang::plan::{
+    AggPlan, BranchPlan, ConvChainPlan, ConvOpPlan, ConvPlan, MatchPlan, ResolvePlan, StepPlan,
+    WindowSpec,
+};
+
+use super::{CepStateMachine, CloseOutput, CloseReason, Event, Value};
+use crate::cep::{EpisodeResolution, apply_conv_filtered};
+
+const BUCKET: u64 = 60;
+const NS: i64 = 1_000_000_000;
+
+fn branch(source: &str, measure: Measure, cmp: CmpOp, threshold: f64) -> BranchPlan {
+    BranchPlan {
+        label: None,
+        source: source.to_string(),
+        field: None,
+        guard: None,
+        agg: AggPlan {
+            transforms: vec![],
+            measure,
+            cmp,
+            threshold: Expr::Number(threshold),
+        },
+    }
+}
+
+fn step(branch: BranchPlan) -> StepPlan {
+    StepPlan {
+        branches: vec![branch],
+    }
+}
+
+/// 固定 1m 桶；`on event { e | count >= fire }`；恢复条件 `count <= recover`。
+fn plan(fire: f64, after: Duration, recover: f64) -> MatchPlan {
+    MatchPlan {
+        keys: vec![FieldRef::Simple("sip".into())],
+        key_exprs: Vec::new(),
+        key_map: None,
+        key_join: None,
+        window_spec: WindowSpec::Fixed(Duration::from_secs(BUCKET)),
+        event_steps: vec![step(branch("e", Measure::Count, CmpOp::Ge, fire))],
+        close_steps: vec![],
+        close_mode: CloseMode::Or,
+        resolve: Some(ResolvePlan {
+            after,
+            hysteresis_percent: None,
+            steps: vec![step(branch("e", Measure::Count, CmpOp::Le, recover))],
+        }),
+        tracked_bind_aliases: Default::default(),
+        tracked_bind_fields: Default::default(),
+        field_modes: Default::default(),
+        tracked_plain_fields: Default::default(),
+        match_mode: MatchMode::Seq,
+        seq: None,
+        accu: false,
+        needs_field_history: false,
+        trigger_event_needed: false,
+    }
+}
+
+/// 默认：命中需 3 条事件，回落判定 `count <= 1`。
+fn plan_default(after: Duration) -> MatchPlan {
+    plan(3.0, after, 1.0)
+}
+
+fn ev(sip: &str) -> Event {
+    Event {
+        fields: [("sip", Value::Str(sip.into()))]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v))
+            .collect(),
+    }
+}
+
+fn bucket_ts(bucket: u64, offset_ns: i64) -> i64 {
+    (bucket * BUCKET) as i64 * NS + offset_ns
+}
+
+/// 向第 `bucket` 个桶注入 `n` 条事件（偏移 1..=n ns）。
+fn feed(sm: &mut CepStateMachine, bucket: u64, n: usize) {
+    for i in 1..=n {
+        let _ = sm.advance_at("e", &ev("10.0.0.1"), bucket_ts(bucket, i as i64));
+    }
+}
+
+/// 以 `bucket_end + 1ns` 为水位收口第 `bucket` 个桶（生产路径：skip-non-alerting）。
+fn close_bucket(sm: &mut CepStateMachine, bucket: u64) -> Vec<CloseOutput> {
+    sm.scan_expired_at_skip_non_alerting(bucket_ts(bucket + 1, 1))
+}
+
+#[test]
+fn episode_resolves_after_quiet_windows() {
+    // after = 2m（= 2 个桶）
+    let mut sm = CepStateMachine::new("r".into(), plan_default(Duration::from_secs(120)), None);
+
+    // 桶 0：3 条事件 → 命中
+    feed(&mut sm, 0, 3);
+    let outs = close_bucket(&mut sm, 0);
+    assert!(outs.is_empty(), "命中桶不产出 close 记录（事件路径已发射）");
+    assert_eq!(sm.episode_count(), 1, "命中即建立 episode");
+
+    // 桶 1：1 条事件（不命中）→ 起算恢复计时，未到 after
+    feed(&mut sm, 1, 1);
+    let outs = close_bucket(&mut sm, 1);
+    assert!(outs.is_empty(), "after 未到不发 resolved");
+    assert_eq!(sm.episode_count(), 1);
+
+    // 桶 2：1 条事件 → 连续回落满 2 个桶 → resolved
+    feed(&mut sm, 2, 1);
+    let outs = close_bucket(&mut sm, 2);
+    assert_eq!(outs.len(), 1, "满足 after 后输出一条 resolved");
+    let res = outs[0].resolved.expect("resolved 事件");
+    assert_eq!(res.starts_at, bucket_ts(0, 0), "starts_at = 首命中桶起点");
+    assert_eq!(
+        res.ends_at,
+        bucket_ts(1, 0),
+        "ends_at = 最后一次命中桶末端（不是恢复发射时刻）"
+    );
+    assert_eq!(sm.episode_count(), 0, "resolved 后 episode 关闭");
+}
+
+#[test]
+fn jitter_within_after_does_not_resolve() {
+    let mut sm = CepStateMachine::new("r".into(), plan_default(Duration::from_secs(180)), None);
+
+    feed(&mut sm, 0, 3);
+    let _ = close_bucket(&mut sm, 0);
+    assert_eq!(sm.episode_count(), 1);
+
+    // 桶 1 回落（未到 after）
+    feed(&mut sm, 1, 1);
+    let _ = close_bucket(&mut sm, 1);
+
+    // 桶 2 再次命中 → 清空 false_since，不发 resolved
+    feed(&mut sm, 2, 3);
+    let outs = close_bucket(&mut sm, 2);
+    assert!(outs.iter().all(|o| o.resolved.is_none()));
+    assert_eq!(sm.episode_count(), 1, "抖动期间 episode 保持打开");
+
+    // 桶 3、4、5 回落：从桶 2 末端重新计时（after=180s = 3 个桶）
+    feed(&mut sm, 3, 1);
+    assert!(
+        close_bucket(&mut sm, 3)
+            .iter()
+            .all(|o| o.resolved.is_none())
+    );
+    feed(&mut sm, 4, 1);
+    assert!(
+        close_bucket(&mut sm, 4)
+            .iter()
+            .all(|o| o.resolved.is_none())
+    );
+    feed(&mut sm, 5, 1);
+    let outs = close_bucket(&mut sm, 5);
+    assert_eq!(outs.len(), 1, "从最后一次命中起满 after 才恢复");
+    assert_eq!(
+        outs[0].resolved.expect("resolved").ends_at,
+        bucket_ts(3, 0),
+        "ends_at = 最后一次命中（桶 2）的末端"
+    );
+}
+
+#[test]
+fn resolved_then_new_episode_starts_fresh() {
+    let mut sm = CepStateMachine::new("r".into(), plan_default(Duration::from_secs(120)), None);
+
+    feed(&mut sm, 0, 3);
+    let _ = close_bucket(&mut sm, 0);
+    feed(&mut sm, 1, 1);
+    let _ = close_bucket(&mut sm, 1);
+    feed(&mut sm, 2, 1);
+    let outs = close_bucket(&mut sm, 2);
+    assert_eq!(outs.len(), 1);
+    assert_eq!(sm.episode_count(), 0);
+
+    // 桶 3 再次命中 → 新 episode
+    feed(&mut sm, 3, 3);
+    let outs = close_bucket(&mut sm, 3);
+    assert!(outs.is_empty());
+    assert_eq!(sm.episode_count(), 1);
+
+    // 桶 4、5 回落 → 第二条 resolved 的 starts_at 是桶 3
+    feed(&mut sm, 4, 1);
+    let _ = close_bucket(&mut sm, 4);
+    feed(&mut sm, 5, 1);
+    let outs = close_bucket(&mut sm, 5);
+    assert_eq!(outs.len(), 1);
+    let res = outs[0].resolved.expect("resolved");
+    assert_eq!(res.starts_at, bucket_ts(3, 0), "新 episode 的起点是桶 3");
+    assert_eq!(res.ends_at, bucket_ts(4, 0));
+}
+
+#[test]
+fn hysteresis_dead_band_does_not_start_resolution() {
+    // fire: count >= 3；recover: count <= 0。1 条事件的桶落在死区。
+    let mut sm = CepStateMachine::new("r".into(), plan(3.0, Duration::from_secs(120), 0.0), None);
+
+    feed(&mut sm, 0, 3);
+    let _ = close_bucket(&mut sm, 0);
+    assert_eq!(sm.episode_count(), 1);
+
+    for bucket in 1..=5u64 {
+        feed(&mut sm, bucket, 1);
+        let outs = close_bucket(&mut sm, bucket);
+        assert!(
+            outs.iter().all(|o| o.resolved.is_none()),
+            "死区窗口不得产出 resolved"
+        );
+    }
+    assert_eq!(sm.episode_count(), 1, "死区保持 episode 打开");
+}
+
+#[test]
+fn quiet_rule_never_creates_episode() {
+    // 从不命中（每桶 1 条 < 3）：close 快速路径保持原样，不建 episode、不产记录。
+    let mut sm = CepStateMachine::new("r".into(), plan_default(Duration::from_secs(120)), None);
+    for bucket in 0..3u64 {
+        feed(&mut sm, bucket, 1);
+        assert!(close_bucket(&mut sm, bucket).is_empty());
+    }
+    assert_eq!(sm.episode_count(), 0);
+}
+
+#[test]
+fn throttled_fire_still_counts_as_qualified() {
+    use wf_lang::plan::{ExceedAction, LimitsPlan, RateSpec};
+
+    // 每 60s 只允许 1 条告警：keyB 的命中会被限速抑制，但"条件成立"仍要记入
+    // episode（否则限速期间会被误判为回落 → 假恢复）。
+    let limits = LimitsPlan {
+        max_memory_bytes: None,
+        max_instances: None,
+        max_throttle: Some(RateSpec {
+            count: 1,
+            per: Duration::from_secs(60),
+        }),
+        on_exceed: ExceedAction::Throttle,
+        disk_provider: None,
+        max_disk_bytes: None,
+    };
+    let mut sm = CepStateMachine::with_limits(
+        "r".into(),
+        plan_default(Duration::from_secs(120)),
+        None,
+        Some(limits),
+    );
+
+    // keyA 命中（消耗限速预算）
+    feed(&mut sm, 0, 3);
+    // keyB 同桶命中 → 被限速抑制（不产生告警），但仍算条件成立
+    for i in 1..=3 {
+        let _ = sm.advance_at("e", &ev("10.0.0.2"), bucket_ts(0, i));
+    }
+    let _ = close_bucket(&mut sm, 0);
+    assert_eq!(sm.episode_count(), 2, "被限速抑制的命中也要建立 episode");
+}
+
+#[test]
+fn episodes_are_per_scope_and_independent() {
+    // episode 以 (rule, scope_key) 为粒度：同一规则下不同实体的生命周期互不影响。
+    let mut sm = CepStateMachine::new("r".into(), plan_default(Duration::from_secs(120)), None);
+
+    // 两个实体同桶命中 → 两个独立 episode
+    for i in 1..=3 {
+        let _ = sm.advance_at("e", &ev("10.0.0.1"), bucket_ts(0, i));
+        let _ = sm.advance_at("e", &ev("10.0.0.2"), bucket_ts(0, i));
+    }
+    let _ = close_bucket(&mut sm, 0);
+    assert_eq!(sm.episode_count(), 2);
+
+    // 只有 .1 回落并满足 after → 只恢复 .1，.2 保持命中
+    feed(&mut sm, 1, 1);
+    let _ = close_bucket(&mut sm, 1);
+    let _ = sm.advance_at("e", &ev("10.0.0.1"), bucket_ts(2, 1));
+    // .2 在桶 2 继续命中（3 条）→ episode 保持打开
+    for i in 1..=3 {
+        let _ = sm.advance_at("e", &ev("10.0.0.2"), bucket_ts(2, i));
+    }
+    let outs = close_bucket(&mut sm, 2);
+    let resolved: Vec<_> = outs.iter().filter(|o| o.resolved.is_some()).collect();
+    assert_eq!(resolved.len(), 1, "只有回落实体恢复");
+    assert_eq!(
+        resolved[0].scope_key,
+        vec![Value::Str("10.0.0.1".into())],
+        "恢复的必须是 .1"
+    );
+    assert_eq!(sm.episode_count(), 1, "仍在命中的 .2 保持打开");
+}
+
+#[test]
+fn max_instances_drops_new_episode_without_fake_resolved() {
+    // episodes 表跨桶存续（实例到期移除、episode 不随实例消失），因此 episode
+    // 上限可能在实例槽位空闲后发挥作用：新实体命中时不再为它开 episode，只计数，
+    // 不得伪造 resolved。
+    use wf_lang::plan::{ExceedAction, LimitsPlan};
+
+    let limits = LimitsPlan {
+        max_memory_bytes: None,
+        max_instances: Some(2),
+        max_throttle: None,
+        on_exceed: ExceedAction::Throttle,
+        disk_provider: None,
+        max_disk_bytes: None,
+    };
+    let mut sm = CepStateMachine::with_limits(
+        "r".into(),
+        plan_default(Duration::from_secs(120)),
+        None,
+        Some(limits),
+    );
+
+    // 桶 0：两个实体都命中 → 2 个 open episode（实例已到期移除，episode 保留）
+    for i in 1..=3 {
+        let _ = sm.advance_at("e", &ev("10.0.0.1"), bucket_ts(0, i));
+        let _ = sm.advance_at("e", &ev("10.0.0.2"), bucket_ts(0, i));
+    }
+    let _ = close_bucket(&mut sm, 0);
+    assert_eq!(sm.episode_count(), 2);
+    assert_eq!(sm.episodes_dropped(), 0);
+
+    // 桶 1：第三个实体命中 → episodes 已达上限 → 拒收，只计数。
+    for i in 1..=3 {
+        let _ = sm.advance_at("e", &ev("10.0.0.3"), bucket_ts(1, i));
+    }
+    let outs = close_bucket(&mut sm, 1);
+    assert!(
+        outs.iter().all(|o| o.resolved.is_none()),
+        "拒收 episode 不得伪造恢复"
+    );
+    assert_eq!(sm.episode_count(), 2, "已有 episode 不受影响");
+    assert_eq!(sm.episodes_dropped(), 1, "被拒收的 episode 计入计量");
+
+    // 收尾只输出保留的两个 episode。
+    assert_eq!(sm.drain_resolved_episodes().len(), 2);
+    assert_eq!(sm.episode_count(), 0);
+}
+
+#[test]
+fn drain_uses_last_firing_bucket_end() {
+    // 持续命中多个桶后收尾：ends_at 取最后一次命中桶末端，而不是首次命中。
+    let mut sm = CepStateMachine::new("r".into(), plan_default(Duration::from_secs(120)), None);
+    for bucket in 0..3u64 {
+        feed(&mut sm, bucket, 3);
+        let _ = close_bucket(&mut sm, bucket);
+    }
+    assert_eq!(sm.episode_count(), 1);
+
+    let drained = sm.drain_resolved_episodes();
+    assert_eq!(drained.len(), 1);
+    let close = &drained[0];
+    let res = close.resolved.expect("resolved");
+    assert_eq!(res.starts_at, bucket_ts(0, 0), "starts_at = 首次命中桶起点");
+    assert_eq!(
+        res.ends_at,
+        bucket_ts(3, 0),
+        "ends_at = 最后一次命中桶（桶 2）末端"
+    );
+    // 回收时没有实例：事件/证据时间跨度回填为 episode 边界（不是 0）。
+    assert_eq!(close.event_first_time_nanos, bucket_ts(0, 0));
+    assert_eq!(close.event_last_time_nanos, bucket_ts(3, 0));
+    assert_eq!(close.evidence_first_time_nanos, bucket_ts(0, 0));
+    assert_eq!(close.evidence_last_time_nanos, bucket_ts(3, 0));
+    assert_eq!(close.last_event_nanos, bucket_ts(3, 0));
+    assert_eq!(close.window_start_time_nanos, bucket_ts(0, 0));
+    assert_eq!(close.window_end_time_nanos, bucket_ts(3, 0));
+}
+
+#[test]
+fn conv_does_not_swallow_resolved_outputs() {
+    // resolved 不满足 close_is_qualified：conv 的 top/dedup 只作用于命中列表，
+    // 恢复事件必须原样透传，不能被 top-N 截断。
+    let resolved = CloseOutput {
+        rule_name: "r".into(),
+        scope_key: vec![Value::Str("10.0.0.1".into())],
+        close_reason: CloseReason::Timeout,
+        event_ok: false,
+        close_ok: true,
+        close_mode: CloseMode::And,
+        event_emitted: false,
+        event_step_data: vec![],
+        close_step_data: vec![],
+        bind_data: vec![],
+        watermark_nanos: 0,
+        machine_id: "m".into(),
+        event_first_time_nanos: 0,
+        event_last_time_nanos: 0,
+        evidence_first_time_nanos: 0,
+        evidence_last_time_nanos: 0,
+        window_start_time_nanos: 0,
+        window_end_time_nanos: 0,
+        first_match_time_nanos: None,
+        last_event_nanos: 0,
+        row_fields: None,
+        row_field_names: None,
+        resolved: Some(EpisodeResolution {
+            starts_at: 0,
+            ends_at: NS,
+        }),
+    };
+
+    let conv = ConvPlan {
+        chains: vec![ConvChainPlan {
+            ops: vec![ConvOpPlan::Top(0)],
+        }],
+    };
+    let out = apply_conv_filtered(vec![resolved], Some(&conv), &[]);
+    assert_eq!(out.len(), 1, "top(0) 也不得丢弃 resolved");
+    assert!(out[0].resolved.is_some());
+}

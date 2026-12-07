@@ -32,6 +32,7 @@ fn make_close_output(
         last_event_nanos: 0,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     }
 }
 

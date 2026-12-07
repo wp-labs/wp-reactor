@@ -216,6 +216,7 @@ fn q15_plan() -> MatchPlan {
         }],
         close_steps: q15_close_steps(),
         close_mode: CloseMode::And,
+        resolve: None,
         match_mode: MatchMode::Seq,
         accu: false,
         seq: None,
@@ -299,6 +300,8 @@ impl Report {
 // ---- 兄弟子模块（2026-09-04 按主题拆分；#[path] 相对本文件目录，机制同 core_coverage / nexmark_hotpath_bench）----
 #[path = "close_bench_q15_cep.rs"]
 mod close_bench_q15_cep;
+#[path = "close_bench_resolve.rs"]
+mod close_bench_resolve;
 #[path = "close_bench_stats_hotpath.rs"]
 mod close_bench_stats_hotpath;
 #[path = "close_bench_stats_merge.rs"]

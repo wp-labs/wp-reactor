@@ -65,6 +65,7 @@ fn simple_plan(keys: Vec<FieldRef>, steps: Vec<wf_lang::plan::StepPlan>) -> Matc
         event_steps: steps,
         close_steps: vec![],
         close_mode: CloseMode::Or,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: std::collections::HashMap::new(),
         field_modes: Default::default(),
@@ -106,6 +107,7 @@ fn plan_with_close(
         event_steps,
         close_steps,
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: std::collections::HashMap::new(),
         field_modes: Default::default(),
@@ -620,6 +622,7 @@ fn close_is_qualified_and_rate_limit_close_qualifying_modes() {
             last_event_nanos: 0,
             row_fields: None,
             row_field_names: None,
+            resolved: None,
         };
     // And mode: needs both event_ok and close_ok.
     assert!(close_is_qualified(&mk(true, true, CloseMode::And, vec![])));
@@ -689,6 +692,7 @@ fn apply_conv_filtered_separates_qualifying_and_appends_rest() {
         last_event_nanos: 0,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
     // Two qualifying outputs (sorted desc by scope key string) + one non-qualifying.
     let outputs = vec![
@@ -767,6 +771,7 @@ fn conv_apply_sorts_mixed_types_and_dedups_none() {
         last_event_nanos: 0,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
     let keys = vec![simple_key("k")];
     let plan = ConvPlan {

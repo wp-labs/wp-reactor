@@ -141,6 +141,7 @@ fn output_record(target: &str, yield_fields: Vec<(Arc<str>, Value)>) -> OutputRe
         event_time_nanos: 1_700_000_000_000_000_000,
         machine_id: Arc::from(""),
         scope_key: Arc::from("k=v"),
+        lifecycle: Default::default(),
     }
 }
 
@@ -395,6 +396,7 @@ fn minimal_plan() -> wf_lang::plan::RulePlan {
             event_steps: vec![],
             close_steps: vec![],
             close_mode: wf_lang::ast::CloseMode::And,
+            resolve: None,
             match_mode: wf_lang::ast::MatchMode::Seq,
             accu: false,
             seq: None,

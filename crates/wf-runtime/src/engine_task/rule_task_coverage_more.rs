@@ -71,6 +71,7 @@ fn minimal_plan() -> RulePlan {
             event_steps: vec![],
             close_steps: vec![],
             close_mode: wf_lang::ast::CloseMode::And,
+            resolve: None,
             match_mode: wf_lang::ast::MatchMode::Seq,
             accu: false,
             seq: None,
@@ -209,6 +210,7 @@ fn record_with(target: &str, event_time_nanos: i64) -> OutputRecord {
         event_time_nanos,
         machine_id: Arc::from(""),
         scope_key: "".into(),
+        lifecycle: Default::default(),
     }
 }
 

@@ -146,6 +146,7 @@ fn plan_with_join(right_window: &str, right_field: &str) -> wf_lang::plan::RuleP
             event_steps: vec![],
             close_steps: vec![],
             close_mode: wf_lang::ast::CloseMode::And,
+            resolve: None,
             match_mode: wf_lang::ast::MatchMode::Seq,
             accu: false,
             seq: None,

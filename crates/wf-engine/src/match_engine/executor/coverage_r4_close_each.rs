@@ -7,6 +7,8 @@
 use super::*;
 
 use crate::alert::AlertColumnBuilder;
+use crate::alert::AlertStatus;
+use crate::match_engine::EpisodeResolution;
 use crate::match_engine::cep::{BindData, CloseOutput, CloseReason};
 use wf_lang::ast::SystemVar;
 use wf_lang::plan::YieldField;
@@ -25,6 +27,7 @@ fn plan_with_close(
         event_steps,
         close_steps,
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: HashMap::new(),
         field_modes: Default::default(),
@@ -67,6 +70,7 @@ fn close_output(
         last_event_nanos: 1_700_000_000_000_000_000,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     }
 }
 
@@ -267,6 +271,87 @@ fn execute_close_with_joins_miss_and_where_reject() {
         exec.execute_close_with_joins(&unqualified, &lookup)
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn execute_close_with_joins_resolved_bypasses_miss_and_where() {
+    // 恢复事件（生命周期 `resolved`）不是告警命中：join 富化 miss / post-join
+    // `where` false 都**不得**吞掉它——否则配了 join/where 的规则在恢复时会
+    // 静默不通知（review 发现）。富化仍照常执行，只是不参与过滤。
+    let mut plan = simple_rule_plan(
+        "close_join",
+        plan_with_close(
+            vec![simple_key("sip")],
+            vec![step(vec![branch("fail", count_ge(1.0))])],
+            vec![],
+        ),
+        Expr::Number(70.0),
+        "ip",
+        field("sip"),
+    );
+    plan.joins = vec![JoinPlan {
+        right_window: "w".to_string(),
+        mode: JoinMode::Inner,
+        conds: vec![JoinCondPlan {
+            left: FieldRef::Simple("sip".into()),
+            right: FieldRef::Simple("id".into()),
+        }],
+        within: None,
+        reduce: None,
+        emit_at: None,
+    }];
+    // `where` 恒 false（ctx 无 flag 字段）——普通 close 会被抑制。
+    plan.r#where = Some(Expr::BinOp {
+        op: BinOp::Eq,
+        left: Box::new(field("flag")),
+        right: Box::new(Expr::Bool(true)),
+    });
+    let exec = RuleExecutor::new(plan);
+
+    // 构造 resolved 的 CloseOutput：event_ok/close_ok 都 false（恢复不是命中）。
+    let mut resolved_close = close_output(
+        false,
+        false,
+        CloseMode::And,
+        vec![step_data(Some("fail"), 1.0)],
+        vec![],
+    );
+    resolved_close.resolved = Some(EpisodeResolution {
+        starts_at: 1_000,
+        ends_at: 2_000,
+    });
+
+    // 场景 1：inner join miss（空右表）→ resolved 仍产出。
+    let empty_lookup = RowsLookup::new(vec![]);
+    let out = exec
+        .execute_close_with_joins(&resolved_close, &empty_lookup)
+        .unwrap()
+        .expect("join miss 不得吞掉 resolved");
+    assert_eq!(out.lifecycle.status, AlertStatus::Resolved);
+    assert!(!out.lifecycle.episode_id.as_deref().unwrap_or("").is_empty());
+
+    // 场景 2：join 命中但 `where` false → resolved 仍产出。
+    let lookup = RowsLookup::new(vec![join_row_event(vec![("id", str_val("10.0.0.1"))])]);
+    let out = exec
+        .execute_close_with_joins(&resolved_close, &lookup)
+        .unwrap()
+        .expect("where false 不得吞掉 resolved");
+    assert_eq!(out.lifecycle.status, AlertStatus::Resolved);
+
+    // 对照：同样的 plan/上下文，普通 close 仍然被抑制（不能因修复而放宽）。
+    let plain = close_output(
+        true,
+        true,
+        CloseMode::And,
+        vec![step_data(Some("fail"), 1.0)],
+        vec![],
+    );
+    assert!(
+        exec.execute_close_with_joins(&plain, &lookup)
+            .unwrap()
+            .is_none(),
+        "普通 close 的 where=false 抑制语义必须保持"
     );
 }
 

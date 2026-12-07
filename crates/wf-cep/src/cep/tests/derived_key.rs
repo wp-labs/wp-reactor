@@ -64,6 +64,7 @@ fn counting_plan(keys: Vec<FieldRef>, key_exprs: Vec<Option<Expr>>) -> MatchPlan
         event_steps: vec![step(vec![branch("e", count_ge(2.0))])],
         close_steps: vec![],
         close_mode: CloseMode::Or,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: std::collections::HashMap::new(),
         field_modes: Default::default(),

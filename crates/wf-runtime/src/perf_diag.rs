@@ -409,6 +409,7 @@ pub fn sentinel_record_output(rec: &SentinelRecord) -> OutputRecord {
         event_time_nanos: 0,
         machine_id: Arc::from("perf"),
         scope_key: "perf".into(),
+        lifecycle: Default::default(),
     }
 }
 
@@ -434,6 +435,7 @@ pub fn stage_record_output(current: usize) -> OutputRecord {
         event_time_nanos: 0,
         machine_id: Arc::from("perf"),
         scope_key: "perf".into(),
+        lifecycle: Default::default(),
     }
 }
 

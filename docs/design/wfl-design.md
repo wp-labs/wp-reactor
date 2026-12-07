@@ -38,6 +38,7 @@
 | `yield@vN` 与契约版本治理 | v2.1 强制能力 | ⚠️ 部分实现 | 已做 `@vN` 与 `meta.contract_version` 一致性检查；未做到“每条规则强制声明” |
 | `pattern name(...) { ... }` | 可组合规则片段 | ✅ 已实现 | 编译前文本展开，`wf explain` 可保留来源 |
 | `on each alias [where expr]` | 逐条无状态规则 | ✅ 已实现 | 不创建 match instance；不能作为 pipeline stage |
+| `match` 内 `resolve` 子句 | 告警生命周期（firing/resolved） | ✅ 已实现 | 语法/校验/计划 + `wf-cep` episode 状态机 + `wf-engine` 契约字段 + yield 元字段（`@__wfu_status` / `@__wfu_episode_*`）+ flush 收尾。尾项：专用 resolved 指标与 wfgen oracle。设计见 [alert-lifecycle-design.md](alert-lifecycle-design.md) |
 | `yield` 时间系统变量 | 告警时间语义字段 | ✅ 已实现 | `@event_first_time` / `@event_last_time` / `@evidence_start_time` / `@evidence_end_time` / `@window_start_time` / `@window_end_time` / `@emit_time` |
 | `yield` 引用 wfusion 元字段 | 输出元字段映射为普通字段 | ✅ 已实现 | 支持 `rule_name = @__wfu_rule_name`；左侧仍禁止 `__wfu_*` |
 | `yield preset` | 复用公共输出字段集合 | ✅ 已实现 | 支持 `yield preset name <params...> (...)` 与 `yield target : preset<args...> (...)` |
@@ -1660,6 +1661,33 @@ eos_emit_reason = "eos"          # 固定为 eos，供审计
 | CF2 | Reference 与 Runtime 的输出比较必须使用统一容差参数（`time_tolerance`、`score_tolerance`）。 |
 | CF3 | 任一层级失败都必须输出可复放最小样本（行集 + tick + 配置）。 |
 | CF4 | 发布流程默认阻断失败构建；仅允许带审计记录的人工 override。 |
+
+### 12.13 告警生命周期（`resolve`，已实现）
+
+设计全文见 [alert-lifecycle-design.md](alert-lifecycle-design.md)（含语法、episode 状态机、契约字段、性能与验收）。
+
+> **当前进度**：语法 / 校验 / 计划 / `wf-cep` episode 状态机 / `wf-engine` 契约字段 / yield 元字段 / flush 收尾均已落地；尾项：专用 resolved 指标与 wfgen oracle。
+
+```wfl
+match<host:1m:fixed> {
+    on event { x | avg > 8; }
+    resolve after 3m { x | avg < 7.2; }        // 或 resolve after 3m hysteresis 10%
+}
+```
+
+| ID | 规则 |
+|----|------|
+| RL1 | `resolve` 仅允许出现在 `match` 规则中；`on each` / `stats` 形态编译错误。 |
+| RL2 | `resolve` 仅允许出现在单 stage 规则中；`\|>` 管道内出现编译错误。 |
+| RL3 | 窗口必须为 `:fixed`；`sliding` / `session` / `hop` 编译错误（close 节拍不稳定，见设计文档 §7.2）。 |
+| RL4 | `resolve after <dur>` 的时间基准为**事件时间**：条件连续不成立 ≥ `dur` 才输出 `resolved`；不使用墙钟。 |
+| RL5 | `hysteresis` 与显式步骤块互斥；`hysteresis` 仅适用于 `on event` 为单分支且尾部为 `measure cmp 数值字面量` 的形态。 |
+| RL6 | `resolve` 与 `on event<accu>` 互斥。 |
+| RL7 | `resolve` 块的步骤语法与类型约束同 `on close`（T1/T3/T4、R1–R5 等）。 |
+| RL8 | 恢复由系统字段 `__wfu_status` 表达，**不新增** `AlertOrigin` 变体；`__wfu_origin == "close:*"` 仅表示窗口关闭，不得解释为恢复。 |
+| RL9 | `resolved` 记录的 `score` 在 close 上下文求值（常量 `score(...)` 等价于 last_score；动态 score 见设计文档 D5a）；`ends_at` = 最后一次命中窗口末端，而非 resolved 发射时刻。 |
+| RL10 | 显式 `resolve { ... }` 必须与 `on event` **结构镜像**（步骤数/分支数相同，每分支 source/field/guard/transforms/measure 相同），仅 `cmp`/`threshold` 可不同——运行时直接把恢复条件作用在事件步累加器上。 |
+| RL11 | `resolve` 与 `conv`（sort/top/dedup）暂互斥：conv 会把恢复事件从命中列表里截断。 |
 
 ---
 

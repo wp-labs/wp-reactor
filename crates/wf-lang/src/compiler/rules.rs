@@ -58,6 +58,7 @@ fn empty_match_plan() -> MatchPlan {
         event_steps: Vec::new(),
         close_steps: Vec::new(),
         close_mode: crate::ast::CloseMode::Or,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: std::collections::HashMap::new(),
         field_modes: Default::default(),

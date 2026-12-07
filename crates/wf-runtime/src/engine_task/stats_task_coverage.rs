@@ -228,6 +228,7 @@ fn stats_rule_plan() -> wf_lang::plan::RulePlan {
             event_steps: vec![],
             close_steps: vec![],
             close_mode: wf_lang::ast::CloseMode::And,
+            resolve: None,
             match_mode: wf_lang::ast::MatchMode::Seq,
             accu: false,
             seq: None,

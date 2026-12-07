@@ -76,11 +76,13 @@ pub use executor::{
 };
 pub use wf_cep::cep::apply_conv;
 pub use wf_cep::cep::close_is_qualified;
+pub use wf_cep::cep::close_produces_output;
 pub use wf_cep::cep::{
-    AsofLookup, BindData, CepStateMachine, CloseOutput, CloseReason, Event, FieldSource, JoinKey,
-    MACHINE_ID, MatchedContext, ScopeKey, SharedLimits, StepData, StepOutcome, StepProgress,
-    StepResult, Value, WindowLookup, compare_values, field_ref_name, numeric_cmp,
-    numeric_cmp_binop, numeric_eq, numeric_ne, precompute_join_then_keys, values_equal,
+    AsofLookup, BindData, CepStateMachine, CloseOutput, CloseReason, EpisodeResolution, Event,
+    FieldSource, JoinKey, MACHINE_ID, MatchedContext, ScopeKey, SharedLimits, StepData,
+    StepOutcome, StepProgress, StepResult, Value, WindowLookup, compare_values, field_ref_name,
+    numeric_cmp, numeric_cmp_binop, numeric_eq, numeric_ne, precompute_join_then_keys,
+    values_equal,
 };
 pub use wf_cep::cep::{EngineHashMap, EngineHashSet};
 pub(crate) use wf_cep::cep::{

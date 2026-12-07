@@ -490,6 +490,10 @@ impl RuleExecutor {
                                     emit_time_nanos: Some(emit_time_nanos),
                                     first_match_time_nanos: m.first_match_time_nanos,
                                     time_format: Some(self.output_config().time_format.as_str()),
+                                    status: None,
+                                    episode_id: None,
+                                    episode_start: None,
+                                    episode_end: None,
                                 };
                                 with_yield_eval_scope(|| {
                                     eval_yield_expr_with_meta(&field.value, ctx, yield_meta)
@@ -620,6 +624,10 @@ impl RuleExecutor {
                 emit_time_nanos: Some(emit_time_nanos),
                 first_match_time_nanos: matched.first_match_time_nanos,
                 time_format: Some(self.output_config().time_format.as_str()),
+                status: None,
+                episode_id: None,
+                episode_start: None,
+                episode_end: None,
             };
             // 预分配：yield 字段数静态已知——`Vec::from_iter` 对 filter_map
             // 迭代器无法预知长度，每事件渐进扩容（nexmark_hotpath 采样热点
@@ -688,6 +696,7 @@ impl RuleExecutor {
             event_time_nanos: matched.event_time_nanos,
             machine_id,
             scope_key,
+            lifecycle: Default::default(),
         })
     }
 }

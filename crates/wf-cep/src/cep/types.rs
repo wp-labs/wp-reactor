@@ -246,6 +246,18 @@ impl CloseReason {
 
 use wf_lang::ast::CloseMode;
 
+/// episode 的恢复事件（窗口关闭时判定）。
+///
+/// `starts_at` = 首命中窗口起点（桶对齐），`ends_at` = 最后一次命中窗口末端
+/// （不是 resolved 的发射时刻）——消费侧据此算真实持续时长。
+/// 见 `docs/design/alert-lifecycle-design.md` §7.1/§7.3。
+#[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq)]
+#[jumo(kind = "struct", domain = "Engine", module = "Engine.MatchEngine")]
+pub struct EpisodeResolution {
+    pub starts_at: i64,
+    pub ends_at: i64,
+}
+
 /// Output produced when an instance is closed (by timeout, flush, or eos).
 #[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
 #[jumo(kind = "struct", domain = "Engine", module = "Engine.MatchEngine")]
@@ -291,6 +303,13 @@ pub struct CloseOutput {
     pub row_fields: Option<std::sync::Arc<crate::rows::RowFields>>,
     /// 行字段列名（与 `row_fields` 配套, 按此列序 `value_at`; None = 无）。
     pub row_field_names: Option<std::sync::Arc<Vec<String>>>,
+    /// `Some` = 本次 close 是 episode 的**恢复事件**（不是告警命中）：条件已回落并
+    /// 满足 `resolve after`，引擎在同一条告警身份上输出 resolved。`None` = 普通
+    /// close（与引入生命周期前完全一致）。
+    ///
+    /// 恢复事件**不满足** [`crate::cep::close_is_qualified`]，因此不会被 conv
+    /// 的 top/dedup 吞掉（`apply_conv_filtered` 会把 non-qualifying 原样附回）。
+    pub resolved: Option<EpisodeResolution>,
 }
 
 // ---------------------------------------------------------------------------

@@ -232,15 +232,24 @@ impl FieldSource for RowEvent<'_> {
 /// per-row `DataRecord` materialization on the emit path); `flush_alerts`
 /// seals each target's builder into one `AlertColumnBatch` for the sink
 /// channel. See `AlertColumnBatch` for the memory rationale.
-#[derive(Default)]
 struct PendingAlertColumns {
     /// Yield targets are few (typically 1-2 per rule) — a linear scan beats
     /// hashing the target string on every append.
     by_target: Vec<(std::sync::Arc<str>, AlertColumnBuilder)>,
     count: usize,
+    /// 本规则是否启用生命周期列（`resolve`）。
+    lifecycle: bool,
 }
 
 impl PendingAlertColumns {
+    fn new(lifecycle: bool) -> Self {
+        Self {
+            by_target: Vec::new(),
+            count: 0,
+            lifecycle,
+        }
+    }
+
     /// 目标列 builder get-or-create（emit 路径 8 处同构，集中实现）：
     /// targets 少，线性扫；未命中尾插新建。返回借自 `self`（不借 target）。
     fn builder_for(&mut self, target: &Arc<str>) -> &mut AlertColumnBuilder {
@@ -251,10 +260,13 @@ impl PendingAlertColumns {
         let idx = match idx {
             Some(idx) => idx,
             None => {
-                self.by_target.push((
-                    std::sync::Arc::clone(target),
-                    AlertColumnBuilder::new(std::sync::Arc::clone(target)),
-                ));
+                let target = std::sync::Arc::clone(target);
+                let builder = if self.lifecycle {
+                    AlertColumnBuilder::new_with_lifecycle(std::sync::Arc::clone(&target))
+                } else {
+                    AlertColumnBuilder::new(std::sync::Arc::clone(&target))
+                };
+                self.by_target.push((target, builder));
                 self.by_target.len() - 1
             }
         };

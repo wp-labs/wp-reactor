@@ -36,6 +36,7 @@ fn sample_close(close_mode: CloseMode, event_ok: bool, close_ok: bool) -> CloseO
         last_event_nanos: 1_000,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     }
 }
 

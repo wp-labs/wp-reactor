@@ -259,7 +259,51 @@ pub(super) fn evaluate_close(
         window_start_time_nanos: instance.created_at,
         window_end_time_nanos: watermark_nanos,
         first_match_time_nanos,
+        resolved: None,
     }
+}
+
+/// 生命周期恢复条件是否成立（轻量：不构建 `StepData`）。
+///
+/// `resolve` 步骤按**位置对齐**事件步骤的累积器求值——这是"per-event 零成本"的
+/// 前提（不为恢复条件另建一套累加器，见
+/// `docs/design/alert-lifecycle-design.md` §10.2.2 / D3）。结构镜像
+/// （步骤数、source/field/measure/transforms/guard 一致，只有 cmp/threshold 可不同）
+/// 由 checker 在编译期强制。
+///
+/// 返回 `true` = 条件已回落到恢复门槛（迟滞下界）。无限值/未对齐时返回 `false`
+/// （宁可不恢复，也不发假恢复）。
+pub(super) fn resolve_condition_holds(
+    plan: &MatchPlan,
+    step_states: &[StepState],
+    reason: CloseReason,
+) -> bool {
+    let Some(resolve) = &plan.resolve else {
+        return false;
+    };
+    if resolve.steps.is_empty() {
+        return false;
+    }
+    // 防御：步骤数必须与事件步累加器对齐（checker R6b 已强制）。未对齐时
+    // `zip` 会截断而 `.all` 可能真空为真 → 假恢复；宁可不恢复。
+    if step_states.len() < resolve.steps.len() {
+        return false;
+    }
+    // close 步骤的 guard 可用 `close_reason`，与 close 求值保持同一合成事件。
+    let synthetic_event = Event {
+        fields: {
+            let mut m = EngineHashMap::default();
+            m.insert("close_reason".into(), Value::Str(reason.as_str().into()));
+            m
+        },
+    };
+    resolve
+        .steps
+        .iter()
+        .zip(step_states)
+        .all(|(step_plan, step_state)| {
+            evaluate_close_step(step_plan, step_state, &synthetic_event).is_some()
+        })
 }
 
 pub(super) fn evidence_time_range<'a>(

@@ -263,6 +263,9 @@ fn advance_any_mode<E: FieldSource>(
     }
 
     if instance.satisfied_flags.iter().all(|&f| f) {
+        // 本窗口的事件条件已满足（含被限速抑制的情况）——生命周期据此刷新
+        // episode，限速只影响“是否发出告警”，不影响“条件是否成立”。
+        instance.fired_in_window = true;
         // Rate limiting before emitting (mirror the no-close path).
         if let Some(on_exceed) = view.throttle_exceeded(now_nanos) {
             match on_exceed {
@@ -463,6 +466,8 @@ fn emit_phase<E: FieldSource>(
 ) -> StepResult {
     let plan = view.plan;
     if plan.close_steps.is_empty() {
+        // 事件路径命中（close-less 即 OR）：生命周期标记在限速前落盘。
+        instance.fired_in_window = true;
         // Rate limiting check before emitting
         if let Some(on_exceed) = view.throttle_exceeded(now_nanos) {
             match on_exceed {
@@ -499,6 +504,7 @@ fn emit_phase<E: FieldSource>(
         StepResult::Matched(ctx)
     } else if plan.close_mode == CloseMode::Or {
         // OR mode: emit from event path immediately, keep instance alive for close
+        instance.fired_in_window = true;
         if let Some(on_exceed) = view.throttle_exceeded(now_nanos) {
             match on_exceed {
                 ExceedAction::Throttle | ExceedAction::DropOldest => {

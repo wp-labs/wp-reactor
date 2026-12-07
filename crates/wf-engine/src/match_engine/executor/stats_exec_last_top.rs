@@ -764,6 +764,7 @@ fn stats_close_columnar_resolves_key_fields_in_entity_and_yield() {
             event_steps: vec![],
             close_steps: vec![],
             close_mode: CloseMode::And,
+            resolve: None,
             match_mode: MatchMode::Seq,
             accu: false,
             seq: None,

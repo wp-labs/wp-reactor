@@ -1,0 +1,361 @@
+//! `resolve`（告警生命周期）checker 校验用例：
+//! R2 单 stage / R3 `:fixed` / R4 hysteresis 适用性 / R5 accu 互斥 /
+//! R6 步骤约束 / R8 lint，以及 phase-2 的"尚未执行"告警。
+
+use super::*;
+
+fn schemas() -> Vec<WindowSchema> {
+    vec![auth_events_window(), output_window()]
+}
+
+fn warnings(input: &str) -> Vec<String> {
+    let file = parse_wfl(input).expect("parse should succeed");
+    check_wfl(&file, &schemas())
+        .into_iter()
+        .filter(|e| e.severity == Severity::Warning)
+        .map(|e| e.message)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 通过路径
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resolve_explicit_steps_on_fixed_window_ok() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        resolve after 2m { e | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+}
+
+#[test]
+fn resolve_hysteresis_on_single_numeric_threshold_ok() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | avg > 8; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+}
+
+#[test]
+fn resolve_coexists_with_close_block_ok() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 1; }
+        and close { e | count >= 2; }
+        resolve after 2m { e | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+}
+
+// ---------------------------------------------------------------------------
+// R2 / R3 / R5
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resolve_requires_fixed_window() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m> {
+        on event { e | count >= 3; }
+        resolve after 2m { e | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "requires a `:fixed` window");
+}
+
+#[test]
+fn resolve_rejected_with_accu() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event<accu> { e | count >= 3; }
+        resolve after 2m { e | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "on event<accu>");
+}
+
+#[test]
+fn resolve_rejected_in_pipeline_stage() {
+    let input = r#"
+rule pipe_resolve {
+    events { d : fw_events }
+    match<sip,dport:5m> {
+        on event { ev: d | count >= 1; }
+        on close { d | count >= 3; }
+    }
+    |> match<sip:10m:fixed> {
+        on event { _in | count >= 1; }
+        resolve after 2m { _in | count <= 1; }
+    } -> score(80.0)
+    entity(ip, _in.sip)
+    yield out (x = _in.sip)
+}
+"#;
+    let sch = vec![fw_events_window(), output_window()];
+    assert_has_error(input, &sch, "single-stage rules");
+}
+
+// ---------------------------------------------------------------------------
+// R4：hysteresis 形态
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hysteresis_rejected_with_guard() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e && e.action == "cpu" | count >= 3; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "single branch");
+}
+
+#[test]
+fn hysteresis_rejected_on_computed_threshold() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | avg > e.count; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "numeric literal threshold");
+}
+
+#[test]
+fn hysteresis_rejected_on_equality() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | count == 3; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "==` / `!=");
+}
+
+#[test]
+fn hysteresis_rejects_out_of_range_percent() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | avg > 8; }
+        resolve after 2m hysteresis 120%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "must be in (0, 100)");
+}
+
+// ---------------------------------------------------------------------------
+// R6b：resolve 步骤必须与 on event 结构镜像
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resolve_rejects_structural_mismatch() {
+    // fire 用 count，resolve 用 avg → 无法复用同一累加器
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        resolve after 2m { e.count | avg < 2; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "must mirror the `on event` step");
+}
+
+#[test]
+fn resolve_rejects_step_count_mismatch() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        resolve after 2m { e | count <= 1; e | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "must mirror the `on event` block");
+}
+
+#[test]
+fn resolve_accepts_matching_guard() {
+    // 结构镜像允许保留相同 guard（只允许比较符/阈值不同）。
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e && e.action == "cpu" | count >= 3; }
+        resolve after 2m { e && e.action == "cpu" | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+}
+
+#[test]
+fn resolve_rejects_guard_mismatch() {
+    // guard 不同 → 无法复用同一累积器（R6b）。
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e && e.action == "cpu" | count >= 3; }
+        resolve after 2m { e && e.action == "mem" | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "must mirror the `on event` step");
+}
+
+#[test]
+fn resolve_rejects_transform_mismatch() {
+    // fire 带 distinct 变换、resolve 不带 → 度量不是同一口径（R6b）。
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | distinct | sum >= 3; }
+        resolve after 2m { e | sum <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "must mirror the `on event` step");
+}
+
+// ---------------------------------------------------------------------------
+// R8 lint + phase-2 告警
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resolve_warns_when_after_shorter_than_window() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        resolve after 30s { e | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    let warn = warnings(input);
+    assert!(
+        warn.iter().any(|w| w.contains("shorter than the window")),
+        "expected after<window lint, got {warn:?}"
+    );
+}
+
+#[test]
+fn resolve_rejected_with_conv() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        resolve after 2m { e | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+    conv { sort(-count) | top(1) ; }
+}
+"#;
+    assert_has_error(input, &schemas(), "together with `conv`");
+}
+
+#[test]
+fn resolve_rejects_non_constant_threshold() {
+    // 恢复谓词在 close 上下文的合成事件里求值（只有 close_reason）——阈值引用
+    // 事件字段永远折叠不出 → 永不成立。编译期就拒绝，避免“永不恢复”的静默错。
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        resolve after 2m { e | count <= e.count; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "compile-time constant");
+}
+
+#[test]
+fn resolve_accepts_constant_let_threshold() {
+    // 规则级常量 let 阈值在检查/编译期内联为字面量（issue #90），与手写 7.2 等价。
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    let T = 7.2
+    match<sip:1m:fixed> {
+        on event { e.count | avg > 8; }
+        resolve after 2m { e.count | avg <= T; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+}

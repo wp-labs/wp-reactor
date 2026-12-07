@@ -1,0 +1,248 @@
+//! `resolve` 子句语义校验（告警生命周期，见
+//! `docs/design/alert-lifecycle-design.md` §6）：
+//!
+//! - R2 单 stage 规则；R3 `:fixed` 窗口；R4 `hysteresis` 形态与适用性；
+//! - R5 与 `on event<accu>` 互斥；R6 步骤约束复用 close 步校验；
+//! - R8 lint：`after` 小于窗口时长时提示。
+//!
+//! 恢复是 episode 的状态流转而非新检测事件，因此校验重点是"窗口必须有稳定
+//! 节拍"（`:fixed`）与"迟滞形态必须可机械展开"（单分支 + 数值字面量阈值）。
+
+use std::collections::HashSet;
+
+use crate::ast::{CmpOp, Expr, MatchClause, WindowMode};
+use crate::checker::scope::Scope;
+use crate::checker::{CheckError, Severity};
+
+use super::steps;
+
+pub(crate) fn check_resolve(
+    match_clause: &MatchClause,
+    scope: &Scope<'_>,
+    lets: &[crate::ast::LetDecl],
+    is_pipeline_stage: bool,
+    rule_name: &str,
+    errors: &mut Vec<CheckError>,
+) {
+    let Some(resolve) = &match_clause.resolve else {
+        return;
+    };
+
+    // R2：`resolve` 只能在单 stage 规则上（stage 链的 episode 身份未定义）。
+    if is_pipeline_stage {
+        error(
+            errors,
+            rule_name,
+            "`resolve` is only supported on single-stage rules (not inside `|>` pipelines)",
+        );
+    }
+
+    // R3：close 节拍必须稳定。sliding 的实例周期随 fire 漂移、session 的 close
+    // 本身就是"静默超时"、hop 是重叠桶——三者都不能作为恢复判定的节拍。
+    if !matches!(match_clause.window_mode, WindowMode::Fixed) {
+        error(
+            errors,
+            rule_name,
+            "`resolve` requires a `:fixed` window (`match<key:<dur>:fixed>`); \
+             sliding/session/hop close beats are not stable enough for recovery",
+        );
+    }
+
+    // R5：`accu` 会在窗口内重复 fire，与状态流转冲突（且会把 per-fire 查找
+    // 放大成 per-event，见设计文档 §10.2.4）。
+    if match_clause.accu {
+        error(
+            errors,
+            rule_name,
+            "`resolve` is not supported together with `on event<accu>`",
+        );
+    }
+
+    // R4：`hysteresis` 与显式步骤块互斥；二者至少存在一个。
+    match (resolve.hysteresis_percent, resolve.steps.is_empty()) {
+        (Some(_), false) => error(
+            errors,
+            rule_name,
+            "`hysteresis` and an explicit `resolve { ... }` block are mutually exclusive",
+        ),
+        (Some(pct), true) => check_hysteresis_shape(match_clause, pct, rule_name, errors),
+        (None, true) => error(
+            errors,
+            rule_name,
+            "`resolve` requires either `hysteresis <pct>%` or an explicit `{ ... }` step block",
+        ),
+        (None, false) => check_mirrors_event_steps(match_clause, rule_name, errors),
+    }
+
+    // R6：恢复条件步骤的 alias / 字段 / 度量约束与 `on close` 完全一致。
+    // 标签用独立集合：resolve 标签不参与 on_event/close 的标签空间（它最后求值，
+    // 也不被 yield 引用）。
+    let mut labels_seen = HashSet::new();
+    steps::check_match_steps(
+        &resolve.steps,
+        scope,
+        rule_name,
+        lets,
+        errors,
+        &mut labels_seen,
+    );
+
+    // R8：`after` 小于一个窗口时长 ≈ "首个不合格窗口即恢复"，通常不是本意。
+    if resolve.after < match_clause.duration {
+        warning(
+            errors,
+            rule_name,
+            format!(
+                "`resolve after {}s` is shorter than the window ({}s): the first non-qualifying \
+                 window resolves immediately; consider `after` >= the window length",
+                resolve.after.as_secs(),
+                match_clause.duration.as_secs()
+            ),
+        );
+    }
+
+    // 运行时尚未消费 resolve（phase 2：wf-cep/wf-engine）。在此显式告警，
+    // 避免用户以为写了 `resolve` 就会收到恢复通知。
+    // —— Phase 2a/2b 已接入（wf-cep 输出 + wf-engine 契约列），此处告警已移除。
+}
+
+/// `hysteresis <pct>%` 的适用性：必须能机械展开成"翻转比较符 + 缩放阈值"。
+fn check_hysteresis_shape(
+    match_clause: &MatchClause,
+    pct: f64,
+    rule_name: &str,
+    errors: &mut Vec<CheckError>,
+) {
+    if !(pct > 0.0 && pct < 100.0) {
+        error(
+            errors,
+            rule_name,
+            format!("`hysteresis` percentage must be in (0, 100), got `{pct}%`"),
+        );
+    }
+
+    // 恰好一个 `on event` 步骤、单分支、无 `&&` guard。
+    let single_branch = match match_clause.on_event.as_slice() {
+        [step] => match step.branches.as_slice() {
+            [branch] => branch.guard.is_none(),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !single_branch {
+        error(
+            errors,
+            rule_name,
+            "`hysteresis` requires exactly one `on event` step with a single branch and no `&&` guard; \
+             write an explicit resolve block instead: `resolve after <dur> { <alias> | <measure> <cmp> <threshold>; }`",
+        );
+        return;
+    }
+
+    let branch = &match_clause.on_event[0].branches[0];
+    if !matches!(
+        branch.pipe.cmp,
+        CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le
+    ) {
+        error(
+            errors,
+            rule_name,
+            "`hysteresis` is not applicable to `==` / `!=` thresholds (no monotone recovery)",
+        );
+    }
+    if !matches!(branch.pipe.threshold, Expr::Number(_)) {
+        error(
+            errors,
+            rule_name,
+            "`hysteresis` requires a numeric literal threshold (e.g. `avg > 8`); \
+             write an explicit resolve block for computed thresholds",
+        );
+    }
+}
+
+/// R6b：显式 `resolve { ... }` 步骤必须与 `on event` 步**结构镜像**。
+///
+/// 运行时把恢复条件直接作用在事件步的累积器上（不为它另建累加器，换 per-event
+/// 零成本），因此两者必须同源同度量；**只有比较符与阈值可以不同**。
+fn check_mirrors_event_steps(
+    match_clause: &MatchClause,
+    rule_name: &str,
+    errors: &mut Vec<CheckError>,
+) {
+    let Some(resolve) = &match_clause.resolve else {
+        return;
+    };
+    if resolve.steps.is_empty() {
+        return; // hysteresis 形态（编译期生成，天然镜像）
+    }
+    if resolve.steps.len() != match_clause.on_event.len() {
+        error(
+            errors,
+            rule_name,
+            format!(
+                "`resolve` must mirror the `on event` block structurally: got {} resolve step(s) for {} event step(s)",
+                resolve.steps.len(),
+                match_clause.on_event.len()
+            ),
+        );
+        return;
+    }
+    for (step_idx, (rstep, estep)) in resolve
+        .steps
+        .iter()
+        .zip(match_clause.on_event.iter())
+        .enumerate()
+    {
+        if rstep.branches.len() != estep.branches.len() {
+            error(
+                errors,
+                rule_name,
+                format!(
+                    "`resolve` step {} must have the same number of branches as the `on event` step ({} vs {})",
+                    step_idx + 1,
+                    rstep.branches.len(),
+                    estep.branches.len()
+                ),
+            );
+            continue;
+        }
+        for (branch_idx, (rb, eb)) in rstep.branches.iter().zip(estep.branches.iter()).enumerate() {
+            let mirrored = rb.source == eb.source
+                && rb.field == eb.field
+                && rb.guard == eb.guard
+                && rb.pipe.transforms == eb.pipe.transforms
+                && rb.pipe.measure == eb.pipe.measure;
+            if !mirrored {
+                error(
+                    errors,
+                    rule_name,
+                    format!(
+                        "`resolve` step {} branch {} must mirror the `on event` step \
+                         (same source/field/guard/transforms/measure); only the comparison \
+                         and threshold may differ",
+                        step_idx + 1,
+                        branch_idx + 1
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn error(errors: &mut Vec<CheckError>, rule_name: &str, message: impl Into<String>) {
+    errors.push(CheckError {
+        severity: Severity::Error,
+        rule: Some(rule_name.to_string()),
+        test: None,
+        message: message.into(),
+    });
+}
+
+fn warning(errors: &mut Vec<CheckError>, rule_name: &str, message: impl Into<String>) {
+    errors.push(CheckError {
+        severity: Severity::Warning,
+        rule: Some(rule_name.to_string()),
+        test: None,
+        message: message.into(),
+    });
+}

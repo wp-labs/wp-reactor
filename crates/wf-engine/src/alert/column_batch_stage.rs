@@ -22,6 +22,16 @@ use super::*;
 
 impl AlertColumnBuilder {
     pub fn new(target: Arc<str>) -> Self {
+        Self::with_lifecycle(target, false)
+    }
+
+    /// 启用生命周期列（`__wfu_status` / `__wfu_episode_*`）。仅对写了 `resolve`
+    /// 的规则使用：未启用的批次 schema 与引入前逐字节一致。
+    pub fn new_with_lifecycle(target: Arc<str>) -> Self {
+        Self::with_lifecycle(target, true)
+    }
+
+    fn with_lifecycle(target: Arc<str>, lifecycle: bool) -> Self {
         Self {
             target,
             len: 0,
@@ -39,6 +49,8 @@ impl AlertColumnBuilder {
             layout_cache: Vec::new(),
             scratch: Vec::new(),
             staged: Vec::new(),
+            lifecycle: lifecycle.then(LifecycleColumns::default),
+            lifecycle_enabled: lifecycle,
         }
     }
 
@@ -112,6 +124,11 @@ impl AlertColumnBuilder {
         self.fired_at.push(record.fired_at.clone());
         Self::push_system_row(&mut self.emit_time, Arc::clone(&record.emit_time));
         Self::push_system_row(&mut self.summary, Arc::clone(&record.summary));
+        if let Some(lifecycle) = &mut self.lifecycle {
+            // 列在首条 resolved 时创建/回填：前序 firing 行为空值。
+            lifecycle.backfill(self.len);
+            lifecycle.push_record(&record.lifecycle);
+        }
         for (col_idx, meta, value) in scratch.drain(..) {
             let col = &mut self.yield_cols[col_idx];
             col.metas.push(meta);

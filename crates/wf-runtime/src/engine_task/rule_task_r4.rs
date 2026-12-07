@@ -79,6 +79,7 @@ pub(super) fn minimal_plan() -> RulePlan {
             event_steps: vec![],
             close_steps: vec![],
             close_mode: wf_lang::ast::CloseMode::And,
+            resolve: None,
             match_mode: wf_lang::ast::MatchMode::Seq,
             accu: false,
             seq: None,
@@ -265,6 +266,7 @@ pub(super) fn machine_rule() -> (RulePlan, CepStateMachine) {
         }],
         close_steps: vec![],
         close_mode: wf_lang::ast::CloseMode::Or,
+        resolve: None,
         tracked_bind_aliases: HashSet::from(["fail".to_string()]),
         tracked_bind_fields: HashMap::new(),
         field_modes: Default::default(),
@@ -330,6 +332,7 @@ fn record_with(target: &str, event_time_nanos: i64) -> OutputRecord {
         event_time_nanos,
         machine_id: Arc::from(""),
         scope_key: "".into(),
+        lifecycle: Default::default(),
     }
 }
 

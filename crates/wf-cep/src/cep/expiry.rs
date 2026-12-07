@@ -9,9 +9,10 @@ use wf_lang::ast::CloseMode;
 use wf_lang::plan::{ConvPlan, ExceedAction, WindowSpec};
 
 use super::close::evaluate_close;
+use super::close::resolve_condition_holds;
 use super::key::{InstanceKey, scope_key_from_values};
 use super::types::{CloseOutput, CloseReason, Value};
-use super::{CepStateMachine, apply_conv_filtered, fail_rule, throttle_allows};
+use super::{CepStateMachine, apply_conv_filtered, close_is_qualified, fail_rule, throttle_allows};
 
 /// Max expiry candidates processed per `scan_expired_at` call (incremental
 /// expiry). Bounds each sweep so a far-ahead watermark cannot pop the whole
@@ -147,15 +148,28 @@ impl CepStateMachine {
             if let Some(instance) = self.remove_instance(&key) {
                 // P1②: expiry is a permanent remove — release its slot.
                 self.release_shared_instance();
-                let skip_close = skip_non_alerting
+                let fired = instance.fired_in_window;
+                let tracking = self.plan.resolve.is_some();
+                let has_episode = tracking && self.episodes.contains_key(&key.scope_key);
+                let base_skip = skip_non_alerting
                     && self.plan.close_steps.is_empty()
                     && match self.plan.close_mode {
                         CloseMode::And => !instance.event_ok,
                         CloseMode::Or => true,
                     };
+                // 生命周期：无 open episode 且本桶未命中时，本次 close 对 episode 无
+                // 影响（与引入 resolve 前完全等价）；否则必须求值以刷新/恢复。
+                let skip_close = base_skip && !(tracking && (fired || has_episode));
                 if skip_close {
                     continue;
                 }
+                let window_start = instance.created_at;
+                let resolve_holds = !fired
+                    && resolve_condition_holds(
+                        &self.plan,
+                        &instance.step_states,
+                        CloseReason::Timeout,
+                    );
                 let mut output = evaluate_close(
                     &self.rule_name,
                     &self.plan,
@@ -165,6 +179,20 @@ impl CepStateMachine {
                     current_expire,
                     self.processing_wall_nanos,
                 );
+                // 限定性必须在限速**之前**判定（`rate_limit_close` 会改写 close_ok）。
+                let qualified = close_is_qualified(&output) || fired;
+                let resolved = self.update_episode_on_close(
+                    &key.scope_key,
+                    window_start,
+                    current_expire,
+                    qualified,
+                    resolve_holds,
+                );
+                if resolved.is_none() && base_skip {
+                    // 原本就被跳过的非告警 close：只为 episode 状态求值，不产出记录。
+                    continue;
+                }
+                output.resolved = resolved;
                 self.rate_limit_close(&mut output, current_expire);
                 results.push(output);
             }
@@ -328,6 +356,10 @@ impl CepStateMachine {
                 if incomplete {
                     continue;
                 }
+                let fired = instance.fired_in_window;
+                let window_start = instance.created_at;
+                let resolve_holds =
+                    !fired && resolve_condition_holds(&self.plan, &instance.step_states, reason);
                 let mut output = evaluate_close(
                     &self.rule_name,
                     &self.plan,
@@ -336,6 +368,14 @@ impl CepStateMachine {
                     reason,
                     wm,
                     self.processing_wall_nanos,
+                );
+                let qualified = close_is_qualified(&output) || fired;
+                output.resolved = self.update_episode_on_close(
+                    &key.scope_key,
+                    window_start,
+                    wm,
+                    qualified,
+                    resolve_holds,
                 );
                 self.rate_limit_close(&mut output, wm);
                 results.push(output);

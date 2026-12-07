@@ -302,6 +302,7 @@ fn q4_q6_plan(fixed: bool) -> MatchPlan {
             vec![]
         },
         close_mode: if fixed { CloseMode::And } else { CloseMode::Or },
+        resolve: None,
         tracked_bind_aliases: HashSet::from(["b".to_string()]),
         tracked_bind_fields: {
             let mut m = std::collections::HashMap::new();
@@ -355,6 +356,7 @@ fn q5_q7_plan(max_measure: bool) -> MatchPlan {
             }],
         }],
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::from(["b".to_string()]),
         tracked_bind_fields: {
             let mut m = std::collections::HashMap::new();
@@ -404,6 +406,7 @@ fn q11_q12_plan(session: bool) -> MatchPlan {
             }],
         }],
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::from(["b".to_string()]),
         tracked_bind_fields: {
             let mut m = std::collections::HashMap::new();
@@ -441,6 +444,7 @@ fn q13_rule() -> RulePlan {
             }],
             close_steps: vec![],
             close_mode: CloseMode::Or,
+            resolve: None,
             tracked_bind_aliases: HashSet::from(["b".to_string()]),
             tracked_bind_fields: std::collections::HashMap::new(),
             field_modes: Default::default(),
@@ -662,6 +666,7 @@ fn q16_plan() -> MatchPlan {
             .map(|b| StepPlan { branches: vec![b] })
             .collect(),
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::from(["b".to_string()]),
         tracked_bind_fields: {
             let mut m = std::collections::HashMap::new();
@@ -735,6 +740,7 @@ fn q17_plan() -> MatchPlan {
             .map(|b| StepPlan { branches: vec![b] })
             .collect(),
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::from(["b".to_string()]),
         tracked_bind_fields: {
             let mut m = std::collections::HashMap::new();
@@ -784,6 +790,7 @@ fn q18_plan() -> MatchPlan {
             }],
         }],
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::from(["b".to_string()]),
         tracked_bind_fields: {
             let mut m = std::collections::HashMap::new();
@@ -1119,6 +1126,7 @@ fn close_output(rule: &str, scope_key: Vec<Value>, label: &str, measure: f64) ->
         last_event_nanos: 0,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     }
 }
 

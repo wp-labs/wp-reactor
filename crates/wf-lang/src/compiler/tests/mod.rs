@@ -15,6 +15,7 @@ mod edge;
 mod join_family;
 mod keys_entity;
 mod pipeline;
+mod resolve;
 mod seq;
 mod yield_score;
 

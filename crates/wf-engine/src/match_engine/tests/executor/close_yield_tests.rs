@@ -62,6 +62,7 @@ fn execute_close_yield_can_reference_score() {
         last_event_nanos: 123,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -152,6 +153,7 @@ fn execute_close_yield_can_reference_time_system_vars() {
         last_event_nanos: 3_000_000_000,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -217,6 +219,7 @@ fn execute_close_yield_can_reference_first_match_time() {
         last_event_nanos: 3_000_000_000,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -310,6 +313,7 @@ fn execute_close_yield_can_use_count_label_inside_if_and_concat() {
         last_event_nanos: 123,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -419,6 +423,7 @@ fn execute_close_yield_can_use_avg_on_field() {
         last_event_nanos: 123,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -553,6 +558,7 @@ fn execute_close_yield_can_use_bind_alias_aggregates() {
         last_event_nanos: 123,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -791,6 +797,7 @@ fn execute_close_yield_can_use_fmt_with_count() {
         last_event_nanos: 123,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();

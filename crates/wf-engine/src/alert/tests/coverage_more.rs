@@ -153,6 +153,7 @@ fn output_record_derive_serialize_skips_internal_fields() {
         event_time_nanos: 0,
         machine_id: "m1".into(),
         scope_key: Arc::from("a=1"),
+        lifecycle: Default::default(),
     };
     let json = serde_json::to_value(&record).unwrap();
     // Serde-serialized fields.
@@ -198,6 +199,7 @@ fn to_data_record_untyped_yield_lanes() {
         event_time_nanos: 0,
         machine_id: Arc::from(""),
         scope_key: "".into(),
+        lifecycle: Default::default(),
     };
     let record = output.to_data_record().expect("record");
     assert_eq!(record.field("s").unwrap().get_meta(), &DataType::Chars);

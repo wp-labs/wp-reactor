@@ -35,6 +35,7 @@ fn sample_record(yield_fields: Vec<(Arc<str>, Value)>) -> OutputRecord {
         event_time_nanos: 0,
         machine_id: Arc::from(""),
         scope_key: Arc::from(""),
+        lifecycle: Default::default(),
     }
 }
 

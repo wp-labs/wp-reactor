@@ -40,6 +40,25 @@ pub struct CloseBlock {
     pub steps: Vec<MatchStep>,
 }
 
+/// `resolve after <dur> [hysteresis <pct>% | { <steps> }]` — 告警恢复条件。
+///
+/// 恢复是 episode 的生命周期状态，不是新的检测事件：引擎在同一条告警身份上
+/// 输出 `status = resolved`（见 `docs/design/alert-lifecycle-design.md` §5/§7）。
+///
+/// `hysteresis_percent` 与 `steps` **互斥**：前者是简单阈值守卫的百分比迟滞糖
+/// （编译期展开为显式步骤），后者是任意恢复条件（语法同 `on close`）。
+#[non_exhaustive]
+#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
+#[jumo(kind = "struct", domain = "Lang", module = "Lang.LangMatch")]
+pub struct ResolveClause {
+    /// 条件连续不成立的时长（事件时间）→ 输出 resolved。
+    pub after: Duration,
+    /// 百分比迟滞（如 `10%` 存 10.0）；仅对单分支 `measure cmp 数值字面量` 有效。
+    pub hysteresis_percent: Option<f64>,
+    /// 显式恢复条件步骤；`hysteresis_percent` 形态下为空。
+    pub steps: Vec<MatchStep>,
+}
+
 /// Ordering mode of an `on event` block.
 #[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[jumo(kind = "state", domain = "Lang", module = "Lang.LangMatch")]
@@ -51,7 +70,7 @@ pub enum MatchMode {
     Any,
 }
 
-/// `match<keys:dur[:fixed]> { [key {...}] on event [seq|any] { ... } [on close|and close { ... }] }`
+/// `match<keys:dur[:fixed]> { [key {...}] on event [seq|any] { ... } [on close|and close { ... }] [resolve after ...] }`
 #[non_exhaustive]
 #[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
 #[jumo(kind = "struct", domain = "Lang", module = "Lang.LangMatch")]
@@ -62,6 +81,8 @@ pub struct MatchClause {
     pub window_mode: WindowMode,
     pub on_event: Vec<MatchStep>,
     pub on_close: Option<CloseBlock>,
+    /// `resolve after ...` — 告警恢复条件（生命周期）；`None` = 旧行为。
+    pub resolve: Option<ResolveClause>,
     /// Ordering mode of the `on event` block. Default: `Seq`.
     pub match_mode: MatchMode,
     /// Ordered-sequence constraints (`on event seq { ... }`): `within` / `not` /
@@ -83,6 +104,7 @@ impl MatchClause {
             window_mode: WindowMode::Sliding,
             on_event: Vec::new(),
             on_close: None,
+            resolve: None,
             match_mode: MatchMode::Seq,
             seq: None,
             accu: false,

@@ -78,6 +78,10 @@ fn full_meta() -> YieldMeta<'static> {
         emit_time_nanos: Some(1_700_000_000_002_000_000),
         first_match_time_nanos: None,
         time_format: Some("%Y-%m-%d"),
+        status: None,
+        episode_id: None,
+        episode_start: None,
+        episode_end: None,
     }
 }
 

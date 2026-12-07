@@ -25,8 +25,9 @@ use smol_str::SmolStr;
 use std::sync::Arc;
 
 use wf_lang::wfu_meta::{
-    WFU_CLOSE_REASON, WFU_EMIT_TIME, WFU_ENTITY_ID, WFU_ENTITY_TYPE, WFU_FIRED_AT, WFU_ID,
-    WFU_ORIGIN, WFU_RULE_NAME, WFU_SCORE, WFU_SUMMARY,
+    WFU_CLOSE_REASON, WFU_EMIT_TIME, WFU_ENTITY_ID, WFU_ENTITY_TYPE, WFU_EPISODE_END_TIME,
+    WFU_EPISODE_ID, WFU_EPISODE_START_TIME, WFU_FIRED_AT, WFU_ID, WFU_ORIGIN, WFU_RULE_NAME,
+    WFU_SCORE, WFU_STATUS, WFU_SUMMARY,
 };
 use wp_model_core::model::{DataRecord, DataType, Field, FieldStorage, Value as ModelValue};
 
@@ -106,6 +107,59 @@ pub struct AlertColumnBatch {
     summary: ColumnData<Arc<str>>,
     /// Yield columns (layout follows the first appended record).
     yield_cols: Vec<YieldCol>,
+    /// 生命周期列（`__wfu_status` / `__wfu_episode_*`）。`None` = 未启用
+    /// （未写 `resolve` 的规则），批 schema 与引入前逐字节一致。
+    lifecycle: Option<LifecycleColumns>,
+}
+
+/// 生命周期列（仅 resolved 行有值；firing 行为空串，读时跳过）。
+#[derive(::jumo_derive::Jumo, Debug, Clone, Default)]
+#[jumo(kind = "struct", domain = "Engine", module = "Engine.AlertOutput")]
+pub(crate) struct LifecycleColumns {
+    status: Vec<Arc<str>>,
+    episode_id: Vec<SmolStr>,
+    episode_start: Vec<Arc<str>>,
+    episode_end: Vec<Arc<str>>,
+}
+
+impl LifecycleColumns {
+    /// 补齐到 `n` 行（空值 = firing）——列在首条 resolved 时创建，需回填前序行。
+    fn backfill(&mut self, n: usize) {
+        while self.status.len() < n {
+            self.status.push(Arc::from(""));
+            self.episode_id.push(SmolStr::default());
+            self.episode_start.push(Arc::from(""));
+            self.episode_end.push(Arc::from(""));
+        }
+    }
+
+    fn push_record(&mut self, lifecycle: &super::types::AlertLifecycle) {
+        let resolved = lifecycle.status == super::types::AlertStatus::Resolved;
+        self.status.push(if resolved {
+            Arc::from(lifecycle.status.as_str())
+        } else {
+            Arc::from("")
+        });
+        self.episode_id.push(
+            lifecycle
+                .episode_id
+                .as_deref()
+                .map(SmolStr::from)
+                .unwrap_or_default(),
+        );
+        self.episode_start.push(
+            lifecycle
+                .episode_start
+                .clone()
+                .unwrap_or_else(|| Arc::from("")),
+        );
+        self.episode_end.push(
+            lifecycle
+                .episode_end
+                .clone()
+                .unwrap_or_else(|| Arc::from("")),
+        );
+    }
 }
 
 #[derive(::jumo_derive::Jumo)]
@@ -221,6 +275,44 @@ impl AlertColumnBatch {
                     )));
                 }
             }
+            // 生命周期：仅 resolved 行携带（firing 行保持旧字段集）。
+            if let Some(lc) = &self.lifecycle
+                && let Some(status) = lc.status.get(row)
+                && &**status == "resolved"
+            {
+                record.push(FieldStorage::from_owned(Field::new(
+                    DataType::Chars,
+                    WFU_STATUS,
+                    ModelValue::from(&**status),
+                )));
+                if let Some(id) = lc.episode_id.get(row)
+                    && !id.is_empty()
+                {
+                    record.push(FieldStorage::from_owned(Field::new(
+                        DataType::Chars,
+                        WFU_EPISODE_ID,
+                        ModelValue::from(id.as_str()),
+                    )));
+                }
+                if let Some(start) = lc.episode_start.get(row)
+                    && !start.is_empty()
+                {
+                    record.push(FieldStorage::from_owned(Field::new(
+                        DataType::Chars,
+                        WFU_EPISODE_START_TIME,
+                        ModelValue::from(&**start),
+                    )));
+                }
+                if let Some(end) = lc.episode_end.get(row)
+                    && !end.is_empty()
+                {
+                    record.push(FieldStorage::from_owned(Field::new(
+                        DataType::Chars,
+                        WFU_EPISODE_END_TIME,
+                        ModelValue::from(&**end),
+                    )));
+                }
+            }
             Ok(record)
         })
     }
@@ -279,6 +371,11 @@ pub struct AlertColumnBuilder {
     /// row currently being built. Kept separate from `scratch` so the
     /// record-based `append_record` path stays independent.
     staged: Vec<(usize, DataType, ModelValue)>,
+    /// 生命周期列（仅 `new_with_lifecycle` 构造时启用）。
+    lifecycle: Option<LifecycleColumns>,
+    /// 是否启用生命周期列。`finish()` 会把列移走（builder 长期驻留复用于下一批），
+    /// 靠本标记重新初始化——否则 flush 后的第二批起会静默丢字段。
+    lifecycle_enabled: bool,
 }
 
 impl AlertColumnBuilder {

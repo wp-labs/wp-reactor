@@ -3,7 +3,7 @@ use std::sync::Arc;
 use smol_str::SmolStr;
 use wf_lang::ast::{CloseMode, Expr, FieldRef};
 
-use crate::alert::{AlertColumnBuilder, AlertOrigin, OutputRecord};
+use crate::alert::{AlertColumnBuilder, AlertLifecycle, AlertOrigin, AlertStatus, OutputRecord};
 use crate::error::CoreResult;
 use crate::match_engine::cep::{
     CloseOutput, CloseReason, Event, StepData, Value, WindowLookup, eval_field_value,
@@ -16,8 +16,8 @@ use super::EachDirectBatchStats;
 use super::RuleExecutor;
 use super::YieldKind;
 use super::alert::{
-    EntityIdCache, OriginArcs, WfxPrefixCache, build_summary, build_summary_from_labels,
-    build_summary_split, build_wfx_id, format_nanos_utc, now_nanos,
+    EntityIdCache, OriginArcs, WfxPrefixCache, build_episode_id, build_summary,
+    build_summary_from_labels, build_summary_split, build_wfx_id, format_nanos_utc, now_nanos,
 };
 use super::context::{build_eval_context, execute_joins};
 use super::eval::{
@@ -105,6 +105,10 @@ impl E2Profiler {
 
 /// Check whether a close output qualifies to produce an alert.
 fn is_qualified(close: &CloseOutput) -> bool {
+    // 恢复事件不是告警命中，但同样要产出记录（`__wfu_status = resolved`）。
+    if close.resolved.is_some() {
+        return true;
+    }
     match close.close_mode {
         CloseMode::And => close.event_ok && close.close_ok,
         CloseMode::Or => {
@@ -183,11 +187,18 @@ impl RuleExecutor {
         }
         // join 返回值：缺省 inner/interval inner miss 与 anti 命中 → 抑制 close 输出
         //（与 match/on-each 路径一致，设计 D4「miss → 丢」）。
-        if !execute_joins(&self.live_joins, &mut ctx, windows, close.last_event_nanos) {
+        //
+        // 例外：`resolved`（生命周期事件）**不得**被富化谓词抑制——join 照常执行
+        // 供字段富化，但 miss 不丢记录；`where` 同理（它描述命中条件，不描述
+        // 恢复）。否则配了 join/where 的规则会在恢复时静默不通知（review 发现）。
+        let is_resolved = close.resolved.is_some();
+        if !execute_joins(&self.live_joins, &mut ctx, windows, close.last_event_nanos)
+            && !is_resolved
+        {
             return Ok(None);
         }
         // Post-join `where`: strict — false/None suppresses the output.
-        if !self.where_ok(&ctx) {
+        if !is_resolved && !self.where_ok(&ctx) {
             return Ok(None);
         }
         if let Some(t) = _t_ctx {
@@ -242,6 +253,21 @@ impl RuleExecutor {
             all_step_data,
             &origin,
         );
+
+        // 生命周期（resolved）：先算出再喂给 yield_meta，使 yield 表达式能引用
+        // `@__wfu_status` / `@__wfu_episode_*`（firing → 全 None）。
+        let lifecycle = match close.resolved {
+            Some(res) => AlertLifecycle::resolved(
+                Arc::from(build_episode_id(
+                    &self.plan.name,
+                    &close.scope_key,
+                    res.starts_at,
+                )),
+                Arc::from(format_nanos_utc(res.starts_at)),
+                Arc::from(format_nanos_utc(res.ends_at)),
+            ),
+            None => AlertLifecycle::default(),
+        };
         let yield_fields = with_yield_eval_scope(|| -> CoreResult<Vec<(Arc<str>, Value)>> {
             let yield_meta = YieldMeta {
                 score: Some(score),
@@ -254,6 +280,11 @@ impl RuleExecutor {
                 fired_at: Some(&fired_at),
                 emit_time: Some(&emit_time),
                 summary: Some(&summary),
+                status: (lifecycle.status == AlertStatus::Resolved)
+                    .then_some(lifecycle.status.as_str()),
+                episode_id: lifecycle.episode_id.as_deref(),
+                episode_start: lifecycle.episode_start.as_deref(),
+                episode_end: lifecycle.episode_end.as_deref(),
                 event_first_time_nanos: Some(close.event_first_time_nanos),
                 event_last_time_nanos: Some(close.event_last_time_nanos),
                 evidence_first_time_nanos: Some(close.evidence_first_time_nanos),
@@ -321,7 +352,13 @@ impl RuleExecutor {
             event_time_nanos: close.last_event_nanos,
             machine_id,
             scope_key,
+            lifecycle,
         }))
+    }
+
+    /// 本规则是否启用告警生命周期（`resolve`）——emit 侧据此启用生命周期列。
+    pub fn lifecycle_enabled(&self) -> bool {
+        self.plan.match_plan.resolve.is_some()
     }
 
     /// Columnar-safety gate for the batched close emit path. Mirrors the
@@ -334,6 +371,11 @@ impl RuleExecutor {
     /// synthetic `_step_*` / `_bind_*` ctx fields are rejected: the columnar
     /// resolver only reads keys / step labels / `field_values` / `bind_data`.
     pub fn close_plan_columnar_safe(&self) -> bool {
+        // 生命周期（`resolve`）：resolved 输出走行式路径（带 lifecycle 字段），
+        // 列式 close 未接入生命周期列，回落行式（体量小，正确性优先）。
+        if self.plan.match_plan.resolve.is_some() {
+            return false;
+        }
         // let 派生字段（2026-08-31，issue #79）：列式 close 视图（resolve_close_field）
         // 无 let 视图；解释 close 已支持 apply_lets，但列式内联留给后续优化——
         // 有 let 的 close 规则回落行式（正确性优先）。
@@ -692,6 +734,10 @@ impl RuleExecutor {
                                     emit_time_nanos: Some(emit_time_nanos),
                                     first_match_time_nanos: close.first_match_time_nanos,
                                     time_format: Some(self.output_config().time_format.as_str()),
+                                    status: None,
+                                    episode_id: None,
+                                    episode_start: None,
+                                    episode_end: None,
                                 };
                                 with_yield_eval_scope(|| {
                                     eval_yield_expr_with_meta(general, ctx, yield_meta)

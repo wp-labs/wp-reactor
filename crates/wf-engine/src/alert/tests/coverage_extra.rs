@@ -401,6 +401,7 @@ fn sample_record(origin: AlertOrigin, yield_fields: Vec<(Arc<str>, Value)>) -> O
         event_time_nanos: 0,
         machine_id: Arc::from(""),
         scope_key: Arc::from(""),
+        lifecycle: Default::default(),
     }
 }
 

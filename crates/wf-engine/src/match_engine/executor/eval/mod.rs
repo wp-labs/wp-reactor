@@ -74,6 +74,11 @@ pub(super) struct YieldMeta<'a> {
     pub(super) emit_time_nanos: Option<i64>,
     pub(super) first_match_time_nanos: Option<i64>,
     pub(super) time_format: Option<&'a str>,
+    /// 生命周期元字段（仅 resolved 输出有值）。
+    pub(super) status: Option<&'a str>,
+    pub(super) episode_id: Option<&'a str>,
+    pub(super) episode_start: Option<&'a str>,
+    pub(super) episode_end: Option<&'a str>,
 }
 
 impl YieldMeta<'_> {
@@ -91,6 +96,13 @@ impl YieldMeta<'_> {
             WfuMetaField::FiredAt => self.fired_at.map(|value| Value::Str(value.into())),
             WfuMetaField::EmitTime => self.emit_time.map(|value| Value::Str(value.into())),
             WfuMetaField::Summary => self.summary.map(|value| Value::Str(value.into())),
+            // 生命周期元字段：仅 resolved 输出有值（firing → None → 可选字段被略过）。
+            WfuMetaField::Status => self.status.map(|value| Value::Str(value.into())),
+            WfuMetaField::EpisodeId => self.episode_id.map(|value| Value::Str(value.into())),
+            WfuMetaField::EpisodeStartTime => {
+                self.episode_start.map(|value| Value::Str(value.into()))
+            }
+            WfuMetaField::EpisodeEndTime => self.episode_end.map(|value| Value::Str(value.into())),
         }
     }
 }

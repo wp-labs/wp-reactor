@@ -23,9 +23,59 @@ pub use wf_lang::wfu_meta::WFU_PREFIX;
 // 其余 WFU_* 为 crate 内契约（本文件构造元数据列 + alert 测试导入）；
 // 对外仅经 alert/mod.rs 的 `pub use types::{AlertOrigin, OutputRecord, WFU_PREFIX, ...}` 收敛。
 pub(crate) use wf_lang::wfu_meta::{
-    WFU_CLOSE_REASON, WFU_EMIT_TIME, WFU_ENTITY_ID, WFU_ENTITY_TYPE, WFU_FIRED_AT, WFU_ID,
-    WFU_ORIGIN, WFU_RULE_NAME, WFU_SCORE, WFU_SUMMARY,
+    WFU_CLOSE_REASON, WFU_EMIT_TIME, WFU_ENTITY_ID, WFU_ENTITY_TYPE, WFU_EPISODE_END_TIME,
+    WFU_EPISODE_ID, WFU_EPISODE_START_TIME, WFU_FIRED_AT, WFU_ID, WFU_ORIGIN, WFU_RULE_NAME,
+    WFU_SCORE, WFU_STATUS, WFU_SUMMARY,
 };
+
+/// 告警生命周期状态。`Firing` 是缺省（未启用 `resolve` 的规则恒为 `Firing`）。
+#[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[jumo(kind = "state", domain = "Engine", module = "Engine.AlertOutput")]
+pub enum AlertStatus {
+    #[default]
+    Firing,
+    Resolved,
+}
+
+impl AlertStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlertStatus::Firing => "firing",
+            AlertStatus::Resolved => "resolved",
+        }
+    }
+}
+
+/// 生命周期契约字段。**只有 resolved 事件携带非空值**：firing 记录保持既有
+/// 输出形状（缺省即 firing，便于旧消费侧零改动）。
+///
+/// 时间用已格式化的 ISO UTC（与 `fired_at` 同形），避免在 `to_data_record` /
+/// 列式路径再引入时间格式化依赖；episode 相关的分配只发生在 resolved 记录上。
+///
+/// 见 `docs/design/alert-lifecycle-design.md` §8。
+#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq, Default, Serialize)]
+#[jumo(kind = "struct", domain = "Engine", module = "Engine.AlertOutput")]
+pub struct AlertLifecycle {
+    pub status: AlertStatus,
+    /// 16 hex；(rule, scope_key, starts_at) 的内容哈希。
+    pub episode_id: Option<Arc<str>>,
+    /// ISO UTC：首命中窗口起点。
+    pub episode_start: Option<Arc<str>>,
+    /// ISO UTC：最后一次命中窗口末端（不是 resolved 发射时刻）。
+    pub episode_end: Option<Arc<str>>,
+}
+
+impl AlertLifecycle {
+    /// 构造一次 `resolved` 事件。
+    pub fn resolved(episode_id: Arc<str>, episode_start: Arc<str>, episode_end: Arc<str>) -> Self {
+        Self {
+            status: AlertStatus::Resolved,
+            episode_id: Some(episode_id),
+            episode_start: Some(episode_start),
+            episode_end: Some(episode_end),
+        }
+    }
+}
 
 /// Which path produced this alert.
 #[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq, Eq)]
@@ -146,6 +196,11 @@ pub struct OutputRecord {
     /// State-machine scope key, formatted as `k1=v1,k2=v2` (metrics-only).
     #[serde(skip)]
     pub scope_key: Arc<str>,
+    /// 生命周期契约（状态 + episode 身份/时间）。未启用 `resolve` 的规则恒为
+    /// [`AlertLifecycle::default`]（firing），输出形状与引入前完全一致。
+    /// 契约走 `to_data_record` / 列批（非本结构的 serde），故不序列化。
+    #[serde(skip)]
+    pub lifecycle: AlertLifecycle,
 }
 
 impl OutputRecord {
@@ -241,6 +296,38 @@ impl OutputRecord {
                 name.as_ref(),
                 model_value,
             )));
+        }
+
+        // 生命周期：仅 resolved 记录携带（firing 保持既有形状，缺省即 firing）。
+        // 位置在 yield 字段**之后**，与 `AlertColumnBatch::iter_data_records` 的
+        // 列序一致（两条路径的输出必须逐字段可对齐）。
+        if self.lifecycle.status == AlertStatus::Resolved {
+            record.push(FieldStorage::from_owned(Field::new(
+                DataType::Chars,
+                WFU_STATUS,
+                ModelValue::from(self.lifecycle.status.as_str()),
+            )));
+            if let Some(id) = &self.lifecycle.episode_id {
+                record.push(FieldStorage::from_owned(Field::new(
+                    DataType::Chars,
+                    WFU_EPISODE_ID,
+                    ModelValue::from(&**id),
+                )));
+            }
+            if let Some(start) = &self.lifecycle.episode_start {
+                record.push(FieldStorage::from_owned(Field::new(
+                    DataType::Chars,
+                    WFU_EPISODE_START_TIME,
+                    ModelValue::from(&**start),
+                )));
+            }
+            if let Some(end) = &self.lifecycle.episode_end {
+                record.push(FieldStorage::from_owned(Field::new(
+                    DataType::Chars,
+                    WFU_EPISODE_END_TIME,
+                    ModelValue::from(&**end),
+                )));
+            }
         }
 
         Ok(record)
@@ -754,6 +841,7 @@ mod tests {
             event_time_nanos: 0,
             machine_id: Arc::from(""),
             scope_key: "".into(),
+            lifecycle: Default::default(),
         };
 
         let record = output.to_data_record().expect("record");
@@ -808,6 +896,7 @@ mod tests {
             event_time_nanos: 0,
             machine_id: Arc::from(""),
             scope_key: "".into(),
+            lifecycle: Default::default(),
         };
 
         let err = output
@@ -839,6 +928,7 @@ mod tests {
             event_time_nanos: 0,
             machine_id: Arc::from(""),
             scope_key: "".into(),
+            lifecycle: Default::default(),
         };
 
         let err = output
@@ -943,6 +1033,7 @@ mod tests {
             event_time_nanos: 0,
             machine_id: Arc::from(""),
             scope_key: "".into(),
+            lifecycle: Default::default(),
         };
 
         let err = output
@@ -976,6 +1067,7 @@ mod tests {
             event_time_nanos: 0,
             machine_id: Arc::from(""),
             scope_key: "".into(),
+            lifecycle: Default::default(),
         };
 
         let err = output
@@ -1013,6 +1105,7 @@ mod tests {
             event_time_nanos: 0,
             machine_id: Arc::from(""),
             scope_key: "".into(),
+            lifecycle: Default::default(),
         };
 
         let err = output
@@ -1054,6 +1147,7 @@ mod tests {
             event_time_nanos: 0,
             machine_id: Arc::from(""),
             scope_key: "".into(),
+            lifecycle: Default::default(),
         };
 
         let record = output.to_data_record().expect("record");

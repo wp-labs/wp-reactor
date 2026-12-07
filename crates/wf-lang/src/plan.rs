@@ -173,6 +173,9 @@ pub struct MatchPlan {
     pub event_steps: Vec<StepPlan>,
     pub close_steps: Vec<StepPlan>,
     pub close_mode: CloseMode,
+    /// 告警恢复条件（alert-lifecycle-design.md §5/§7）。`None` = 不跟踪生命周期，
+    /// 与引入本字段前完全一致。`hysteresis` 形态已在编译期展开为显式 `steps`。
+    pub resolve: Option<ResolvePlan>,
     pub tracked_bind_aliases: HashSet<String>,
     pub tracked_bind_fields: HashMap<String, HashSet<String>>,
     pub tracked_plain_fields: HashSet<String>,
@@ -208,6 +211,24 @@ pub struct MatchPlan {
     /// `scope_key`) or literals — the fire path can skip `event.to_event()`
     /// per-event clone (Q5/Q7/Q12/Q13 every-event-fire hot path, 2026-08).
     pub trigger_event_needed: bool,
+}
+
+// ---------------------------------------------------------------------------
+// ResolvePlan — 告警恢复（episode 生命周期）
+// ---------------------------------------------------------------------------
+
+/// 编译后的 `resolve after <dur> ...`：引擎在窗口关闭时判定条件是否回落，
+/// 满足 `after`（事件时间）后在同一告警身份上输出 `resolved`。
+///
+/// `hysteresis_percent` 保留原始输入（百分数，如 `10%` → `10.0`）供 explain；
+/// 执行侧只读 `steps`（糖已在编译期展开）。
+#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
+#[jumo(kind = "struct", domain = "Lang", module = "Lang.LangCompile")]
+pub struct ResolvePlan {
+    pub after: Duration,
+    pub hysteresis_percent: Option<f64>,
+    /// 恢复条件步骤（与 `close_steps` 同形）。`after 0s` + 空步骤不作静默恢复用。
+    pub steps: Vec<StepPlan>,
 }
 
 // ---------------------------------------------------------------------------

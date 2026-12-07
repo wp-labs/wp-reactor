@@ -35,3 +35,4 @@ mod stats_soa_bench;
 mod executor;
 mod l2;
 mod regression;
+mod resolve_e2e;

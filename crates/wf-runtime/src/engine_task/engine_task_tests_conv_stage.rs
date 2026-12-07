@@ -40,6 +40,7 @@ fn make_conv_sink_task() -> (
         }],
         close_steps: vec![],
         close_mode: CloseMode::Or,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: std::collections::HashMap::new(),
         field_modes: Default::default(),
@@ -224,6 +225,7 @@ async fn conv_stage_emits_sealed_close_to_sink() {
         }],
         close_steps: vec![],
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: std::collections::HashMap::new(),
         field_modes: Default::default(),
@@ -318,6 +320,7 @@ async fn conv_stage_emits_sealed_close_to_sink() {
         last_event_nanos: 0,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     };
     conv_tx
         .send(crate::engine_task::ConvCloseBatch {
@@ -366,6 +369,7 @@ fn conv_stage_test_executor() -> RuleExecutor {
         }],
         close_steps: vec![],
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: std::collections::HashMap::new(),
         field_modes: Default::default(),
@@ -438,6 +442,7 @@ fn conv_stage_test_close() -> wf_engine::match_engine::CloseOutput {
         last_event_nanos: 0,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     }
 }
 

@@ -233,6 +233,11 @@ impl AlertColumnBuilder {
     /// cached column indices, so a reused builder must re-resolve them.
     pub fn finish(&mut self) -> AlertColumnBatch {
         self.layout_cache.clear();
+        let lifecycle = self.lifecycle.take();
+        // builder 长期驻留（下一批复用）：保持启用状态，重置为空列。
+        if self.lifecycle_enabled {
+            self.lifecycle = Some(LifecycleColumns::default());
+        }
         AlertColumnBatch {
             target: Arc::clone(&self.target),
             len: std::mem::take(&mut self.len),
@@ -259,6 +264,7 @@ impl AlertColumnBuilder {
                 .unwrap_or(ColumnData::Rows(Vec::new())),
             summary: self.summary.take().unwrap_or(ColumnData::Rows(Vec::new())),
             yield_cols: std::mem::take(&mut self.yield_cols),
+            lifecycle,
         }
     }
 }

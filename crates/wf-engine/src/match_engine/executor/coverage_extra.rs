@@ -92,6 +92,7 @@ fn simple_plan(keys: Vec<FieldRef>, steps: Vec<StepPlan>) -> MatchPlan {
         event_steps: steps,
         close_steps: vec![],
         close_mode: CloseMode::Or,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: HashMap::new(),
         field_modes: Default::default(),
@@ -118,6 +119,7 @@ fn plan_with_close(
         event_steps,
         close_steps,
         close_mode: CloseMode::And,
+        resolve: None,
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: HashMap::new(),
         field_modes: Default::default(),
@@ -249,6 +251,7 @@ fn close_output(
         last_event_nanos: 123,
         row_fields: None,
         row_field_names: None,
+        resolved: None,
     }
 }
 
