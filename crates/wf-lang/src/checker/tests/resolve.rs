@@ -17,6 +17,13 @@ fn warnings(input: &str) -> Vec<String> {
         .collect()
 }
 
+/// 编译后取 `resolve.emit`（`emit once | emit every`）。
+fn emit_policy(input: &str) -> crate::ast::FiringEmit {
+    let file = parse_wfl(input).expect("parse should succeed");
+    let plans = crate::compile_wfl(&file, &schemas()).expect("compile should succeed");
+    plans[0].match_plan.resolve.as_ref().expect("resolve").emit
+}
+
 // ---------------------------------------------------------------------------
 // 通过路径
 // ---------------------------------------------------------------------------
@@ -125,6 +132,82 @@ rule pipe_resolve {
 "#;
     let sch = vec![fw_events_window(), output_window()];
     assert_has_error(input, &sch, "single-stage rules");
+}
+
+#[test]
+fn emit_once_parses_and_no_errors() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        resolve after 2m { e | count <= 1; }
+        emit once
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+    assert_eq!(emit_policy(input), crate::ast::FiringEmit::Once);
+}
+
+#[test]
+fn emit_every_after_resolve_parses() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        resolve after 2m hysteresis 10%
+        emit every
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+    assert_eq!(emit_policy(input), crate::ast::FiringEmit::Every);
+}
+
+#[test]
+fn emit_without_resolve_is_a_syntax_error() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        emit once
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert!(
+        parse_wfl(input).is_err(),
+        "`emit` 必须与 `resolve` 同现（没有 episode 概念）"
+    );
+}
+
+#[test]
+fn emit_policy_warns_on_close_block() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 1; }
+        and close { e | count >= 2; }
+        resolve after 2m { e | count <= 1; }
+        emit every
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert!(
+        warnings(input).iter().any(|w| w.contains("on close")),
+        "带 close 块时应提示 `emit` 不生效"
+    );
 }
 
 // ---------------------------------------------------------------------------

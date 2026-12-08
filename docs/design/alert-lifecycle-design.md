@@ -8,6 +8,7 @@
 > | Phase 2a | `wf-cep`：episode 状态机、`fired_in_window`、`CloseOutput.resolved`、`close_bench_resolve` | ✅ |
 > | Phase 2b | `wf-engine` 契约字段/列 + `build_episode_id` + 行式 close；`wf-runtime` builder 接线 | ✅ |
 > | Phase 2c | `@__wfu_status`/`@__wfu_episode_*` 在 yield 中可引用；flush 收尾（**2.8.1 起改为不发 resolved**，见 §7.8）；端到端用例 | ✅ |
+> | Phase 2d | `emit once|every`（默认 `once`）+ episode 在 fire 路径建立 + firing 带 episode 身份（D8 修订） | ✅ |
 > | 指标 | `alert_resolved_total`（emitted 子集）+ `alert_episodes_dropped_total` | ✅ |
 > | 尾项 | wfgen oracle（跨仓、需升 tag）；firing 记录带 `episode_id` | ⏳ |
 >
@@ -16,8 +17,9 @@
 > - AST/Plan 中迟滞字段名为 `hysteresis_percent`（存百分数）。
 > - **显式 `resolve { ... }` 必须与 `on event` 结构镜像**（同 source/field/guard/transforms/measure，仅 cmp/threshold 可不同）——checker R6b。
 > - 限速抑制**不影响**生命周期判定：命中被抑制仍算“条件成立”（修正 §7.5）。
-> - **契约只给 resolved 记录加字段**（firing 保持旧形状，缺省即 firing），未启用 `resolve` 的规则零 schema 变化。
-> - `episode_id` 只出现在 resolved 记录上；消费侧用 `(rule, entity)` + `ends_at`/`starts_at` 做关联与 ABA 防护。
+> - **契约字段只给声明了 `resolve` 的规则加**：firing 也携带 `__wfu_status="firing"` / `__wfu_episode_id` / `__wfu_episode_start_time`（`__wfu_episode_end_time` 只给 resolved），未声明 `resolve` 的规则零 schema 变化。
+> - **`emit once`（默认）**：一个 episode 只发一条 firing，稳态不刷屏；`emit every` 恢复 2.8.x 逐窗行为（§16.1）。仅对无 `on close` 的规则生效。
+> - `episode_id`（16 hex 内容哈希）在 firing / resolved 上**同一个**；消费侧可直接配对，`(rule, entity)` 作为兼容键。
 > - **resolved 记录走行式 close 路径**（`close_plan_columnar_safe` 对 resolve 规则返回 false）。
 > - `resolve` 与 `conv` 暂互斥（checker R9）。
 > - resolved 的 `score` 使用 close 上下文求值（常量 score 与 `last_score` 等价；动态 score 有偏差）。
@@ -319,7 +321,8 @@ close → **不会**判定为 false。
 ### 7.7 抖动合并
 
 - 引擎侧：`after` 是唯一的去抖；`after` 内再次合格 → 清空计时，**不输出任何东西**。
-- 但窗口内再次合格仍会正常产出 firing 记录（这是检测事实，不该丢）。
+- 窗口内再次合格：`emit once`（默认）不重复产出 firing（episode 已开过场）；
+  `emit every` 保留逐窗记录（旧行为，消费侧靠同一个 `episode_id` 去重）。
 - 消费侧：按 `episode_id` 做幂等——"同一 episode 仍在 firing"不发新通知，因此
   `RECOVERED → REOPEN → RECOVERED` 天然合并为一次结论，**不需要**引擎做
   `group_wait`。
@@ -350,15 +353,17 @@ close → **不会**判定为 false。
 
 | 概念 | 契约字段 | 系统变量 | 类型 | firing | resolved |
 |---|---|---|---|---|---|
-| 状态 | `__wfu_status` | `@status`（Phase 2c） | chars | **不带** | `"resolved"` |
-| episode 身份 | `__wfu_episode_id` | `@episode_id`（Phase 2c） | chars | **不带** | 16 hex |
-| 起始 | `__wfu_episode_start_time` | `@episode_start_time`（Phase 2c） | time | **不带** | 首命中窗口起点 |
-| 结束 | `__wfu_episode_end_time` | `@episode_end_time`（Phase 2c） | time | **不带** | 最后命中窗口末端 |
-| 指纹补充 | `__wfu_scope_key` | — | chars | 暂未输出（Phase 2c） | 同 |
+| 状态 | `__wfu_status` | `@__wfu_status` | chars | `"firing"` | `"resolved"` |
+| episode 身份 | `__wfu_episode_id` | `@__wfu_episode_id` | chars | 16 hex（同一 episode 同一个） | 同 firing |
+| 起始 | `__wfu_episode_start_time` | `@__wfu_episode_start_time` | time | 首命中窗口起点 | 同 firing |
+| 结束 | `__wfu_episode_end_time` | `@__wfu_episode_end_time` | time | **不带**（不猜 endsAt） | 最后命中窗口末端 |
+| 指纹补充 | `__wfu_scope_key` | — | chars | 暂未输出 | 同 |
 
-> **实现取舍（D8）**：只有 resolved 记录携带生命周期字段，firing 保持既有形状
-> （“缺省即 firing”）。未启用 `resolve` 的规则因此**零 schema 变化**；旧消费侧无需
-> 改动。表达式系统变量（`@status` 等）尚未接入，yield 中引用求值为空。
+> **实现取舍（D8，2.9.0 修订）**：字段出现范围以「规则是否声明 `resolve`」为门——
+> 声明了规则，firing / resolved **都**带 episode 身份（消费侧不需要靠“字段缺省”推断
+> 状态，也能直接配对）；未声明的规则字段全部缺省，输出逐字节不变。
+> 旧版（2.8.x）“只有 resolved 带字段”已被取代：那时 firing 没有身份，消费侧只能靠
+> `(rule, entity)` 猜，重启/`emit every`/乱序下会配错。
 
 `__wfu_episode_id` 固定 16 hex → `SmolStr` 内联；`__wfu_scope_key` **条件生成**（见 8.3）。
 `__wfu_scope_key` 同时是既有缺口：`OutputRecord.scope_key` 目前是 `#[serde(skip)]`，
@@ -432,8 +437,8 @@ yield alerts (
 | Plan | `wf-lang/src/plan.rs` | `MatchPlan.resolve: Option<ResolvePlan>`（`None` = 旧行为，零分支差异） |
 | Checker | `wf-lang/src/checker/rules/resolve.rs`（新增） | R1–R8；`hysteresis` 展开为显式 `StepPlan` |
 | 测试 DSL | `wf-lang/src/wfl_parser/contract/expect.rs`、`wf-engine/src/match_engine/contract.rs` | `expect { hit[i].status == "resolved"; }`（`HitAssert::Status`）；收尾不 drain（要靠 `tick` 推进水位产生恢复） |
-| CEP 状态 | `wf-cep/src/cep/state.rs` | `Instance.fired_in_window: bool`；`CepStateMachine.episodes: EngineHashMap<ScopeKey, Episode>` |
-| CEP close | `wf-cep/src/cep/expiry.rs`、`close.rs`、`mod.rs` | 三态判定（§7.5）；`skip_close` 增加 episode 门控（§10.2.1）；`resolved: Option<EpisodeResolution { starts_at, ends_at }>`；`discard_open_episodes`（收尾只丢弃、不输出） |
+| CEP 状态 | `wf-cep/src/cep/state.rs` | `Instance.fired_in_window: bool`；`CepStateMachine.episodes: EngineHashMap<ScopeKey, Episode>`；`Episode.firing_emitted`（`emit once` 去重账） |
+| CEP close | `wf-cep/src/cep/expiry.rs`、`close.rs`、`mod.rs`、`window.rs` | episode 在 fire 路径开场（`touch_episode` / `note_firing`）、close 只刷新；三态判定（§7.5）；`skip_close` 增加 episode 门控（§10.2.1）；`resolved: Option<EpisodeResolution { starts_at, ends_at }>`；`discard_open_episodes`（收尾只丢弃、不输出） |
 | 输出 | `wf-cep/src/cep/types.rs` | `CloseOutput.resolved`（`None` = 普通 close；`Some` = 同身份恢复事件） |
 | 告警 | `wf-engine/src/alert/types.rs`、`column_batch*.rs` | `AlertLifecycle { status, episode_id, episode_start, episode_end }`；4 列（`Const`/`Rows` 折叠纪律） |
 | 常量 | `wf-lang/src/wfu_meta.rs` | 4 个 `WFU_*` 常量 + `WfuMetaField` 变体 |
@@ -609,7 +614,7 @@ Alertmanager 的"resolved 重发 5 分钟"不必照搬（消费侧状态是持�
 | D4 | 是否新增 `AlertOrigin::Resolved` | **不新增**，用 `status` 字段 | 防止消费侧把 `origin` 当状态机 |
 | D5 | resolved 的 `score` | 沿用 `last_score` | 避免路由/升级在恢复时换通道 |
 | D5a | resolved 的 `score`（实现取舍） | **close 上下文求值** | wf-cep 不持有 fire 分数；常量 `score(...)` 与 last_score 等价，动态 score 留 Phase 2c |
-| D8 | 生命周期字段的出现范围 | **仅 resolved 记录携带**（firing 缺省即 firing） | 未启用 `resolve` 的规则零 schema 变化、零热路径成本；旧消费侧无需改 |
+| D8 | 生命周期字段的出现范围 | ~~仅 resolved 记录携带~~ → **按规则门控：firing 也带**（2.9.0 修订） | 未声明 `resolve` 的规则仍零 schema 变化；声明了则 firing/resolved 共用 `episode_id`，消费侧不需要靠字段缺省推断状态 |
 | D9 | 列式 close 路径 | **resolve 规则回落行式** | 不改 29M 级列式热路径；resolved/close 体量小 |
 | D6 | 字段/变量命名 | 字段 `__wfu_episode_start_time`/`__wfu_episode_end_time`；变量 `@episode_start_time`/`@episode_end_time` | 对齐既有 `__wfu_*` 与 `@*_time` 家族 |
 | D7 | AST/Plan 中迟滞字段命名 | `hysteresis_percent`（百分数） | 避免"10" 被误读为小数比例；展开时除以 100 |
@@ -631,7 +636,8 @@ Alertmanager 的"resolved 重发 5 分钟"不必照搬（消费侧状态是持�
 - [x] inline 测试 DSL：`hit[i].status == "firing"/"resolved"` 断言（收尾不 drain：要靠 `tick` 推进水位）
 - [x] 停机/EOS 不发 resolved：`discard_open_episodes` 清表 + 释放跳分片账本，有单测覆盖账本不泄漏
 - [ ] 消费侧对齐：按 `episode_id` 幂等、`send_resolved` 开关、watchdog 兜底
-- [ ] B2：episode 在 fire 时建立 + `emit once/every` 语法（§16）
+- [x] B2：episode 在 fire 路径建立 + `emit once/every` 语法（默认 `once`）；firing 带 episode 身份（D8 修订）
+- [x] B2 测试：`emit_once_emits_one_firing_per_episode` / `emit_every_reopens_after_resolve` / `wfl_emit_once_reports_one_firing_and_shared_episode_identity`
 - [ ] B4：`clock event|processing` 恢复时钟（§16）
 
 ---
@@ -651,13 +657,13 @@ Alertmanager 的"resolved 重发 5 分钟"不必照搬（消费侧状态是持�
 
 本节记录已拍板的决策与待实施的语法形态，避免重复讨论。
 
-### 16.1 B2 — episode 内发一次还是多次（已决策：语法显式）
+### 16.1 B2 — episode 内发一次还是多次（✅ 已实施，2.9.0）
 
 **问题**：`on event` 每窗口命中都产一条 firing，稳态下每 30s 一条，消费侧要自己判定
-“同一告警还在”才能不重复通知。且 episode 目前只在 **window close** 才建立，所以 firing
+“同一告警还在”才能不重复通知。且 episode 原本只在 **window close** 才建立，所以 firing
 记录拿不到 `episode_id`（B1/B5 同一根因）。
 
-**决策**：在 WFL 语法里**显式**区分，不做隐式行为：
+**已实施形态**：
 
 ```wfl
 match<host:30s:fixed> {
@@ -668,16 +674,17 @@ match<host:30s:fixed> {
 }
 ```
 
-- `emit` 子句**只允许**与 `resolve` 同现（无生命周期就没有“一个 episode”的概念），
-  否则 checker 报错。
-- 默认值取 `once`：引擎的职责是“episode 开始/结束各一次”，重复通知（`repeat_interval`）
-  属于消费侧策略；`every` 留给需要心跳语义的规则。
-- **实现前提**：episode 建立前移到 **fire 路径**（首个命中桶起点即 `starts_at`），
-  close 路径只做刷新/恢复判定。这样 firing 也能带 `episode` 身份，
-  `emit once` 才能在 fire 时判定“本 episode 是否已发”。
-- **契约影响**：`once` 模式下 firing 记录数量下降（输出变化，需在 CHANGELOG 明写）；
-  firing 是否带 `__wfu_episode_id` 会反转 D8（消费侧 schema 变更），
-  建议与 `emit` 语法同批做，避免两次变更。
+- `emit` 子句**只能**跟 `resolve` 同现（无生命周期就没有“一个 episode”的概念），
+  否则是语法错误。
+- 默认值 `once`：引擎负责“episode 开始/结束各一次”，重复通知属于消费侧策略
+  （`repeat_interval`）；`every` 留给需要逐窗心跳的规则。
+- episode 建立在 **fire 路径**（首个命中桶起点即 `starts_at`），close 路径只做刷新/
+  恢复判定；`Episode.firing_emitted` 记“本 episode 已发过 firing”，只在实际发射后
+  置位（被限速/上限抑制的命中不占额度）。
+- firing 记录带 `__wfu_status="firing"` + `__wfu_episode_id` + `__wfu_episode_start_time`
+  （D8 已于 2.9.0 修订），与后终的 resolved 同一个 id。
+- **限制**：带 `on close` / `and close` 的规则命中记录由 close 路径产出，`emit` 策略
+  无法在那里判定（checker 给 warning，行为保持逐窗）。
 
 ### 16.2 B4 — 无数据时的恢复时钟（已决策：默认事件时间，可选处理时间）
 

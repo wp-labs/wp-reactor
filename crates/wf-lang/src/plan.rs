@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::ast::{
-    CloseMode, CmpOp, Expr, FieldRef, FieldSelector, JoinMode, MatchMode, Measure, ReduceClause,
-    Transform, WithinSpec,
+    CloseMode, CmpOp, Expr, FieldRef, FieldSelector, FiringEmit, JoinMode, MatchMode, Measure,
+    ReduceClause, Transform, WithinSpec,
 };
 
 // ---------------------------------------------------------------------------
@@ -222,13 +222,16 @@ pub struct MatchPlan {
 ///
 /// `hysteresis_percent` 保留原始输入（百分数，如 `10%` → `10.0`）供 explain；
 /// 执行侧只读 `steps`（糖已在编译期展开）。
-#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
+#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq, Default)]
 #[jumo(kind = "struct", domain = "Lang", module = "Lang.LangCompile")]
 pub struct ResolvePlan {
     pub after: Duration,
     pub hysteresis_percent: Option<f64>,
     /// 恢复条件步骤（与 `close_steps` 同形）。`after 0s` + 空步骤不作静默恢复用。
     pub steps: Vec<StepPlan>,
+    /// 一个 episode 内 firing 的发射策略：`Once`（默认）= 每 episode 一条，
+    /// `Every` = 每个命中窗口一条。见设计文档 §16.1。
+    pub emit: FiringEmit,
 }
 
 // ---------------------------------------------------------------------------

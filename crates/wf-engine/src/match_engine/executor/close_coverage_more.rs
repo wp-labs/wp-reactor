@@ -339,6 +339,7 @@ fn resolved_close_emits_lifecycle_contract() {
         after: std::time::Duration::from_secs(120),
         hysteresis_percent: None,
         steps: vec![],
+        emit: wf_lang::ast::FiringEmit::Once,
     });
     let exec = RuleExecutor::new(plan);
     assert!(exec.lifecycle_enabled());

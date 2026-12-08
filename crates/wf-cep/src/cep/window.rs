@@ -14,7 +14,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use wf_lang::ast::CloseMode;
+use wf_lang::ast::{CloseMode, FiringEmit};
 use wf_lang::plan::{ExceedAction, LimitsPlan, MatchPlan, WindowSpec};
 
 use super::close::evidence_time_range;
@@ -30,8 +30,8 @@ use super::types::{
     StepProgress, StepResult, WindowLookup,
 };
 use super::{
-    CepStateMachine, SharedLimits, accumulate_close_steps, fail_rule, should_track_bind_alias,
-    step_outcome, throttle_allows,
+    CepStateMachine, Episode, SharedLimits, accumulate_close_steps, fail_rule,
+    should_track_bind_alias, step_outcome, throttle_allows,
 };
 use crate::masks::GuardMasks;
 use crate::row_views::TriggerEvent;
@@ -108,6 +108,10 @@ struct AdvanceView<'a> {
     processing_wall_nanos: Option<i64>,
     pending_expiry: &'a mut EngineHashSet<InstanceKey>,
     expiry_heap: &'a mut BinaryHeap<Reverse<(i64, InstanceKey)>>,
+    /// 告警生命周期 episode 表（`plan.resolve` 为 `None` 时恒空）。
+    episodes: &'a mut EngineHashMap<ScopeKey, Episode>,
+    /// `max_instances` 拒收的 episode 计数（本 shard 增量）。
+    episodes_dropped: &'a mut u64,
 }
 
 impl AdvanceView<'_> {
@@ -144,6 +148,42 @@ impl AdvanceView<'_> {
         );
     }
 
+    /// 事件路径命中：建立/刷新 episode，返回本次是否应发射 firing 记录。
+    ///
+    /// episode 在**首个命中桶**就开场（阶段 A），因此“新开场”就等于“本 episode
+    /// 还没发过 firing”——这是 `emit once` 去重的依据。被 `max_instances` 拒收时
+    /// 没有表项，此处返回 `true`（告警宁多报也不漏，恢复由消费侧 watchdog 兜底）。
+    fn note_firing(&mut self, scope: &ScopeKey, window_start: i64, window_end: i64) -> bool {
+        let Some(resolve) = self.plan.resolve.as_ref() else {
+            // 未启用生命周期：逐窗发射，与引入 `resolve` 前完全一致。
+            return true;
+        };
+        let max_instances = self.limits.and_then(|l| l.max_instances);
+        let is_new = super::touch_episode(
+            self.episodes,
+            max_instances,
+            self.shared,
+            self.episodes_dropped,
+            scope,
+            window_start,
+            window_end,
+        );
+        if resolve.emit == FiringEmit::Every || is_new {
+            return true;
+        }
+        self.episodes
+            .get(scope)
+            .map(|ep| !ep.firing_emitted)
+            .unwrap_or(true)
+    }
+
+    /// 确认本次命中真的产出了 firing（被限速/上限抑制的不占用 `emit once` 额度）。
+    fn mark_firing_emitted(&mut self, scope: &ScopeKey) {
+        if let Some(ep) = self.episodes.get_mut(scope) {
+            ep.firing_emitted = true;
+        }
+    }
+
     /// 命中上下文；三处 emit 站点原本各自重复约 28 行构造。
     ///
     /// `trigger_event` 只在 `plan.trigger_event_needed` 时物化（Q5/Q7/Q12/Q13 每
@@ -177,6 +217,12 @@ impl AdvanceView<'_> {
             window_start_time_nanos: instance.created_at,
             window_end_time_nanos: CepStateMachine::expire_time_for(&plan.window_spec, instance),
             machine_id: instance.machine_id.clone(),
+            // 生命周期：episode 起点（首个命中桶起点）。未启用 `resolve` 的规则恒
+            // 为 None（发射侧据此不写生命周期字段）。
+            episode_start_time_nanos: plan
+                .resolve
+                .as_ref()
+                .and_then(|_| self.episodes.get(skey).map(|ep| ep.starts_at)),
             // trigger_event 只在 score/entity/yield + join 左字段 + where
             // 引用非 key 字段时需要（编译器 compute_trigger_event_needed）。
             // 不需要时跳过 per-fire `event.to_event()` 全量 clone——
@@ -468,6 +514,10 @@ fn emit_phase<E: FieldSource>(
     if plan.close_steps.is_empty() {
         // 事件路径命中（close-less 即 OR）：生命周期标记在限速前落盘。
         instance.fired_in_window = true;
+        // 生命周期（B2）：episode 在首个命中桶就开场（firing 记录据此带 episode 身份），
+        // 并判定本次是否应发射——`emit once` 下同一 episode 只发一条。
+        // 先于限速判定：限速只影响“发不发”，不影响“条件是否成立”/episode 刷新。
+        let allow_emit = view.note_firing(skey, window_start.unwrap_or(now_nanos), now_nanos);
         // Rate limiting check before emitting
         if let Some(on_exceed) = view.throttle_exceeded(now_nanos) {
             match on_exceed {
@@ -490,6 +540,15 @@ fn emit_phase<E: FieldSource>(
                 }
             }
         }
+        if !allow_emit {
+            // `emit once`：本 episode 已发过 firing（或同一窗口内重复命中）——
+            // 只刷新生命周期与实例状态，不重复产出记录（避免消费侧重复通知）。
+            let reset_at = window_start.unwrap_or(now_nanos);
+            instance.reset(plan, reset_at);
+            view.push_expiry(instance_key, reset_at);
+            return StepResult::Accumulate;
+        }
+        view.mark_firing_emitted(skey);
         // No close steps → M14 backward compat: Matched + reset, or
         // `on event<accu>` rearm (keep accumulating across fires).
         let ctx = view.matched_context(instance, skey, now_nanos, event, trigger);
@@ -914,6 +973,8 @@ impl CepStateMachine {
             processing_wall_nanos: self.processing_wall_nanos,
             pending_expiry: &mut self.pending_expiry,
             expiry_heap: &mut self.expiry_heap,
+            episodes: &mut self.episodes,
+            episodes_dropped: &mut self.episodes_dropped,
         };
         // 2b. Chain semantics: negation scan + strict adjacency.
         if let Some(result) = chain_break_phase(

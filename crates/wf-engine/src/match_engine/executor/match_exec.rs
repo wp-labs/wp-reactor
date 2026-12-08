@@ -3,7 +3,7 @@ use std::sync::Arc;
 use smol_str::SmolStr;
 use wf_lang::ast::{Expr, FieldRef};
 
-use crate::alert::{AlertColumnBuilder, AlertOrigin, EachRowCells, OutputRecord};
+use crate::alert::{AlertColumnBuilder, AlertLifecycle, AlertOrigin, EachRowCells, OutputRecord};
 use crate::error::CoreResult;
 use crate::match_engine::cep::{
     Event, FieldSource, MatchedContext, Value, WindowLookup, eval_field_value, field_ref_name,
@@ -17,7 +17,9 @@ use super::each_exec::EachDirectBatchStats;
 
 use super::RuleExecutor;
 use super::YieldKind;
-use super::alert::{EntityIdCache, build_summary, build_wfx_id, format_nanos_utc, now_nanos};
+use super::alert::{
+    EntityIdCache, build_episode_id, build_summary, build_wfx_id, format_nanos_utc, now_nanos,
+};
 use super::context::{build_eval_context, execute_joins};
 use super::eval::{
     YieldMeta, eval_entity_id, eval_score, eval_yield_expr_with_meta, with_yield_eval_scope,
@@ -603,6 +605,16 @@ impl RuleExecutor {
             &matched.step_data,
             &origin,
         );
+        // 生命周期：`episode_start_time_nanos` 有值 = 该规则启用了 `resolve`，
+        // 本记录是 episode 的首条 firing（`emit once`）或重复 firing（`emit every`）。
+        // 身份用 episode 起点（不是本窗口起点），保证与后终的 resolved 同一个 id。
+        let lifecycle = match matched.episode_start_time_nanos {
+            Some(start) => AlertLifecycle::firing(
+                Arc::from(build_episode_id(&self.plan.name, &matched.scope_key, start)),
+                Arc::from(format_nanos_utc(start)),
+            ),
+            None => AlertLifecycle::default(),
+        };
         let yield_fields = with_yield_eval_scope(|| -> CoreResult<Vec<(Arc<str>, Value)>> {
             let yield_meta = YieldMeta {
                 score: Some(score),
@@ -624,10 +636,10 @@ impl RuleExecutor {
                 emit_time_nanos: Some(emit_time_nanos),
                 first_match_time_nanos: matched.first_match_time_nanos,
                 time_format: Some(self.output_config().time_format.as_str()),
-                status: None,
-                episode_id: None,
-                episode_start: None,
-                episode_end: None,
+                status: lifecycle.has_episode().then(|| lifecycle.status.as_str()),
+                episode_id: lifecycle.episode_id.as_deref(),
+                episode_start: lifecycle.episode_start.as_deref(),
+                episode_end: lifecycle.episode_end.as_deref(),
             };
             // 预分配：yield 字段数静态已知——`Vec::from_iter` 对 filter_map
             // 迭代器无法预知长度，每事件渐进扩容（nexmark_hotpath 采样热点
@@ -696,7 +708,7 @@ impl RuleExecutor {
             event_time_nanos: matched.event_time_nanos,
             machine_id,
             scope_key,
-            lifecycle: Default::default(),
+            lifecycle,
         })
     }
 }

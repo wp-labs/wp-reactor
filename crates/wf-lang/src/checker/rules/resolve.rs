@@ -58,6 +58,18 @@ pub(crate) fn check_resolve(
         );
     }
 
+    // R10：`emit`（默认 `once`）的语义落在**事件发射路径**上；带 `on close` /
+    // `and close` 的规则命中记录由 close 路径在窗口收口时产出，生命周期状态无法
+    // 在那里判定“本 episode 是否已发过”，所以该策略不生效（行为与引入前一致）。
+    if match_clause.on_close.is_some() {
+        warning(
+            errors,
+            rule_name,
+            "`emit once|every` does not apply to rules with `on close` / `and close`: \
+             their hits are emitted by the close path (one record per closed window)",
+        );
+    }
+
     // R4：`hysteresis` 与显式步骤块互斥；二者至少存在一个。
     match (resolve.hysteresis_percent, resolve.steps.is_empty()) {
         (Some(_), false) => error(

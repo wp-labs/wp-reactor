@@ -1148,6 +1148,7 @@ fn conv_top1(sort_label: &str) -> ConvPlan {
 /// MatchedContext 构造（Q13 match + join 富化 bench 用）。
 fn simple_matched(rule: &str, scope_key: Vec<Value>, event: &Event, ts: i64) -> MatchedContext {
     MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: rule.to_string(),
         scope_key,
         step_data: vec![StepData {

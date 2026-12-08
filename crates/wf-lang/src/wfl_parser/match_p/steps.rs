@@ -82,7 +82,19 @@ fn parse_ordered_block(input: &mut &str) -> ModalResult<MatchBody> {
     ws_skip.parse_next(input)?;
     let on_close = opt(close_block).parse_next(input)?;
     ws_skip.parse_next(input)?;
-    let resolve = opt(resolve_block).parse_next(input)?;
+    let mut resolve = opt(resolve_block).parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    // `emit once | emit every`：只能与 `resolve` 同现（生命周期概念）。
+    if let Some(emit) = opt(emit_clause).parse_next(input)? {
+        match resolve.as_mut() {
+            Some(r) => r.emit = emit,
+            None => {
+                let mut err = winnow::error::ContextError::<StrContext>::new();
+                err.push(StrContext::Label("'emit' requires a 'resolve' clause"));
+                return Err(winnow::error::ErrMode::Cut(err));
+            }
+        }
+    }
     Ok(MatchBody {
         on_event,
         on_close,
@@ -90,6 +102,20 @@ fn parse_ordered_block(input: &mut &str) -> ModalResult<MatchBody> {
         seq: None,
         match_mode: MatchMode::Seq,
     })
+}
+
+/// `emit once | emit every` —— episode 内 firing 的发射策略。
+fn emit_clause(input: &mut &str) -> ModalResult<FiringEmit> {
+    kw("emit").parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    alt((
+        kw("once").value(FiringEmit::Once),
+        kw("every").value(FiringEmit::Every),
+    ))
+    .context(StrContext::Expected(StrContextValue::Description(
+        "'once' or 'every' after 'emit'",
+    )))
+    .parse_next(input)
 }
 
 /// 收集 `{ ... }` 内条目直到 `}`（`}` 由调用方消费）：条目为空或解析失败
@@ -197,6 +223,7 @@ fn resolve_block(input: &mut &str) -> ModalResult<ResolveClause> {
             after,
             hysteresis_percent: Some(hysteresis_percent),
             steps: Vec::new(),
+            emit: FiringEmit::Once,
         });
     }
 
@@ -212,6 +239,7 @@ fn resolve_block(input: &mut &str) -> ModalResult<ResolveClause> {
         after,
         hysteresis_percent: None,
         steps,
+        emit: FiringEmit::Once,
     })
 }
 

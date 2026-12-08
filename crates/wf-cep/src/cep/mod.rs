@@ -167,17 +167,71 @@ fn plan_memory_grows_per_event(plan: &MatchPlan) -> bool {
 
 /// 一条告警的生命周期状态（`(rule, scope_key)` 粒度）。
 ///
-/// 只记录恢复判定必需的三元组；`episode_id`（内容哈希）与 `last_score` 由发射侧
-/// （wf-engine）在 Phase 3 按 `(rule, scope_key, starts_at)` 生成/回填，避免 wf-cep
+/// 只记录恢复判定必需的状态；`episode_id`（内容哈希）与 `last_score` 由发射侧
+/// （wf-engine）按 `(rule, scope_key, starts_at)` 生成/回填，避免 wf-cep
 /// 反向依赖告警输出格式。见 `docs/design/alert-lifecycle-design.md` §7.1。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Episode {
+pub(super) struct Episode {
     /// 首命中窗口起点（桶对齐）。
     starts_at: i64,
     /// 最后一次命中窗口末端。
     last_firing_at: i64,
     /// 首次判定“条件不成立”时置为 `last_firing_at`；再次命中时清空。
     false_since: Option<i64>,
+    /// 本 episode 是否已发过 firing 记录（`emit once` 的去重账）。
+    /// 只在实际发射后置位（被限速/上限抑制的命中不占用这个额度）。
+    firing_emitted: bool,
+}
+
+/// 命中（fire）时建立/刷新 episode，返回 `true` = 本 episode 是新开场的。
+///
+/// 调用方据此实现 `emit once`（“每个 episode 只发一条 firing”）：episode 在**首个
+/// 命中桶**就建立，所以新开场 == 还没发过 firing。被 `max_instances` 拒收时返回
+/// `false` 且不建表项（调用方按“无 episode”发射），拒收计入 `dropped`。
+pub(super) fn touch_episode(
+    episodes: &mut EngineHashMap<ScopeKey, Episode>,
+    max_instances: Option<usize>,
+    shared: &Option<std::sync::Arc<SharedLimits>>,
+    dropped: &mut u64,
+    scope: &ScopeKey,
+    window_start: i64,
+    window_end: i64,
+) -> bool {
+    if let Some(ep) = episodes.get_mut(scope) {
+        ep.last_firing_at = window_end;
+        ep.false_since = None;
+        return false;
+    }
+    // 新 episode：`max_instances` 上限走**跳分片共享账本**（CAS 精确，否则每
+    // shard 各占 `max` → N 倍）；无分片时用本机 episode 数。无上限时也要镜像
+    // 计数，保证 resolved / 丢弃时的 release 平衡。
+    match max_instances {
+        Some(max) => {
+            let allowed = match shared {
+                Some(shared) => shared.try_reserve_episode(max),
+                None => episodes.len() < max,
+            };
+            if !allowed {
+                *dropped += 1;
+                return false;
+            }
+        }
+        None => {
+            if let Some(shared) = shared {
+                shared.add_episode();
+            }
+        }
+    }
+    episodes.insert(
+        scope.clone(),
+        Episode {
+            starts_at: window_start,
+            last_firing_at: window_end,
+            false_since: None,
+            firing_emitted: false,
+        },
+    );
+    true
 }
 
 impl CepStateMachine {
@@ -385,6 +439,9 @@ impl CepStateMachine {
 
     /// 窗口关闭时推进 episode 状态；`Some` = 应输出 resolved。
     ///
+    /// episode 的**开场在事件路径**（首个命中桶，§16.1 阶段 A）：这里只做刷新与
+    /// 恢复判定。
+    ///
     /// - `qualified`：本窗口条件成立（事件路径 fire 或 close 命中，**包含**被限速
     ///   抑制的命中——限速影响发射，不影响“条件成立”）；
     /// - `resolve_holds`：恢复门槛已满足（`resolve` 步骤对事件累积器求值）；
@@ -399,7 +456,6 @@ impl CepStateMachine {
     fn update_episode_on_close(
         &mut self,
         scope: &ScopeKey,
-        window_start: i64,
         window_end: i64,
         qualified: bool,
         resolve_holds: bool,
@@ -407,39 +463,13 @@ impl CepStateMachine {
         let after_nanos = self.plan.resolve.as_ref()?.after.as_nanos() as i64;
 
         if qualified {
+            // 命中：episode 已在**事件路径**（首个命中桶）开场，这里只刷新。
+            // 没有表项说明 fire 时已被 `max_instances` 拒收（或无事件路径）——
+            // 不在此重试开场，否则一次拒收会被记成两次数（`episodes_dropped`）。
             if let Some(ep) = self.episodes.get_mut(scope) {
                 ep.last_firing_at = window_end;
                 ep.false_since = None;
-                return None;
             }
-            // 新 episode：`max_instances` 上限走**跳分片共享账本**（CAS 精确，
-            // 否则每 shard 各占 `max` → N 倍）；无分片时用本机 episode 数。
-            // 无上限时有共享账本也要镜像计数（保证 resolved/drain 时 release 平衡）。
-            match self.limits.as_ref().and_then(|l| l.max_instances) {
-                Some(max) => {
-                    let allowed = match &self.shared {
-                        Some(shared) => shared.try_reserve_episode(max),
-                        None => self.episodes.len() < max,
-                    };
-                    if !allowed {
-                        self.episodes_dropped += 1;
-                        return None;
-                    }
-                }
-                None => {
-                    if let Some(shared) = &self.shared {
-                        shared.add_episode();
-                    }
-                }
-            }
-            self.episodes.insert(
-                scope.clone(),
-                Episode {
-                    starts_at: window_start,
-                    last_firing_at: window_end,
-                    false_since: None,
-                },
-            );
             return None;
         }
 

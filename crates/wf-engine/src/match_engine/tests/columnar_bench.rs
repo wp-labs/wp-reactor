@@ -676,6 +676,7 @@ fn execute_match_with_joins_asof_scaling() {
     let exec = asof_join_executor(within);
 
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_asof_bench".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {

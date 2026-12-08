@@ -7,13 +7,13 @@
 
 use std::time::Duration;
 
-use wf_lang::ast::{CloseMode, CmpOp, Expr, FieldRef, MatchMode, Measure};
+use wf_lang::ast::{CloseMode, CmpOp, Expr, FieldRef, FiringEmit, MatchMode, Measure};
 use wf_lang::plan::{
     AggPlan, BranchPlan, ConvChainPlan, ConvOpPlan, ConvPlan, MatchPlan, ResolvePlan, StepPlan,
     WindowSpec,
 };
 
-use super::{CepStateMachine, CloseOutput, CloseReason, Event, Value};
+use super::{CepStateMachine, CloseOutput, CloseReason, Event, StepResult, Value};
 use crate::cep::{EpisodeResolution, apply_conv_filtered};
 
 const BUCKET: u64 = 60;
@@ -55,6 +55,7 @@ fn plan(fire: f64, after: Duration, recover: f64) -> MatchPlan {
             after,
             hysteresis_percent: None,
             steps: vec![step(branch("e", Measure::Count, CmpOp::Le, recover))],
+            emit: FiringEmit::Once,
         }),
         tracked_bind_aliases: Default::default(),
         tracked_bind_fields: Default::default(),
@@ -91,16 +92,123 @@ fn feed(sm: &mut CepStateMachine, bucket: u64, n: usize) {
     feed_sip(sm, "10.0.0.1", bucket, n);
 }
 
-/// 向指定 `sip` 的第 `bucket` 个桶注入 `n` 条事件。
+/// 向指定 `sip` 的第 `bucket` 个桶注入 `n` 条事件，返回命中（`Matched`）次数。
 fn feed_sip(sm: &mut CepStateMachine, sip: &str, bucket: u64, n: usize) {
     for i in 1..=n {
         let _ = sm.advance_at("e", &ev(sip), bucket_ts(bucket, i as i64));
     }
 }
 
+/// 同 [`feed_sip`]，但统计事件路径发车（`StepResult::Matched`）的次数。
+fn feed_sip_hits(sm: &mut CepStateMachine, sip: &str, bucket: u64, n: usize) -> usize {
+    let mut hits = 0;
+    for i in 1..=n {
+        if matches!(
+            sm.advance_at("e", &ev(sip), bucket_ts(bucket, i as i64)),
+            StepResult::Matched(_)
+        ) {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+/// 改 `resolve.emit`（`emit once | emit every`）。
+fn with_emit(mut plan: MatchPlan, emit: FiringEmit) -> MatchPlan {
+    if let Some(r) = plan.resolve.as_mut() {
+        r.emit = emit;
+    }
+    plan
+}
+
 /// 以 `bucket_end + 1ns` 为水位收口第 `bucket` 个桶（生产路径：skip-non-alerting）。
 fn close_bucket(sm: &mut CepStateMachine, bucket: u64) -> Vec<CloseOutput> {
     sm.scan_expired_at_skip_non_alerting(bucket_ts(bucket + 1, 1))
+}
+
+#[test]
+fn emit_once_emits_one_firing_per_episode() {
+    // 稳态（每桶命中）下：`emit once` 只在 episode 首个命中桶发一条 firing，
+    // `emit every` 每桶发一条（2.8.x 行为）。episode 状态两者都持续刷新。
+    let cases = [(FiringEmit::Once, 1usize), (FiringEmit::Every, 5)];
+    for (emit, expected) in cases {
+        let plan = with_emit(plan_default(Duration::from_secs(120)), emit);
+        let mut sm = CepStateMachine::new("r".into(), plan, None);
+        let mut hits = 0;
+        for bucket in 0..5u64 {
+            hits += feed_sip_hits(&mut sm, "10.0.0.1", bucket, 3);
+            let _ = close_bucket(&mut sm, bucket);
+        }
+        assert_eq!(hits, expected, "emit={emit:?} 的 firing 条数");
+        assert_eq!(sm.episode_count(), 1, "稳态只有一个 episode");
+
+        // 收尾：连续回落满 after → 仍正常恢复（抑制发射不影响生命周期）。
+        feed_sip(&mut sm, "10.0.0.1", 5, 1);
+        let _ = close_bucket(&mut sm, 5);
+        feed_sip(&mut sm, "10.0.0.1", 6, 1);
+        let outs = close_bucket(&mut sm, 6);
+        let resolved: Vec<_> = outs.iter().filter(|o| o.resolved.is_some()).collect();
+        assert_eq!(resolved.len(), 1, "emit={emit:?} 仍应恢复");
+        assert_eq!(
+            resolved[0].resolved.expect("resolved").starts_at,
+            bucket_ts(0, 0),
+            "episode 起点 = 首个命中桶（与发射次数无关）"
+        );
+    }
+}
+
+#[test]
+fn emit_every_reopens_after_resolve() {
+    // 恢复之后重新命中 → 新 episode 的 firing 必须重新发（`once` 按 episode 计数，
+    // 不是按 key 永久去重）。
+    let plan = with_emit(plan_default(Duration::from_secs(120)), FiringEmit::Once);
+    let mut sm = CepStateMachine::new("r".into(), plan, None);
+
+    assert_eq!(
+        feed_sip_hits(&mut sm, "10.0.0.1", 0, 3),
+        1,
+        "首个 episode 发一条"
+    );
+    let _ = close_bucket(&mut sm, 0);
+    feed_sip(&mut sm, "10.0.0.1", 1, 1);
+    let _ = close_bucket(&mut sm, 1);
+    feed_sip(&mut sm, "10.0.0.1", 2, 1);
+    let outs = close_bucket(&mut sm, 2);
+    assert_eq!(outs.iter().filter(|o| o.resolved.is_some()).count(), 1);
+    assert_eq!(sm.episode_count(), 0);
+
+    // 新 episode：桶 3 再次命中 → 必须再发一条 firing。
+    assert_eq!(
+        feed_sip_hits(&mut sm, "10.0.0.1", 3, 3),
+        1,
+        "新 episode 重新发"
+    );
+    let _ = close_bucket(&mut sm, 3);
+    assert_eq!(sm.episode_count(), 1);
+}
+
+#[test]
+fn emit_once_exposes_episode_start_to_emit_side() {
+    // 发射侧靠 `MatchedContext.episode_start_time_nanos` 生成 episode 身份；
+    // 稳态重复命中时它必须恒为**首个命中桶**起点（与 `emit every` 同值）。
+    let plan = with_emit(plan_default(Duration::from_secs(120)), FiringEmit::Every);
+    let mut sm = CepStateMachine::new("r".into(), plan, None);
+    let mut starts = Vec::new();
+    for bucket in 0..3u64 {
+        for i in 1..=3 {
+            if let StepResult::Matched(ctx) =
+                sm.advance_at("e", &ev("10.0.0.1"), bucket_ts(bucket, i))
+            {
+                starts.push(ctx.episode_start_time_nanos.expect("生命周期开启"));
+            }
+        }
+        let _ = close_bucket(&mut sm, bucket);
+    }
+    assert!(!starts.is_empty());
+    assert!(
+        starts.iter().all(|s| *s == bucket_ts(0, 0)),
+        "episode 起点必须是首命中桶：{starts:?}"
+    );
 }
 
 #[test]

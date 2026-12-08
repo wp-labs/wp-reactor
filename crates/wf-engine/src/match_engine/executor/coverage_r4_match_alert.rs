@@ -17,6 +17,7 @@ use wf_lang::plan::YieldField;
 
 fn matched_context(scope_key: Value, step: StepData) -> MatchedContext {
     MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r1".to_string(),
         scope_key: vec![scope_key],
         step_data: vec![step],
@@ -229,6 +230,7 @@ fn ctx_free_match_output_matches_full_ctx_bytes() {
         ("bidder", num(5.0)),
     ]);
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "ctx_free_r".into(),
         scope_key: vec![num(20.0)],
         step_data: vec![StepData {
@@ -376,6 +378,7 @@ fn columnar_match_output_matches_row_path() {
 
     const NOW: i64 = 1_700_000_000_000_000_000;
     let mk = |auction: f64, seller: f64| MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "match_col".into(),
         scope_key: vec![num(seller)],
         step_data: vec![StepData {
@@ -501,6 +504,7 @@ fn columnar_match_general_fmt_matches_row_path() {
 
     const NOW: i64 = 1_700_000_000_000_000_000;
     let mk = |auction: f64, seller: f64, price: Option<f64>| MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "match_fmt".into(),
         scope_key: vec![num(seller)],
         step_data: vec![StepData {
@@ -614,6 +618,7 @@ fn columnar_match_general_materialize_fail_falls_back_matches_row_path() {
 
     const NOW: i64 = 1_700_000_000_000_000_000;
     let mk = |auction: f64, seller: f64, price: Value| MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "match_fmt_fb".into(),
         scope_key: vec![num(seller)],
         step_data: vec![StepData {

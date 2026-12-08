@@ -163,7 +163,6 @@ impl CepStateMachine {
                 if skip_close {
                     continue;
                 }
-                let window_start = instance.created_at;
                 let resolve_holds = !fired
                     && resolve_condition_holds(
                         &self.plan,
@@ -183,7 +182,6 @@ impl CepStateMachine {
                 let qualified = close_is_qualified(&output) || fired;
                 let resolved = self.update_episode_on_close(
                     &key.scope_key,
-                    window_start,
                     current_expire,
                     qualified,
                     resolve_holds,
@@ -357,7 +355,6 @@ impl CepStateMachine {
                     continue;
                 }
                 let fired = instance.fired_in_window;
-                let window_start = instance.created_at;
                 let resolve_holds =
                     !fired && resolve_condition_holds(&self.plan, &instance.step_states, reason);
                 let mut output = evaluate_close(
@@ -370,13 +367,8 @@ impl CepStateMachine {
                     self.processing_wall_nanos,
                 );
                 let qualified = close_is_qualified(&output) || fired;
-                output.resolved = self.update_episode_on_close(
-                    &key.scope_key,
-                    window_start,
-                    wm,
-                    qualified,
-                    resolve_holds,
-                );
+                output.resolved =
+                    self.update_episode_on_close(&key.scope_key, wm, qualified, resolve_holds);
                 self.rate_limit_close(&mut output, wm);
                 results.push(output);
             }

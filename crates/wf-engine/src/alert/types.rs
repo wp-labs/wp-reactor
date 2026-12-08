@@ -46,11 +46,13 @@ impl AlertStatus {
     }
 }
 
-/// 生命周期契约字段。**只有 resolved 事件携带非空值**：firing 记录保持既有
-/// 输出形状（缺省即 firing，便于旧消费侧零改动）。
+/// 生命周期契约字段。**启用 `resolve` 的规则**的告警记录都携带 episode 身份：
+/// firing 带 `status` / `episode_id` / `episode_start`（`episode_end` 为空：不猜未来，
+/// 见 D2），resolved 再加 `episode_end`。未声明 `resolve` 的规则字段全部缺省，
+/// 输出与引入前逐字节一致。
 ///
 /// 时间用已格式化的 ISO UTC（与 `fired_at` 同形），避免在 `to_data_record` /
-/// 列式路径再引入时间格式化依赖；episode 相关的分配只发生在 resolved 记录上。
+/// 列式路径再引入时间格式化依赖。
 ///
 /// 见 `docs/design/alert-lifecycle-design.md` §8。
 #[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq, Default, Serialize)]
@@ -66,6 +68,16 @@ pub struct AlertLifecycle {
 }
 
 impl AlertLifecycle {
+    /// 构造一次 `firing`（episode 首条告警）。
+    pub fn firing(episode_id: Arc<str>, episode_start: Arc<str>) -> Self {
+        Self {
+            status: AlertStatus::Firing,
+            episode_id: Some(episode_id),
+            episode_start: Some(episode_start),
+            episode_end: None,
+        }
+    }
+
     /// 构造一次 `resolved` 事件。
     pub fn resolved(episode_id: Arc<str>, episode_start: Arc<str>, episode_end: Arc<str>) -> Self {
         Self {
@@ -74,6 +86,13 @@ impl AlertLifecycle {
             episode_start: Some(episode_start),
             episode_end: Some(episode_end),
         }
+    }
+
+    /// 是否携带 episode 身份（= 该规则启用了 `resolve`）。
+    ///
+    /// 契约字段的写入以它为门：未启用生命周期的记录保持旧形状。
+    pub fn has_episode(&self) -> bool {
+        self.episode_id.is_some()
     }
 }
 
@@ -298,10 +317,11 @@ impl OutputRecord {
             )));
         }
 
-        // 生命周期：仅 resolved 记录携带（firing 保持既有形状，缺省即 firing）。
+        // 生命周期：携 episode 身份的记录（= 启用 `resolve` 的规则）带
+        // status / episode_id / episode_start；resolved 额外带 episode_end。
         // 位置在 yield 字段**之后**，与 `AlertColumnBatch::iter_data_records` 的
         // 列序一致（两条路径的输出必须逐字段可对齐）。
-        if self.lifecycle.status == AlertStatus::Resolved {
+        if self.lifecycle.has_episode() {
             record.push(FieldStorage::from_owned(Field::new(
                 DataType::Chars,
                 WFU_STATUS,

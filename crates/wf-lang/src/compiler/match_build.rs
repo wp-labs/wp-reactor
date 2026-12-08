@@ -282,6 +282,7 @@ fn compile_resolve(
         after: r.after,
         hysteresis_percent: r.hysteresis_percent,
         steps,
+        emit: r.emit,
     }
 }
 

@@ -367,6 +367,10 @@ pub(crate) fn compute_match_ctx_free(
         // let 派生字段（2026-08-31，issue #79）：需 build_eval_context 注入，
         // Free 模式（字段直读 scope_key + trigger_event）读不到 let 值。
         || !plan.lets.is_empty()
+        // 告警生命周期（`resolve`）：yield 里的 `@__wfu_status` / `@__wfu_episode_*`
+        // 来自发射侧计算的 lifecycle，Free 路径的 YieldMeta 不接（alert 规则量小，
+        // 走解释器路径没有意义可接受）。
+        || plan.match_plan.resolve.is_some()
         || !matches!(plan.score_plan.expr, Expr::Number(_))
         || !matches!(plan.entity_plan.entity_id_expr, Expr::Field(_))
         || yield_kinds.iter().any(|k| matches!(k, YieldKind::General))

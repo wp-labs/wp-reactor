@@ -134,8 +134,9 @@ impl LifecycleColumns {
     }
 
     fn push_record(&mut self, lifecycle: &super::types::AlertLifecycle) {
-        let resolved = lifecycle.status == super::types::AlertStatus::Resolved;
-        self.status.push(if resolved {
+        // 契约字段以「是否携带 episode 身份」为门：启用 `resolve` 的规则 firing /
+        // resolved 都写 status（不再靠“缺省即 firing”隐式推断）。
+        self.status.push(if lifecycle.has_episode() {
             Arc::from(lifecycle.status.as_str())
         } else {
             Arc::from("")
@@ -275,25 +276,26 @@ impl AlertColumnBatch {
                     )));
                 }
             }
-            // 生命周期：仅 resolved 行携带（firing 行保持旧字段集）。
+            // 生命周期：带 episode 身份的行（firing / resolved）携带
+            // status / episode_id / episode_start；resolved 额外带 episode_end。
             if let Some(lc) = &self.lifecycle
-                && let Some(status) = lc.status.get(row)
-                && &**status == "resolved"
+                && let Some(id) = lc.episode_id.get(row)
+                && !id.is_empty()
             {
-                record.push(FieldStorage::from_owned(Field::new(
-                    DataType::Chars,
-                    WFU_STATUS,
-                    ModelValue::from(&**status),
-                )));
-                if let Some(id) = lc.episode_id.get(row)
-                    && !id.is_empty()
+                if let Some(status) = lc.status.get(row)
+                    && !status.is_empty()
                 {
                     record.push(FieldStorage::from_owned(Field::new(
                         DataType::Chars,
-                        WFU_EPISODE_ID,
-                        ModelValue::from(id.as_str()),
+                        WFU_STATUS,
+                        ModelValue::from(&**status),
                     )));
                 }
+                record.push(FieldStorage::from_owned(Field::new(
+                    DataType::Chars,
+                    WFU_EPISODE_ID,
+                    ModelValue::from(id.as_str()),
+                )));
                 if let Some(start) = lc.episode_start.get(row)
                     && !start.is_empty()
                 {

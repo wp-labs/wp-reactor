@@ -160,6 +160,131 @@ fn wfl_resolve_end_to_end_emits_resolved_record() {
 }
 
 #[test]
+fn wfl_emit_once_reports_one_firing_and_shared_episode_identity() {
+    // `emit once`（默认）：稳态每桶命中只发**一条** firing，且它带 episode 身份——
+    // 与后终的 resolved 同一个 id（消费侧因此能 1:1 配对，不需要自己推断）。
+    let (exec, mut sm) = setup();
+
+    let mut firings = Vec::new();
+    for bucket in 0..3i64 {
+        for i in 1..=3i64 {
+            if let crate::match_engine::cep::StepResult::Matched(ctx) =
+                sm.advance_at("e", &host_event(), bucket * BUCKET + i)
+            {
+                firings.push(exec.execute_match(&ctx).expect("firing 必须产出"));
+            }
+        }
+        let _ = close_bucket(&mut sm, bucket);
+    }
+    assert_eq!(firings.len(), 1, "emit once：3 个命中桶只发一条 firing");
+
+    let firing = &firings[0];
+    assert_eq!(firing.lifecycle.status, AlertStatus::Firing);
+    let firing_id = firing
+        .lifecycle
+        .episode_id
+        .as_deref()
+        .expect("firing 必须带 episode 身份");
+    assert_eq!(
+        firing.lifecycle.episode_start.as_deref(),
+        Some("1970-01-01T00:00:00.000Z"),
+        "episode 起点 = 首个命中桶"
+    );
+    assert!(
+        firing.lifecycle.episode_end.is_none(),
+        "firing 不猜 endsAt（D2）"
+    );
+
+    // 回落满 after → resolved 必须与 firing 同一个 episode_id。
+    feed_bucket(&mut sm, 3, 1);
+    let _ = close_bucket(&mut sm, 3);
+    feed_bucket(&mut sm, 4, 1);
+    let resolved = resolved_of(&exec, &close_bucket(&mut sm, 4));
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(
+        resolved[0].lifecycle.episode_id.as_deref(),
+        Some(firing_id),
+        "同一条告警身份：firing 与 resolved 共用 episode_id"
+    );
+
+    // 行视图契约：firing 行同样带 `__wfu_status` / `__wfu_episode_*`。
+    let mut builder = AlertColumnBuilder::new_with_lifecycle(Arc::from("alerts"));
+    builder.append_record(firing).expect("append firing");
+    builder
+        .append_record(&resolved[0])
+        .expect("append resolved");
+    let batch = builder.finish();
+    let rows: Vec<String> = batch
+        .iter_data_records()
+        .map(|r| data_record_to_json_string(&r.expect("row")).expect("json"))
+        .collect();
+    assert!(
+        rows[0].contains("\"__wfu_status\":\"firing\""),
+        "{}",
+        rows[0]
+    );
+    assert!(
+        rows[0].contains(&format!("\"__wfu_episode_id\":\"{firing_id}\"")),
+        "{}",
+        rows[0]
+    );
+    assert!(
+        rows[1].contains("\"__wfu_status\":\"resolved\""),
+        "{}",
+        rows[1]
+    );
+    assert!(
+        !rows[0].contains("__wfu_episode_end_time"),
+        "firing 不带 episode_end：{}",
+        rows[0]
+    );
+}
+
+#[test]
+fn wfl_emit_every_keeps_per_window_firings() {
+    // 显式 `emit every`：稳态每桶都发一条 firing（2.8.x 行为），但身份仍来自同一
+    // episode——消费侧可按 episode_id 归并重复。
+    let src = SRC.replace(
+        "        resolve after 2m { e | count <= 1; }",
+        "        resolve after 2m { e | count <= 1; }\n        emit every",
+    );
+    let file = parse_wfl(&src).expect("parse");
+    let plans = compile_wfl(&file, &schemas()).expect("compile");
+    let plan = plans.into_iter().next().expect("one rule");
+    let exec = RuleExecutor::new(plan.clone());
+    assert_eq!(
+        plan.match_plan.resolve.as_ref().expect("resolve").emit,
+        wf_lang::ast::FiringEmit::Every
+    );
+    let mut sm = CepStateMachine::new(
+        plan.name.clone(),
+        plan.match_plan.clone(),
+        Some("event_time".into()),
+    );
+
+    let mut firings = Vec::new();
+    for bucket in 0..3i64 {
+        for i in 1..=3i64 {
+            if let crate::match_engine::cep::StepResult::Matched(ctx) =
+                sm.advance_at("e", &host_event(), bucket * BUCKET + i)
+            {
+                firings.push(exec.execute_match(&ctx).expect("firing 必须产出"));
+            }
+        }
+        let _ = close_bucket(&mut sm, bucket);
+    }
+    assert_eq!(firings.len(), 3, "emit every：每个命中桶一条");
+    let ids: Vec<_> = firings
+        .iter()
+        .map(|f| f.lifecycle.episode_id.clone().expect("episode 身份"))
+        .collect();
+    assert!(
+        ids.iter().all(|id| id == &ids[0]),
+        "同一 episode 的重复 firing 身份必须一致"
+    );
+}
+
+#[test]
 fn wfl_resolve_flush_discards_open_episodes() {
     // 停机 / EOS / 热加载：open episode 直接丢弃，**不合成 resolved**。
     // 这里不再有数据，不等于指标已回落——把“关闭”报成“恢复”是错报（#140 B10）。

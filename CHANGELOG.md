@@ -4,6 +4,32 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.9.0] — 2026-12-08
+
+### Added
+
+- **WFL 新增 `emit once | emit every`：一个 episode 内发几条告警**。写在 `resolve` 之后，只能与 `resolve` 同现：
+  ```wfl
+  match<host:30s:fixed> {
+      on event { m.cpu | avg >= 80; }
+      resolve after 2m hysteresis 10%
+      emit once     // 默认：一个 episode 只发一条 firing
+  }
+  ```
+  告警的语义是“一条告警开始/结束各一次”，稳态下每窗口重发一条 firing 属于噪音：重复通知（`repeat_interval`）是消费侧策略，引擎只负责“开场 / 收场”。需要逐窗心跳的规则显式写 `emit every`（2.8.x 行为）。带 `on close` / `and close` 的规则不适用（命中由 close 路径产出，checker 会给 warning）。
+- **告警 episode 在首个命中时就建立**，因此 firing 记录（而不只是 resolved）也能带上 `__wfu_status` / `__wfu_episode_id` / `__wfu_episode_start_time`；`yield` 里的 `@__wfu_status` 在 firing 行上求值为 `"firing"`。
+
+### Changed
+
+- **声明 `resolve` 的规则：firing / resolved 共用同一个 `__wfu_episode_id`**（D8 修订）。消费侧可以直接按 id 1:1 配对告警与恢复，不必再靠 `(rule, entity)` 推断：引擎重启、`emit every` 的重复 firing、sink 重试乱序下都不会配错。`__wfu_episode_end_time` 仍然只给 resolved（不猜 `endsAt`）。未声明 `resolve` 的规则输出逐字节不变。
+- **稳态 firing 数量下降**（`emit once` 默认）：同一条告警不再每窗口刷一条记录。依赖“每条命中都有一条记录”做计数的看板需改用 `alert.resolved_total` 或改 `emit every`。
+- **episode 容量拒收只计一次**：`max_instances` 拒收计入 `alert.episodes_dropped_total` 的时机从“窗口收口”改为“首次命中”，同一窗口不再重复计数。
+
+### Breaking
+
+- **`wf_lang::ast::ResolveClause` 新增 `emit: FiringEmit`**，**`wf_lang::plan::ResolvePlan` 新增 `emit: FiringEmit`**（新公开枚举 `wf_lang::ast::FiringEmit { Once, Every }`）。直接构造这两个结构体的下游需补 `emit`（`ResolvePlan` 已 `impl Default`，可用 `..Default::default()`）。
+- **`wf_cep::cep::MatchedContext` 新增 `episode_start_time_nanos: Option<i64>`**：直接构造该结构体的下游需补 `episode_start_time_nanos: None`。
+
 ## [2.8.1] — 2026-12-08
 
 ### Changed

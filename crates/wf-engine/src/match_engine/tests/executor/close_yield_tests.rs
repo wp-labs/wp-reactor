@@ -648,6 +648,7 @@ fn execute_match_yield_can_use_bind_alias_aggregates() {
     ];
     let exec = RuleExecutor::new(plan);
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r1".into(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {

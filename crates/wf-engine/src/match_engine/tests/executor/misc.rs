@@ -103,6 +103,7 @@ fn summary_format() {
     );
     let exec = RuleExecutor::new(plan);
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "brute_force".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {
@@ -160,6 +161,7 @@ fn numeric_key_preserves_type_in_eval_context() {
     );
     let exec = RuleExecutor::new(plan);
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_numeric_key".to_string(),
         scope_key: vec![num(443.0)],
         step_data: vec![StepData {
@@ -211,6 +213,7 @@ fn label_cannot_overwrite_key_in_eval_context() {
     );
     let exec = RuleExecutor::new(plan);
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {
@@ -259,6 +262,7 @@ fn wfx_id_hex_format() {
     );
     let exec = RuleExecutor::new(plan);
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("a,b|c")],
         step_data: vec![StepData {

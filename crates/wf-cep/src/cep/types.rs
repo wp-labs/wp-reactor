@@ -186,6 +186,10 @@ pub struct MatchedContext {
     pub first_match_time_nanos: Option<i64>,
     pub window_start_time_nanos: i64,
     pub window_end_time_nanos: i64,
+    /// 告警生命周期 episode 起点（首个命中桶起点）。`Some` = 该规则启用了
+    /// `resolve`，发射侧据此写 `__wfu_status` / `__wfu_episode_id` /
+    /// `__wfu_episode_start_time`；`None` = 未启用生命周期（字段全部缺省）。
+    pub episode_start_time_nanos: Option<i64>,
     pub machine_id: String,
     /// The row that triggered this match (on-event fire). Owned trigger row
     /// (M3 §11.6): deferred-match fires carry a projected columnar snapshot

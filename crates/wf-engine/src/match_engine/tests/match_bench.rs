@@ -131,6 +131,7 @@ impl WindowLookup for HitLookup {
 
 fn matched_context(trigger: Arc<Event>) -> MatchedContext {
     MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "q22_asof_person".to_string(),
         scope_key: vec![Value::Float(1.0)],
         step_data: vec![StepData {

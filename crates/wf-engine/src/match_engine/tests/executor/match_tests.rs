@@ -130,6 +130,7 @@ fn execute_match_no_keys() {
     );
     let exec = RuleExecutor::new(plan);
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r1".to_string(),
         scope_key: vec![],
         step_data: vec![StepData {
@@ -180,6 +181,7 @@ fn execute_match_composite_keys() {
     );
     let exec = RuleExecutor::new(plan);
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1"), str_val("10.0.0.2")],
         step_data: vec![StepData {

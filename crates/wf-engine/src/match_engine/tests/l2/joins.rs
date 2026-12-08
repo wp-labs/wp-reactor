@@ -32,6 +32,7 @@ fn join_snapshot_enriches_context() {
     );
 
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_join".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {
@@ -96,6 +97,7 @@ fn join_entity_from_joined_field() {
     );
 
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_join_entity".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {
@@ -160,6 +162,7 @@ fn join_no_match_falls_through() {
     );
 
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_join_norow".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {
@@ -224,6 +227,7 @@ fn join_anti_excludes_matching_ip() {
     );
 
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_anti_join".to_string(),
         scope_key: vec![str_val("10.0.2.1")],
         step_data: vec![StepData {
@@ -284,6 +288,7 @@ fn join_anti_allows_non_matching_ip() {
     );
 
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_anti_allow".to_string(),
         scope_key: vec![str_val("10.0.0.99")],
         step_data: vec![StepData {
@@ -431,6 +436,7 @@ fn join_asof_picks_latest_before_event_time() {
     );
 
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_asof".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {
@@ -510,6 +516,7 @@ fn join_asof_within_filters_old_rows() {
     );
 
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_asof_within".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {
@@ -568,6 +575,7 @@ fn join_asof_no_timestamp_support_skips() {
     let wl = MockWindowLookup::new();
 
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_asof_nots".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {

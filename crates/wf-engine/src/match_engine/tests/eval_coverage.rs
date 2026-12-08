@@ -48,6 +48,7 @@ fn binop(op: BinOp, l: Expr, r: Expr) -> Expr {
 
 fn matched_with_values(values: Vec<Value>) -> MatchedContext {
     MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {

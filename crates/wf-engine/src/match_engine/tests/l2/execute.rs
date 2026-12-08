@@ -38,6 +38,7 @@ fn execute_match_without_joins_still_works() {
     );
     let exec = RuleExecutor::new(plan);
     let matched = MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r_compat".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {

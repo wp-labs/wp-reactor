@@ -57,6 +57,24 @@ pub struct ResolveClause {
     pub hysteresis_percent: Option<f64>,
     /// 显式恢复条件步骤；`hysteresis_percent` 形态下为空。
     pub steps: Vec<MatchStep>,
+    /// 一个 episode 内 firing 记录的发射策略（`emit once | emit every`）。
+    pub emit: FiringEmit,
+}
+
+/// `emit once | emit every` —— **一个 episode 内** firing 记录的发射次数。
+///
+/// 告警的语义是“一条告警开始/结束各一次”，因此默认 `Once`：稳态下每个窗口
+/// 都重发一条 firing 是检测事实而不是告警事件，重复通知属于消费侧策略
+/// （`repeat_interval`）。需要逐窗心跳语义的规则显式写 `emit every`。
+/// 见 `docs/design/alert-lifecycle-design.md` §16.1。
+#[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[jumo(kind = "state", domain = "Lang", module = "Lang.LangMatch")]
+pub enum FiringEmit {
+    /// 每个 episode 只发一条 firing（episode 开始时）。
+    #[default]
+    Once,
+    /// 每个命中窗口都发一条 firing（2.8.x 行为）。
+    Every,
 }
 
 /// Ordering mode of an `on event` block.

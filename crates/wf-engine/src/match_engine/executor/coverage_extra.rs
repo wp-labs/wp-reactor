@@ -180,6 +180,7 @@ fn default_match_plan() -> MatchPlan {
 
 fn default_matched_context() -> MatchedContext {
     MatchedContext {
+        episode_start_time_nanos: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         step_data: vec![StepData {
