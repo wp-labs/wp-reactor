@@ -283,6 +283,7 @@ fn compile_resolve(
         hysteresis_percent: r.hysteresis_percent,
         steps,
         emit: r.emit,
+        clock: r.clock,
     }
 }
 

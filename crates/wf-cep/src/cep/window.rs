@@ -153,7 +153,13 @@ impl AdvanceView<'_> {
     /// episode 在**首个命中桶**就开场（阶段 A），因此“新开场”就等于“本 episode
     /// 还没发过 firing”——这是 `emit once` 去重的依据。被 `max_instances` 拒收时
     /// 没有表项，此处返回 `true`（告警宁多报也不漏，恢复由消费侧 watchdog 兜底）。
-    fn note_firing(&mut self, scope: &ScopeKey, window_start: i64, window_end: i64) -> bool {
+    fn note_firing(
+        &mut self,
+        scope: &ScopeKey,
+        window_start: i64,
+        window_end: i64,
+        machine_id: &str,
+    ) -> bool {
         let Some(resolve) = self.plan.resolve.as_ref() else {
             // 未启用生命周期：逐窗发射，与引入 `resolve` 前完全一致。
             return true;
@@ -167,6 +173,7 @@ impl AdvanceView<'_> {
             scope,
             window_start,
             window_end,
+            machine_id,
         );
         if resolve.emit == FiringEmit::Every || is_new {
             return true;
@@ -517,7 +524,12 @@ fn emit_phase<E: FieldSource>(
         // 生命周期（B2）：episode 在首个命中桶就开场（firing 记录据此带 episode 身份），
         // 并判定本次是否应发射——`emit once` 下同一 episode 只发一条。
         // 先于限速判定：限速只影响“发不发”，不影响“条件是否成立”/episode 刷新。
-        let allow_emit = view.note_firing(skey, window_start.unwrap_or(now_nanos), now_nanos);
+        let allow_emit = view.note_firing(
+            skey,
+            window_start.unwrap_or(now_nanos),
+            now_nanos,
+            &instance.machine_id,
+        );
         // Rate limiting check before emitting
         if let Some(on_exceed) = view.throttle_exceeded(now_nanos) {
             match on_exceed {

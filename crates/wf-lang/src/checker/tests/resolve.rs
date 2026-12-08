@@ -24,6 +24,13 @@ fn emit_policy(input: &str) -> crate::ast::FiringEmit {
     plans[0].match_plan.resolve.as_ref().expect("resolve").emit
 }
 
+/// 编译后取 `resolve.clock`（`event | wall`）。
+fn resolve_clock(input: &str) -> crate::ast::ResolveClock {
+    let file = parse_wfl(input).expect("parse should succeed");
+    let plans = crate::compile_wfl(&file, &schemas()).expect("compile should succeed");
+    plans[0].match_plan.resolve.as_ref().expect("resolve").clock
+}
+
 // ---------------------------------------------------------------------------
 // 通过路径
 // ---------------------------------------------------------------------------
@@ -208,6 +215,44 @@ rule cpu_level {
         warnings(input).iter().any(|w| w.contains("on close")),
         "带 close 块时应提示 `emit` 不生效"
     );
+}
+
+#[test]
+fn resolve_wall_clock_parses_and_warns() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        resolve after 2m hysteresis 10% wall
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+    assert_eq!(resolve_clock(input), crate::ast::ResolveClock::Wall);
+    assert!(
+        warnings(input).iter().any(|w| w.contains("wall clock")),
+        "wall 时钟不可重放，应给出提示"
+    );
+}
+
+#[test]
+fn resolve_default_clock_is_event() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e | count >= 3; }
+        resolve after 2m { e | count <= 1; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+    assert_eq!(resolve_clock(input), crate::ast::ResolveClock::Event);
 }
 
 // ---------------------------------------------------------------------------

@@ -57,6 +57,7 @@ fn plan(with_resolve: bool, after: Duration) -> MatchPlan {
                 branches: vec![branch(Measure::Count, CmpOp::Le, 1.0)],
             }],
             emit: wf_lang::ast::FiringEmit::Once,
+            clock: Default::default(),
         }),
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: HashMap::new(),

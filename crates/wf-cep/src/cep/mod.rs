@@ -55,7 +55,8 @@ pub use types::RollingStats;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use wf_lang::ast::CloseMode;
+use smol_str::SmolStr;
+use wf_lang::ast::{CloseMode, ResolveClock};
 use wf_lang::plan::{ConvPlan, JoinKeyPlan, LimitsPlan, MatchPlan, RateSpec, WindowSpec};
 
 pub use close::accumulate_close_steps;
@@ -174,13 +175,19 @@ fn plan_memory_grows_per_event(plan: &MatchPlan) -> bool {
 pub(super) struct Episode {
     /// 首命中窗口起点（桶对齐）。
     starts_at: i64,
-    /// 最后一次命中窗口末端。
+    /// 最后一次命中窗口末端（事件时间；resolved 的 `ends_at`）。
     last_firing_at: i64,
     /// 首次判定“条件不成立”时置为 `last_firing_at`；再次命中时清空。
+    /// （`clock event` 用，事件时间。）
     false_since: Option<i64>,
+    /// `clock wall` 用：首次判定“条件不成立”时的**处理墙钟**。
+    /// 墙钟扫描据此在没有后续事件时也能到点恢复。
+    false_since_wall: Option<i64>,
     /// 本 episode 是否已发过 firing 记录（`emit once` 的去重账）。
     /// 只在实际发射后置位（被限速/上限抑制的命中不占用这个额度）。
     firing_emitted: bool,
+    /// 命中的实例所属 machine（墙钟恢复时没有实例可借，回填到输出）。
+    machine_id: SmolStr,
 }
 
 /// 命中（fire）时建立/刷新 episode，返回 `true` = 本 episode 是新开场的。
@@ -188,6 +195,7 @@ pub(super) struct Episode {
 /// 调用方据此实现 `emit once`（“每个 episode 只发一条 firing”）：episode 在**首个
 /// 命中桶**就建立，所以新开场 == 还没发过 firing。被 `max_instances` 拒收时返回
 /// `false` 且不建表项（调用方按“无 episode”发射），拒收计入 `dropped`。
+#[allow(clippy::too_many_arguments)] // 共用辅助：事件路径经 `AdvanceView` 拆借，无法从 `self` 取
 pub(super) fn touch_episode(
     episodes: &mut EngineHashMap<ScopeKey, Episode>,
     max_instances: Option<usize>,
@@ -196,10 +204,12 @@ pub(super) fn touch_episode(
     scope: &ScopeKey,
     window_start: i64,
     window_end: i64,
+    machine_id: &str,
 ) -> bool {
     if let Some(ep) = episodes.get_mut(scope) {
         ep.last_firing_at = window_end;
         ep.false_since = None;
+        ep.false_since_wall = None;
         return false;
     }
     // 新 episode：`max_instances` 上限走**跳分片共享账本**（CAS 精确，否则每
@@ -228,7 +238,9 @@ pub(super) fn touch_episode(
             starts_at: window_start,
             last_firing_at: window_end,
             false_since: None,
+            false_since_wall: None,
             firing_emitted: false,
+            machine_id: SmolStr::new(machine_id),
         },
     );
     true
@@ -460,7 +472,9 @@ impl CepStateMachine {
         qualified: bool,
         resolve_holds: bool,
     ) -> Option<EpisodeResolution> {
-        let after_nanos = self.plan.resolve.as_ref()?.after.as_nanos() as i64;
+        let resolve = self.plan.resolve.as_ref()?;
+        let after_nanos = resolve.after.as_nanos() as i64;
+        let wall_clock = resolve.clock == ResolveClock::Wall;
 
         if qualified {
             // 命中：episode 已在**事件路径**（首个命中桶）开场，这里只刷新。
@@ -469,6 +483,7 @@ impl CepStateMachine {
             if let Some(ep) = self.episodes.get_mut(scope) {
                 ep.last_firing_at = window_end;
                 ep.false_since = None;
+                ep.false_since_wall = None;
             }
             return None;
         }
@@ -478,22 +493,118 @@ impl CepStateMachine {
             return None;
         }
 
+        if wall_clock {
+            // `clock wall`：以**处理墙钟**起算。未注入墙钟（replay / 单测直接驱动
+            // 事件时间）时不做恢复判定，保证确定性路径不受影响。
+            let now_wall = self.processing_wall_nanos?;
+            let (starts_at, last_firing_at, since) = {
+                let ep = self.episodes.get_mut(scope)?;
+                let since = *ep.false_since_wall.get_or_insert(now_wall);
+                (ep.starts_at, ep.last_firing_at, since)
+            };
+            if now_wall.saturating_sub(since) >= after_nanos {
+                return self.close_episode(scope, starts_at, last_firing_at);
+            }
+            return None;
+        }
+
         let (starts_at, last_firing_at, false_since) = {
             let ep = self.episodes.get_mut(scope)?;
             let fs = *ep.false_since.get_or_insert(ep.last_firing_at);
             (ep.starts_at, ep.last_firing_at, fs)
         };
         if window_end.saturating_sub(false_since) >= after_nanos {
-            self.episodes.remove(scope);
-            if let Some(shared) = &self.shared {
-                shared.release_episode();
-            }
-            return Some(EpisodeResolution {
-                starts_at,
-                ends_at: last_firing_at,
-            });
+            return self.close_episode(scope, starts_at, last_firing_at);
         }
         None
+    }
+
+    /// 关闭一个 episode（移表 + 释放跳分片账本），返回 resolved 边界。
+    fn close_episode(
+        &mut self,
+        scope: &ScopeKey,
+        starts_at: i64,
+        last_firing_at: i64,
+    ) -> Option<EpisodeResolution> {
+        self.episodes.remove(scope)?;
+        if let Some(shared) = &self.shared {
+            shared.release_episode();
+        }
+        Some(EpisodeResolution {
+            starts_at,
+            ends_at: last_firing_at,
+        })
+    }
+
+    /// `clock wall` 的墙钟扫描：对已经“回落超时”的 open episode 输出 resolved。
+    ///
+    /// 覆盖“指标回落之后实体停报”的场景——事件时间不再前进，窗口不再收口，
+    /// 只有墙钟能把它看到点。**只处理 `clock wall` 的规则**（事件时间规则完全不受
+    /// 影响）；起算点是首个“条件不成立”窗口收口时的处理墙钟，所以“从未观察到回落”
+    /// 的告警不会被误报为恢复（§7.6 / #140 B10 的取舍）。
+    ///
+    /// 回收时没有实例，`scope_key` 由 typed key 重建、`machine_id` 用 episode 记录
+    /// 的值，事件/证据时间跨度回填为 episode 边界。
+    pub fn scan_wall_resolved(&mut self, now_wall_nanos: i64) -> Vec<CloseOutput> {
+        let Some(resolve) = self.plan.resolve.as_ref() else {
+            return Vec::new();
+        };
+        if resolve.clock != ResolveClock::Wall || self.episodes.is_empty() {
+            return Vec::new();
+        }
+        let after_nanos = resolve.after.as_nanos() as i64;
+        let due: Vec<ScopeKey> = self
+            .episodes
+            .iter()
+            .filter(|(_, ep)| {
+                ep.false_since_wall
+                    .is_some_and(|t| now_wall_nanos.saturating_sub(t) >= after_nanos)
+            })
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        if due.is_empty() {
+            return Vec::new();
+        }
+        let rule_name = self.rule_name.clone();
+        let close_mode = self.plan.close_mode;
+        let watermark_nanos = self.watermark_nanos;
+        let mut out = Vec::with_capacity(due.len());
+        for scope in due {
+            let Some(ep) = self.episodes.get(&scope) else {
+                continue;
+            };
+            let (starts_at, ends_at, machine_id) =
+                (ep.starts_at, ep.last_firing_at, ep.machine_id.clone());
+            if self.close_episode(&scope, starts_at, ends_at).is_none() {
+                continue;
+            }
+            out.push(CloseOutput {
+                rule_name: rule_name.clone(),
+                scope_key: InstanceKey::sliding(&scope).scope_key_values(),
+                close_reason: CloseReason::Timeout,
+                event_ok: false,
+                close_ok: false,
+                close_mode,
+                event_emitted: false,
+                event_step_data: Vec::new(),
+                close_step_data: Vec::new(),
+                bind_data: Vec::new(),
+                watermark_nanos,
+                machine_id: machine_id.to_string(),
+                event_first_time_nanos: starts_at,
+                event_last_time_nanos: ends_at,
+                evidence_first_time_nanos: starts_at,
+                evidence_last_time_nanos: ends_at,
+                window_start_time_nanos: starts_at,
+                window_end_time_nanos: ends_at,
+                first_match_time_nanos: None,
+                last_event_nanos: ends_at,
+                row_fields: None,
+                row_field_names: None,
+                resolved: Some(EpisodeResolution { starts_at, ends_at }),
+            });
+        }
+        out
     }
 
     /// 跨分片累计拒收数（诊断/外部查询用；**不要**用它做分片增量上报——

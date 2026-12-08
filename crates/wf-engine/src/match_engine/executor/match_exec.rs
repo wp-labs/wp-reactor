@@ -195,6 +195,12 @@ impl RuleExecutor {
     /// 裸名在有活 join 时歧义（可能来自右窗 enrich 注入）→ 排除。
     pub fn match_plan_columnar_safe(&self) -> bool {
         let plan = &self.plan;
+        // 告警生命周期（`resolve`）：列式直写路径不写 `__wfu_*` 生命周期列，
+        // 会让 firing 记录丢掉 episode 身份——resolve 规则整体回落行式
+        //（与 close 侧 `close_plan_columnar_safe` 同口径，告警规则量小）。
+        if plan.match_plan.resolve.is_some() {
+            return false;
+        }
         // let 派生字段（2026-08-31，issue #79）：列式视图（resolve_match_field）
         // 无 let 视图，解释路径 apply_lets 的注入语义靠列式内联等价——但
         // match 列式直写 gate 从简：有 let 的 match 规则整体回落行式（正确性

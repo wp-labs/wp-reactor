@@ -19,6 +19,7 @@
 > - 限速抑制**不影响**生命周期判定：命中被抑制仍算“条件成立”（修正 §7.5）。
 > - **契约字段只给声明了 `resolve` 的规则加**：firing 也携带 `__wfu_status="firing"` / `__wfu_episode_id` / `__wfu_episode_start_time`（`__wfu_episode_end_time` 只给 resolved），未声明 `resolve` 的规则零 schema 变化。
 > - **`emit once`（默认）**：一个 episode 只发一条 firing，稳态不刷屏；`emit every` 恢复 2.8.x 逐窗行为（§16.1）。仅对无 `on close` 的规则生效。
+> - **`resolve after <dur> [event | wall]`**：默认事件时间；`wall` 用处理墙钟度量 `after`（回落条件不变），覆盖“回落之后实体停报”的场景（§16.2）。
 > - `episode_id`（16 hex 内容哈希）在 firing / resolved 上**同一个**；消费侧可直接配对，`(rule, entity)` 作为兼容键。
 > - **resolved 记录走行式 close 路径**（`close_plan_columnar_safe` 对 resolve 规则返回 false）。
 > - `resolve` 与 `conv` 暂互斥（checker R9）。
@@ -638,7 +639,8 @@ Alertmanager 的"resolved 重发 5 分钟"不必照搬（消费侧状态是持�
 - [ ] 消费侧对齐：按 `episode_id` 幂等、`send_resolved` 开关、watchdog 兜底
 - [x] B2：episode 在 fire 路径建立 + `emit once/every` 语法（默认 `once`）；firing 带 episode 身份（D8 修订）
 - [x] B2 测试：`emit_once_emits_one_firing_per_episode` / `emit_every_reopens_after_resolve` / `wfl_emit_once_reports_one_firing_and_shared_episode_identity`
-- [ ] B4：`clock event|processing` 恢复时钟（§16）
+- [x] B4：`resolve after <dur> [event | wall]`（默认 `event`）；墙钟扫描接入 `scan_timeouts`
+- [x] B4 测试：`wall_clock_resolves_without_further_events` / `wall_clock_does_not_resolve_without_observed_drop` / `event_clock_ignores_wall_scan` / `scan_timeouts_resolves_wall_clock_episode_without_new_events`
 
 ---
 
@@ -686,21 +688,21 @@ match<host:30s:fixed> {
 - **限制**：带 `on close` / `and close` 的规则命中记录由 close 路径产出，`emit` 策略
   无法在那里判定（checker 给 warning，行为保持逐窗）。
 
-### 16.2 B4 — 无数据时的恢复时钟（已决策：默认事件时间，可选处理时间）
+### 16.2 B4 — 无数据时的恢复时钟（✅ 已实施 2.10.0）
 
-**问题**：`after` 走事件时间，实体彻底停报时不产生窗口 → 永不恢复（§7.6 的刻意行为）。
+**问题**：`after` 默认走事件时间，实体彻底停报时不产生窗口 → 永不恢复（§7.6 的刻意行为）。
 
-**决策**：默认保持事件时间（确定性、可 replay/对拍），另给一个**显式 opt-in** 的
-处理时间时钟：
+**已实施语法**（尾部一个词，缺省即 `event`）：
 
 ```wfl
-resolve after 5m clock processing     // 墙钟兜底：无数据满 5m 判恢复
-resolve after 5m                      // 默认 clock event
+resolve after 5m            // 事件时间（默认，可重放/可对拍）
+resolve after 5m wall       // 处理墙钟：停报过后仍能到点恢复
+resolve after 5m hysteresis 10% wall   // 回落条件与墙钟可叠加
 ```
 
-- `clock processing` 需要 `scan_timeouts` 周期扫描 open episode（按 `processing_wall_nanos`
-  推进 `false_since`），成本与现有实例超时扫描同量级（episode 表体量 ≪ 实例表）。
-- `clock processing` 的规则**不参与 wfgen oracle 对拍**（墙钟不可确定性重放），
-  与 `scan_timeouts` 同源的非确定性（`match-expiry-semantics.md` §5）。
-- 语义边界：它报的是“**没数据**”而不是“**回落了**”，启用的规则要在告警文案里说清楚；
-  不启用时保持 §7.6（停报由 watchdog 兜底）。
+- 语义：**同一个回落条件，只把 `after` 的量尺换成处理墙钟**。所以“指标回落 → 实体停报”
+  这种真实故障能恢复；而“从未观察到回落就停报”**不会**被报成恢复（保持 §7.6 / B10 的取舍）。
+- 起算点：首个“条件不成立”窗口收口时的处理墙钟（`Episode.false_since_wall`）。之后
+  不依赖新事件——`scan_timeouts` 周期的 `scan_wall_resolved` 扫到点就输出。
+- 未注入处理墙钟（纯事件时间驱动 / 单测 / oracle）时不做墙钟判定，事件路径确定性不变。
+- 代价：不可确定性重放，checker 给 warning（R11）；这类规则不要进 wfgen oracle 对拍。

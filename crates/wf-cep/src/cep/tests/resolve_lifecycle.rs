@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
-use wf_lang::ast::{CloseMode, CmpOp, Expr, FieldRef, FiringEmit, MatchMode, Measure};
+use wf_lang::ast::{
+    CloseMode, CmpOp, Expr, FieldRef, FiringEmit, MatchMode, Measure, ResolveClock,
+};
 use wf_lang::plan::{
     AggPlan, BranchPlan, ConvChainPlan, ConvOpPlan, ConvPlan, MatchPlan, ResolvePlan, StepPlan,
     WindowSpec,
@@ -56,6 +58,7 @@ fn plan(fire: f64, after: Duration, recover: f64) -> MatchPlan {
             hysteresis_percent: None,
             steps: vec![step(branch("e", Measure::Count, CmpOp::Le, recover))],
             emit: FiringEmit::Once,
+            clock: Default::default(),
         }),
         tracked_bind_aliases: Default::default(),
         tracked_bind_fields: Default::default(),
@@ -119,6 +122,78 @@ fn with_emit(mut plan: MatchPlan, emit: FiringEmit) -> MatchPlan {
         r.emit = emit;
     }
     plan
+}
+
+/// 改 `resolve.clock`（`event | wall`）。
+fn with_clock(mut plan: MatchPlan, clock: ResolveClock) -> MatchPlan {
+    if let Some(r) = plan.resolve.as_mut() {
+        r.clock = clock;
+    }
+    plan
+}
+
+/// 墙钟基准（真实量级：2023-11-14 附近的假值）。
+const WALL0: i64 = 1_700_000_000_000_000_000;
+
+#[test]
+fn wall_clock_resolves_without_further_events() {
+    // `resolve after 2m wall`：实体在回落之后停报（没有新事件、没有新窗口收口）→
+    // 墙钟到点仍能恢复。事件时间规则在此场景下永远不会恢复。
+    let plan = with_clock(plan_default(Duration::from_secs(120)), ResolveClock::Wall);
+    let mut sm = CepStateMachine::new("r".into(), plan, None);
+
+    // 桶 0 命中（事件时间）
+    sm.set_processing_wall(WALL0);
+    feed(&mut sm, 0, 3);
+    let _ = close_bucket(&mut sm, 0);
+    assert_eq!(sm.episode_count(), 1);
+
+    // 桶 1 回落：窗口在墙钟 WALL0 收口 → 起算（事件时间只走了 1m < after）。
+    sm.set_processing_wall(WALL0);
+    feed(&mut sm, 1, 1);
+    let _ = close_bucket(&mut sm, 1);
+    assert_eq!(sm.episode_count(), 1, "事件时钟/墙钟都未到点");
+
+    // 此后**没有任何事件**（实体停报），只靠墙钟推进：1m 时还不恢复，2m 时恢复。
+    assert!(sm.scan_wall_resolved(WALL0 + 60 * NS).is_empty());
+    let resolved = sm.scan_wall_resolved(WALL0 + 120 * NS);
+    assert_eq!(resolved.len(), 1, "墙钟满 after 后恢复");
+    let res = resolved[0].resolved.expect("resolved");
+    assert_eq!(res.starts_at, bucket_ts(0, 0), "episode 起点仍是首命中桶");
+    assert_eq!(res.ends_at, bucket_ts(1, 0), "ends_at = 最后一次命中桶末端");
+    assert_eq!(sm.episode_count(), 0);
+    // 幂等：再扫一次没有输出。
+    assert!(sm.scan_wall_resolved(WALL0 + 600 * NS).is_empty());
+}
+
+#[test]
+fn wall_clock_does_not_resolve_without_observed_drop() {
+    // 命中后直接停报（从未观察到“条件不成立”的窗口）→ 墙钟再久也不报恢复：
+    // 停止上报是另一类告警，不能报成“已恢复”（§7.6 / #140 B10 的取舍）。
+    let plan = with_clock(plan_default(Duration::from_secs(120)), ResolveClock::Wall);
+    let mut sm = CepStateMachine::new("r".into(), plan, None);
+    sm.set_processing_wall(WALL0);
+    feed(&mut sm, 0, 3);
+    let _ = close_bucket(&mut sm, 0);
+    assert_eq!(sm.episode_count(), 1);
+    assert!(
+        sm.scan_wall_resolved(WALL0 + 3600 * NS).is_empty(),
+        "没有回落证据就不得伪造恢复"
+    );
+    assert_eq!(sm.episode_count(), 1);
+}
+
+#[test]
+fn event_clock_ignores_wall_scan() {
+    // 默认（事件时间）规则的 episode 不会被墙钟扫描碰——保证旧规则零行为变化。
+    let mut sm = CepStateMachine::new("r".into(), plan_default(Duration::from_secs(120)), None);
+    sm.set_processing_wall(WALL0);
+    feed(&mut sm, 0, 3);
+    let _ = close_bucket(&mut sm, 0);
+    feed(&mut sm, 1, 1);
+    let _ = close_bucket(&mut sm, 1);
+    assert!(sm.scan_wall_resolved(WALL0 + 3600 * NS).is_empty());
+    assert_eq!(sm.episode_count(), 1);
 }
 
 /// 以 `bucket_end + 1ns` 为水位收口第 `bucket` 个桶（生产路径：skip-non-alerting）。

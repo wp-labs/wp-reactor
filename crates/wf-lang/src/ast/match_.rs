@@ -57,8 +57,24 @@ pub struct ResolveClause {
     pub hysteresis_percent: Option<f64>,
     /// 显式恢复条件步骤；`hysteresis_percent` 形态下为空。
     pub steps: Vec<MatchStep>,
+    /// 恢复时长的时钟：`event`（默认，事件时间）/ `wall`（处理墙钟）。
+    pub clock: ResolveClock,
     /// 一个 episode 内 firing 记录的发射策略（`emit once | emit every`）。
     pub emit: FiringEmit,
+}
+
+/// `resolve after <dur> ... [event | wall]`：`after` 用哪个时钟度量。
+///
+/// - `Event`（默认）：事件时间，确定性、可 replay/对拍；
+/// - `Wall`：引擎处理墙钟。用于“指标已回落但实体随后停报”的场景——事件时间
+///   不再前进，只有墙钟能看着它到点。代价：不可确定性重放（与 `scan_timeouts`
+///   同源的非确定性，`match-expiry-semantics.md` §5）。
+#[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[jumo(kind = "state", domain = "Lang", module = "Lang.LangMatch")]
+pub enum ResolveClock {
+    #[default]
+    Event,
+    Wall,
 }
 
 /// `emit once | emit every` —— **一个 episode 内** firing 记录的发射次数。

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::ast::{
     CloseMode, CmpOp, Expr, FieldRef, FieldSelector, FiringEmit, JoinMode, MatchMode, Measure,
-    ReduceClause, Transform, WithinSpec,
+    ReduceClause, ResolveClock, Transform, WithinSpec,
 };
 
 // ---------------------------------------------------------------------------
@@ -232,6 +232,8 @@ pub struct ResolvePlan {
     /// 一个 episode 内 firing 的发射策略：`Once`（默认）= 每 episode 一条，
     /// `Every` = 每个命中窗口一条。见设计文档 §16.1。
     pub emit: FiringEmit,
+    /// `after` 的时钟：`Event`（默认）/ `Wall`。见设计文档 §16.2。
+    pub clock: ResolveClock,
 }
 
 // ---------------------------------------------------------------------------

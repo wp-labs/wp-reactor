@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use crate::ast::{CmpOp, Expr, MatchClause, WindowMode};
+use crate::ast::{CmpOp, Expr, MatchClause, ResolveClock, WindowMode};
 use crate::checker::scope::Scope;
 use crate::checker::{CheckError, Severity};
 
@@ -67,6 +67,16 @@ pub(crate) fn check_resolve(
             rule_name,
             "`emit once|every` does not apply to rules with `on close` / `and close`: \
              their hits are emitted by the close path (one record per closed window)",
+        );
+    }
+
+    // R11：`wall` 时钟按处理墙钟度量，不可确定性重放（replay / wfgen oracle 对拍）。
+    if resolve.clock == ResolveClock::Wall {
+        warning(
+            errors,
+            rule_name,
+            "`resolve ... wall` measures `after` on the processing wall clock: recovery is \
+             not deterministic and cannot be replayed/compared with wfgen oracle output",
         );
     }
 

@@ -197,10 +197,11 @@ fn match_steps(input: &mut &str) -> ModalResult<Vec<MatchStep>> {
     collect_until_close(input, "match step", match_step)
 }
 
-/// `resolve after <dur> (hysteresis <pct>% | { <steps> })` — 告警恢复条件。
+/// `resolve after <dur> (hysteresis <pct>% | { <steps> }) [event | wall]`
+/// — 告警恢复条件。
 ///
-/// `after` 的时间基准是**事件时间**（条件连续不成立时长），由运行时按窗口
-/// 关闭节拍推进；此处只做语法解析，语义约束见 checker `resolve` 校验。
+/// `after` 默认按**事件时间**度量；尾部写 `wall` 改为**处理墙钟**
+/// （`docs/design/alert-lifecycle-design.md` §16.2）。语义约束见 checker。
 fn resolve_block(input: &mut &str) -> ModalResult<ResolveClause> {
     kw("resolve").parse_next(input)?;
     ws_skip.parse_next(input)?;
@@ -219,10 +220,12 @@ fn resolve_block(input: &mut &str) -> ModalResult<ResolveClause> {
 
     if let Some(hysteresis_percent) = opt(hysteresis_tail).parse_next(input)? {
         ws_skip.parse_next(input)?;
+        let clock = opt(clock_tail).parse_next(input)?.unwrap_or_default();
         return Ok(ResolveClause {
             after,
             hysteresis_percent: Some(hysteresis_percent),
             steps: Vec::new(),
+            clock,
             emit: FiringEmit::Once,
         });
     }
@@ -235,12 +238,24 @@ fn resolve_block(input: &mut &str) -> ModalResult<ResolveClause> {
         "'{ ... }' resolve steps (or `hysteresis <pct>%`)",
     )))
     .parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    let clock = opt(clock_tail).parse_next(input)?.unwrap_or_default();
     Ok(ResolveClause {
         after,
         hysteresis_percent: None,
         steps,
+        clock,
         emit: FiringEmit::Once,
     })
+}
+
+/// `event | wall` —— `after` 的时钟（缺省 `event`）。
+fn clock_tail(input: &mut &str) -> ModalResult<ResolveClock> {
+    alt((
+        kw("event").value(ResolveClock::Event),
+        kw("wall").value(ResolveClock::Wall),
+    ))
+    .parse_next(input)
 }
 
 /// `hysteresis <number> %` — 百分比迟滞（返回百分数，如 `10%` → 10.0）。

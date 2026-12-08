@@ -4,6 +4,32 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.10.0] — 2026-12-08
+
+### Added
+
+- **WFL 新增 `resolve after <dur> wall`：恢复时长用处理墙钟度量**。默认仍是事件时间（可重放/可对拍），尾部加一个 `wall` 即改为墙钟：
+  ```wfl
+  resolve after 5m wall                    // 回落之后实体停报也能到点恢复
+  resolve after 5m hysteresis 10% wall     // 回落条件与墙钟可叠加
+  ```
+  语义是**同一个回落条件、换一把尺子**：只把 `after` 从事件时间换成墙钟，因此“指标回落 → 实体停报”能恢复；而“从未观察到回落就停报”**仍然不会**报成恢复（停报是另一类告警）。墙钟到点的恢复由周期扫描（`scan_timeouts`）输出，不依赖新事件到达。
+- **`episode` 不再因实体停报而永久挂着**：上述墙钟规则在回落之后即使完全没有新数据，也会在 `after` 后产出 `resolved`。
+
+### Changed
+
+- **声明 `resolve` 的规则改走行式发射路径**（`match_plan_columnar_safe` 对 resolve 规则返回 false，与 close 侧同口径）：列式直写不写生命周期列，走列式会让 firing 记录丢掉 episode 身份。告警规则体量小，换正确性。
+
+### Breaking
+
+- **`wf_lang::ast::ResolveClause` 与 `wf_lang::plan::ResolvePlan` 新增 `clock: ResolveClock`**（新公开枚举 `wf_lang::ast::ResolveClock { Event, Wall }`）。`ResolvePlan` 已 `impl Default`，下游可用 `..Default::default()` 补齐；不写 `wall` 的规则行为完全不变。
+- **`wf_cep::cep::CepStateMachine` 新增 `scan_wall_resolved(now_wall_nanos) -> Vec<CloseOutput>`**：墙钟恢复扫描。自行驱动 CEP 的调用方（不经过 `wf-runtime`）需要周期调用它，否则 `wall` 规则只会等到下一次窗口收口才可能恢复。
+
+### Notes
+
+- `wall` 会让规则不可确定性重放，checker 会给 warning；这类规则不应进 `wfgen` oracle 对拍（与 `scan_timeouts` 同源的非确定性）。
+- 未注入处理墙钟（纯事件时间驱动 / 单测 / oracle）时不做墙钟判定，事件路径输出不变。
+
 ## [2.9.0] — 2026-12-08
 
 ### Added

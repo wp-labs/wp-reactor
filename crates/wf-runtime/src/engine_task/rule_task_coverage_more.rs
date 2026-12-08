@@ -655,8 +655,6 @@ fn count_branch_step() -> StepPlan {
 fn scan_timeouts_task(
     window_spec: WindowSpec,
 ) -> (RuleTask, mpsc::Receiver<AlertBatch>, Arc<Window>) {
-    let schema = test_schema();
-    let (win, notify) = make_window("auth_events", &schema);
     let mut plan = minimal_plan();
     plan.name = "scan_rule".into();
     plan.match_plan.keys = vec![FieldRef::Simple("sip".into())];
@@ -665,8 +663,16 @@ fn scan_timeouts_task(
     plan.match_plan.close_steps = vec![count_branch_step()];
     plan.match_plan.close_mode = CloseMode::And;
     plan.match_plan.needs_field_history = true;
+    scan_task_with_plan(plan)
+}
+
+/// 同 [`scan_timeouts_task`]，但用调用方给的规则（含 `resolve` 等）。
+#[allow(clippy::type_complexity)]
+fn scan_task_with_plan(plan: RulePlan) -> (RuleTask, mpsc::Receiver<AlertBatch>, Arc<Window>) {
+    let schema = test_schema();
+    let (win, notify) = make_window("auth_events", &schema);
     let machine = CepStateMachine::new(
-        "scan_rule".into(),
+        plan.name.clone(),
         plan.match_plan.clone(),
         Some("event_time".into()),
     );
@@ -684,6 +690,120 @@ fn scan_timeouts_task(
         ..Spec::default()
     });
     (task, alert_rx, win)
+}
+
+/// `AlertBatch` → 每行 JSON 字符串（断言契约字段用）。
+fn rows_json(batch: &AlertBatch) -> Vec<String> {
+    match batch {
+        AlertBatch::Rows(rows) => rows
+            .iter()
+            .map(|r| wf_engine::alert::data_record_to_json_string(r).expect("record → json"))
+            .collect(),
+        AlertBatch::Columns(batch) => batch
+            .iter_data_records()
+            .map(|r| {
+                wf_engine::alert::data_record_to_json_string(&r.expect("row"))
+                    .expect("record → json")
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn scan_timeouts_resolves_wall_clock_episode_without_new_events() {
+    // `resolve ... wall`（#140 B4）：指标回落之后实体停报——不再有事件、不再有
+    // 窗口收口，只有 `scan_timeouts` 的处理墙钟扫描能把 episode 收到 resolved。
+    let window = std::time::Duration::from_millis(200);
+    let mut plan = minimal_plan();
+    plan.name = "wall_rule".into();
+    plan.match_plan.keys = vec![FieldRef::Simple("sip".into())];
+    plan.match_plan.window_spec = WindowSpec::Fixed(window);
+    plan.match_plan.needs_field_history = true;
+    plan.match_plan.event_steps = vec![StepPlan {
+        branches: vec![BranchPlan {
+            label: None,
+            source: "b".into(),
+            field: None,
+            guard: None,
+            agg: AggPlan {
+                transforms: vec![],
+                measure: Measure::Count,
+                cmp: CmpOp::Ge,
+                threshold: Expr::Number(2.0),
+            },
+        }],
+    }];
+    plan.match_plan.resolve = Some(wf_lang::plan::ResolvePlan {
+        after: std::time::Duration::from_millis(20),
+        clock: wf_lang::ast::ResolveClock::Wall,
+        steps: vec![StepPlan {
+            branches: vec![BranchPlan {
+                label: None,
+                source: "b".into(),
+                field: None,
+                guard: None,
+                agg: AggPlan {
+                    transforms: vec![],
+                    measure: Measure::Count,
+                    cmp: CmpOp::Le,
+                    threshold: Expr::Number(1.0),
+                },
+            }],
+        }],
+        ..Default::default()
+    });
+    let (mut task, mut alert_rx, win) = scan_task_with_plan(plan);
+
+    let t = 1_700_000_000_000_000_000i64;
+    // 桶 0：2 条事件 → 命中（episode 开场）。
+    win.append(make_batch(&["10.0.0.1", "10.0.0.1"], t))
+        .unwrap();
+    task.pull_and_advance().await;
+    task.flush_alerts().await;
+    let firing = alert_rx.try_recv().expect("命中应产出 firing 记录");
+    let firing_rows = rows_json(&firing);
+    assert!(!firing_rows.is_empty(), "首个批次应为 firing");
+    assert!(
+        firing_rows
+            .iter()
+            .all(|r| r.contains("\"__wfu_status\":\"firing\"")),
+        "首个批次应为 firing: {firing_rows:?}"
+    );
+
+    // 桶 1：1 条事件（回落）——该事件同时收口桶 0。之后**再无事件**。
+    win.append(make_batch(&["10.0.0.1"], t + 200_000_000))
+        .unwrap();
+    task.pull_and_advance().await;
+
+    // 模拟空闲：墙钟推进到能收口桶 1（桶 1 未命中 + 回落条件成立 → 墙钟起算）。
+    task.last_activity_wall = std::time::Instant::now() - std::time::Duration::from_millis(500);
+    task.scan_timeouts().await;
+    task.flush_alerts().await;
+    assert!(alert_rx.try_recv().is_err(), "回落窗口本身不产出记录");
+
+    // 墙钟超过 after → 仅靠扫描即产出 resolved。
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    task.last_activity_wall = std::time::Instant::now();
+    task.scan_timeouts().await;
+    task.flush_alerts().await;
+    let resolved = alert_rx.try_recv().expect("墙钟到点应产出 resolved");
+    let resolved_rows = rows_json(&resolved);
+    assert_eq!(resolved_rows.len(), 1);
+    assert!(
+        resolved_rows[0].contains("\"__wfu_status\":\"resolved\""),
+        "必须是 resolved: {}",
+        resolved_rows[0]
+    );
+    assert!(
+        resolved_rows[0].contains("\"__wfu_episode_id\""),
+        "resolved 必须带 episode 身份: {}",
+        resolved_rows[0]
+    );
+    assert_eq!(
+        task.machine.as_ref().unwrap().episode_count(),
+        0,
+        "恢复后 episode 表清空"
+    );
 }
 
 #[tokio::test]

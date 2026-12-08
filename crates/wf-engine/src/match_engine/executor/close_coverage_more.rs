@@ -340,6 +340,7 @@ fn resolved_close_emits_lifecycle_contract() {
         hysteresis_percent: None,
         steps: vec![],
         emit: wf_lang::ast::FiringEmit::Once,
+        clock: Default::default(),
     });
     let exec = RuleExecutor::new(plan);
     assert!(exec.lifecycle_enabled());

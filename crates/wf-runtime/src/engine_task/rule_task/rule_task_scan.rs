@@ -437,7 +437,8 @@ impl RuleTask {
             let rule_name = machine.rule_name().to_string();
             // 注入本次扫描的处理墙钟（issue #82）——与 cached_wall_nanos 同源
             // （闭置后的墙钟兜底扫描也刚刷新过它）。
-            machine.set_processing_wall(self.cached_wall_nanos.load(Ordering::Relaxed) as i64);
+            let scan_wall_nanos = self.cached_wall_nanos.load(Ordering::Relaxed) as i64;
+            machine.set_processing_wall(scan_wall_nanos);
             if self.conv_sink.is_some() {
                 // Timeout scan runs off the event hot path (pipeline idle), so it
                 // uses the **unbounded** expiry budget: fixed-window rules whose
@@ -468,14 +469,14 @@ impl RuleTask {
                 }
                 (rule_name, Vec::new(), true)
             } else {
-                (
-                    rule_name,
-                    machine.scan_expired_at_with_conv_skip_non_alerting_unbounded(
-                        effective_watermark,
-                        self.conv_plan.as_ref(),
-                    ),
-                    false,
-                )
+                let mut closes = machine.scan_expired_at_with_conv_skip_non_alerting_unbounded(
+                    effective_watermark,
+                    self.conv_plan.as_ref(),
+                );
+                // `resolve ... wall`：墙钟到点的恢复不靠窗口收口（实体可能已停报），
+                // 因此在这里一并扫出。事件时间规则（默认）返回空。
+                closes.extend(machine.scan_wall_resolved(scan_wall_nanos));
+                (rule_name, closes, false)
             }
         };
         let mut stats = RuleBatchDebugStats::default();
