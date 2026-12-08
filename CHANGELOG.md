@@ -4,6 +4,17 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.10.1] — 2026-12-08
+
+### Fixed
+
+- **batch 模式下「规则 → 中间窗 → 规则」链路不再静默丢行（#140 B11）**：上游规则经 `yield` 写入中间窗后，下游规则在 batch 回放里会读到 0 行（daemon 正常）。根因是 batch 结束时会同时 cancel 所有 rule task，下游可能在上游 `flush_pipes` 把中间行写进窗口之前就退出。现在 batch 关机按**中间窗链路最长跳数**跑多轮（每轮处理输入 + `flush_pipes` 后会合），下游能读到上一轮上游 relay 的行；daemon 模式不启用该屏障，关机行为不变。告警建在 `*_enriched_feed` 这类中间窗之上的场景，CI 现在可以直接用 `wfusion batch` 回归。
+
+### Notes
+
+- 无中间窗的规则：关机轮数为 1，与修复前一致；额外开销是一轮空窗 pull（微秒级）。
+- 设计说明见 `docs/design/graceful-shutdown.md`（§ 批量模式关机排空屏障）。
+
 ## [2.10.0] — 2026-12-08
 
 ### Added

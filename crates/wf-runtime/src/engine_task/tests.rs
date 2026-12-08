@@ -334,6 +334,7 @@ fn make_task_inner(
     let router = Arc::new(Router::new(registry));
 
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: Some(machine),
@@ -498,6 +499,7 @@ fn make_pipeline_stage_task_opts(
     let executor = RuleExecutor::new(rule_plan);
     let (alert_tx, alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: Some(machine),
@@ -602,6 +604,7 @@ fn make_each_task_with_bind_filter(
     let registry = WindowRegistry::build(vec![]).unwrap();
     let router = Arc::new(Router::new(registry));
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: None,

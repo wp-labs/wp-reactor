@@ -461,6 +461,9 @@ pub(super) struct RuleTask {
     /// 排空/结束，结论同上次 bail）。frontier 推进即失效。Mutex 供 &self
     /// 访问（与 pending_alerts 同模式，跨 await 不持锁）。
     last_bailed_frontier: std::sync::Mutex<Option<(String, i64)>>,
+    /// 批量模式关机排空屏障（issue #140 B11）：`Some` 时关机按链路深度跑
+    /// 多轮 pull+relay 并逐轮会合；daemon 模式为 `None`。
+    pub(crate) batch_drain: Option<std::sync::Arc<super::BatchDrain>>,
     /// Profiling accumulators (nanos) for locating the rule-task bottleneck.
     advance_nanos: u64,
     scan_nanos: u64,

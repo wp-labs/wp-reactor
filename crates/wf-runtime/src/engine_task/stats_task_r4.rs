@@ -116,6 +116,7 @@ fn make_config(
     metrics: Option<Arc<crate::metrics::RuntimeMetrics>>,
 ) -> (StatsTaskConfig, CancellationToken) {
     let config = StatsTaskConfig {
+        batch_drain: None,
         stats: StatsExecutor::with_row_fields(stats_plan(), None),
         executor: RuleExecutor::new(stats_rule_plan()),
         window_sources,

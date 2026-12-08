@@ -43,6 +43,7 @@ async fn deferred_q9_real_wfl_compiled_plan_runs() {
     let executor = RuleExecutor::new(plan);
     let (alert_tx, alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: None,

@@ -125,6 +125,7 @@ fn make_intermediate_each_task() -> (
     let executor = RuleExecutor::new(rule_plan);
     let (alert_tx, alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: None,
@@ -238,6 +239,7 @@ fn make_intermediate_each_task_with_explicit_time() -> (
     let executor = RuleExecutor::new(rule_plan);
     let (alert_tx, alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: None,

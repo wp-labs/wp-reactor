@@ -452,6 +452,7 @@ impl Reactor {
             metrics.clone(),
             eos_tx.clone(),
             config.runtime.rule_shards,
+            config.mode == wf_config::FusionMode::Batch,
         );
         let rule_watch = watch_group(rule_group, cancel.clone());
 

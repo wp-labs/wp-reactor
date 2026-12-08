@@ -128,6 +128,7 @@ fn ranked_task_config(
                 .collect(),
         ));
     StatsTaskConfig {
+        batch_drain: None,
         stats: StatsExecutor::with_row_fields(plan.clone(), row_subset),
         executor: RuleExecutor::new(rp),
         window_sources: vec![crate::engine_task::task_types::WindowSource {

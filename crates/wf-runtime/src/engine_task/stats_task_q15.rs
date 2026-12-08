@@ -124,6 +124,7 @@ fn make_q15_task() -> (StatsTask, mpsc::Receiver<crate::alert_task::AlertBatch>)
     ));
     let rp = q15_rule_plan();
     let config = StatsTaskConfig {
+        batch_drain: None,
         stats: StatsExecutor::new(q15_plan()),
         executor: RuleExecutor::new(rp),
         window_sources: vec![crate::engine_task::task_types::WindowSource {
@@ -284,6 +285,7 @@ async fn q15_input_shard_merge_emits_single_equivalent() {
               merge_tx: Option<mpsc::Sender<StatsPartial>>|
      -> StatsTask {
         let config = StatsTaskConfig {
+            batch_drain: None,
             stats: StatsExecutor::new(q15_plan()),
             executor: RuleExecutor::new(q15_rule_plan()),
             window_sources: vec![],
@@ -357,6 +359,7 @@ fn make_stats_shard_task(
     merge_tx: Option<mpsc::Sender<StatsPartial>>,
 ) -> StatsTask {
     let config = StatsTaskConfig {
+        batch_drain: None,
         stats: StatsExecutor::new(make_stats_plan()),
         executor: RuleExecutor::new(make_stats_rule_plan()),
         window_sources: vec![],

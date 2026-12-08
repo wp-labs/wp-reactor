@@ -175,6 +175,7 @@ pub(super) fn make_task(spec: Spec) -> RuleTask {
         conv_sink,
     } = spec;
     let config = RuleTaskConfig {
+        batch_drain: None,
         machine,
         each_alias,
         each_time_field,

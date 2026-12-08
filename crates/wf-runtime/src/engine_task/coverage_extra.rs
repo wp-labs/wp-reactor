@@ -76,6 +76,7 @@ async fn run_stats_task_push_channel_close_returns_ok() {
 
     let (tx, rx) = mpsc::channel::<RulePush>(8);
     let config = StatsTaskConfig {
+        batch_drain: None,
         stats: wf_engine::match_engine::StatsExecutor::with_row_fields(stats_plan(), None),
         executor: RuleExecutor::new(stats_rule_plan()),
         window_sources: vec![],
@@ -145,6 +146,7 @@ fn empty_router() -> Arc<Router> {
 
 fn bare_config(push_rx: mpsc::Receiver<RulePush>) -> RuleTaskConfig {
     RuleTaskConfig {
+        batch_drain: None,
         machine: None,
         each_alias: None,
         each_time_field: None,

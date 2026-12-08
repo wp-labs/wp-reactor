@@ -194,6 +194,7 @@ async fn run_group(rules: Vec<RunRule>, router: Arc<Router>, shard_count: usize)
         None,
         eos_tx,
         shard_count,
+        false,
     );
     cancel.cancel();
     group.wait(cancel).await.expect("rule tasks join cleanly");

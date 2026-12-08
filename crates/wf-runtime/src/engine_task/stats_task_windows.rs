@@ -41,6 +41,7 @@ fn make_stats_task() -> (
     let win = make_window("bid_events", &test_schema());
     let progress = Arc::new(AtomicU64::new(0));
     let config = StatsTaskConfig {
+        batch_drain: None,
         stats: StatsExecutor::new(make_stats_plan()),
         executor: RuleExecutor::new(make_stats_rule_plan()),
         window_sources: vec![crate::engine_task::task_types::WindowSource {
@@ -225,6 +226,7 @@ fn make_stats_task_with_plan(
     let win = make_window("bid_events", &test_schema());
     let progress = Arc::new(AtomicU64::new(0));
     let config = StatsTaskConfig {
+        batch_drain: None,
         stats: StatsExecutor::new(plan),
         executor: RuleExecutor::new(rp),
         window_sources: vec![crate::engine_task::task_types::WindowSource {
@@ -386,6 +388,7 @@ fn make_q12_task_sharded(
         conv_window: None,
     };
     let config = StatsTaskConfig {
+        batch_drain: None,
         stats: StatsExecutor::new(plan),
         executor: RuleExecutor::new(rp),
         window_sources: vec![crate::engine_task::task_types::WindowSource {

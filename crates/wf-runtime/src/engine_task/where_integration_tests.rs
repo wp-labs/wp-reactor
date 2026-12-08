@@ -199,6 +199,7 @@ fn make_join_where_task() -> (
     let executor = RuleExecutor::new(rule_plan);
     let (alert_tx, alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: Some(machine),
@@ -345,6 +346,7 @@ fn make_dual_join_task() -> (
     let executor = RuleExecutor::new(rule_plan);
     let (alert_tx, alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: Some(machine),
@@ -821,6 +823,7 @@ fn make_key_join_task() -> (
     let executor = RuleExecutor::new(rule_plan);
     let (alert_tx, alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: Some(machine),
@@ -1045,6 +1048,7 @@ fn make_each_join_where_task() -> (
     let executor = RuleExecutor::new(rule_plan);
     let (alert_tx, alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: None,
@@ -1200,6 +1204,7 @@ fn make_interval_join_task() -> (
     let executor = RuleExecutor::new(rule_plan);
     let (alert_tx, alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: Some(machine),

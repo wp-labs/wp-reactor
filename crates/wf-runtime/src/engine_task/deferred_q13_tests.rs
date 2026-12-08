@@ -70,6 +70,7 @@ async fn q13_dual_chain_intermediate_window_pressure() {
     let mut intermediate = HashSet::new();
     intermediate.insert("bid_mod".to_string());
     let config_a = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: None,
@@ -109,6 +110,7 @@ async fn q13_dual_chain_intermediate_window_pressure() {
         m
     };
     let config_b = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: progress_b,
         conv_sink: None,
         machine: None,
@@ -284,6 +286,7 @@ async fn q13_dual_chain_sharded_push_consumption_complete() {
     let mut intermediate = HashSet::new();
     intermediate.insert("bid_mod".to_string());
     let config_a = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: None,
@@ -331,6 +334,7 @@ async fn q13_dual_chain_sharded_push_consumption_complete() {
             m
         };
         let config_b = task_types::RuleTaskConfig {
+            batch_drain: None,
             progress: progress_b,
             conv_sink: None,
             machine: None,

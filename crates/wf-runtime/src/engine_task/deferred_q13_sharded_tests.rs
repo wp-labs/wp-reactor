@@ -49,6 +49,7 @@ async fn q13_dual_chain_sharded_push_high_slope_repro() {
     let mut intermediate = HashSet::new();
     intermediate.insert("bid_mod".to_string());
     let config_a = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: None,
@@ -95,6 +96,7 @@ async fn q13_dual_chain_sharded_push_high_slope_repro() {
             m
         };
         let config_b = task_types::RuleTaskConfig {
+            batch_drain: None,
             progress: progress_b,
             conv_sink: None,
             machine: None,
@@ -243,6 +245,7 @@ async fn q13_dual_chain_sharded_producer_and_consumer() {
         let mut intermediate = HashSet::new();
         intermediate.insert("bid_mod".to_string());
         let config_a = task_types::RuleTaskConfig {
+            batch_drain: None,
             progress: std::collections::HashMap::new(),
             conv_sink: None,
             machine: None,
@@ -291,6 +294,7 @@ async fn q13_dual_chain_sharded_producer_and_consumer() {
             m
         };
         let config_b = task_types::RuleTaskConfig {
+            batch_drain: None,
             progress: progress_b,
             conv_sink: None,
             machine: None,
@@ -404,6 +408,7 @@ async fn q13_sharded_pull_acks_processed_not_read_position() {
         progress.insert("bid_events".to_string(), slot.clone());
         slots.push(slot);
         let config_a = task_types::RuleTaskConfig {
+            batch_drain: None,
             progress,
             conv_sink: None,
             machine: None,
@@ -522,6 +527,7 @@ async fn q13_dual_chain_intermediate_window_unregistered_consumer_loses() {
     let mut intermediate = HashSet::new();
     intermediate.insert("bid_mod".to_string());
     let config_a = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: None,

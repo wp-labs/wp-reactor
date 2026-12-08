@@ -44,8 +44,8 @@ use wf_lang::ast::FieldRef;
 
 use crate::alert_task;
 use crate::engine_task::{
-    ConvCloseBatch, ConvShardSink, ConvStageConfig, RuleTaskConfig, StatsTaskConfig, WindowSource,
-    run_conv_stage_task, run_rule_task, run_stats_task,
+    BatchDrain, ConvCloseBatch, ConvShardSink, ConvStageConfig, RuleTaskConfig, StatsTaskConfig,
+    WindowSource, run_conv_stage_task, run_rule_task, run_stats_task,
 };
 use crate::error::{RuntimeReason, RuntimeResult};
 use crate::evictor_task;
@@ -472,9 +472,10 @@ fn collect_order_sensitive_targets(
 
 /// Spawn one independent task per compiled rule.
 ///
-/// Each rule task owns its `CepStateMachine` exclusively (no `Arc<Mutex>`).
-/// It subscribes to window notifications and uses cursor-based `read_since()`
-/// to pull new batches.
+/// `batch` 为 `true`（`FusionMode::Batch`）时创建关机排空屏障：同批回放结束时
+/// 所有任务同时被 cancel，`上游规则 --yield--> 中间窗 --bind--> 下游规则` 的链路
+/// 需要按最长链长度跑多轮才能把中间行交给下游（issue #140 B11）。daemon 模式为
+/// `false`，不创建屏障——关机行为与原来逐字节一致。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_rule_tasks(
     rules: Vec<RunRule>,
@@ -487,10 +488,13 @@ pub(super) fn spawn_rule_tasks(
     metrics: Option<Arc<RuntimeMetrics>>,
     eos_tx: watch::Sender<u64>,
     shard_count: usize,
+    batch: bool,
 ) -> TaskGroup {
     let mut group = TaskGroup::new("rules");
     let timeout_scan_interval = Duration::from_secs(1);
     let shard_count = shard_count.max(1);
+    // 批量关机排空屏障（#140 B11）：轮数 = 中间窗最长链长度（无链路时为 1）。
+    let batch_drain = batch.then(|| BatchDrain::new(intermediate_chain_rounds(&rules)));
     // M1 window-actor-pull-model.md §5: default **pull**; the legacy push
     // broadcast (channel + fanout) is retained as an emergency fallback behind
     // `WFUSION_WINDOW_DISPATCH=push` (byte-identical production behavior, 256
@@ -721,7 +725,11 @@ pub(super) fn spawn_rule_tasks(
                             merge_rx: None,
                             merge_tx: None,
                             mask_cache: Some(Arc::clone(&mask_cache)),
+                            batch_drain: batch_drain.clone(),
                         };
+                        if let Some(drain) = &batch_drain {
+                            drain.add();
+                        }
                         let rc = root_cancel.clone();
                         group.push(tokio::spawn(async move {
                             run_stats_task(task_config, rc).await
@@ -798,7 +806,11 @@ pub(super) fn spawn_rule_tasks(
                                 Some(merge_tx.clone())
                             },
                             mask_cache: Some(Arc::clone(&mask_cache)),
+                            batch_drain: batch_drain.clone(),
                         };
+                        if let Some(drain) = &batch_drain {
+                            drain.add();
+                        }
                         let rc = root_cancel.clone();
                         group.push(tokio::spawn(async move {
                             run_stats_task(task_config, rc).await
@@ -837,7 +849,11 @@ pub(super) fn spawn_rule_tasks(
                         merge_rx: None,
                         merge_tx: None,
                         mask_cache: None, // 未分片: 无跨片重复, 不缓存
+                        batch_drain: batch_drain.clone(),
                     };
+                    if let Some(drain) = &batch_drain {
+                        drain.add();
+                    }
                     let rc = root_cancel.clone();
                     group.push(tokio::spawn(async move {
                         run_stats_task(task_config, rc).await
@@ -947,7 +963,11 @@ pub(super) fn spawn_rule_tasks(
                             key_partitioned: false,
                             progress: progress.clone(),
                             conv_sink: None,
+                            batch_drain: batch_drain.clone(),
                         };
+                        if let Some(drain) = &batch_drain {
+                            drain.add();
+                        }
                         let rc = root_cancel.clone();
                         group.push(tokio::spawn(
                             async move { run_rule_task(task_config, rc).await },
@@ -1013,7 +1033,11 @@ pub(super) fn spawn_rule_tasks(
                         key_partitioned: false,
                         progress: progress.clone(),
                         conv_sink: None,
+                        batch_drain: batch_drain.clone(),
                     };
+                    if let Some(drain) = &batch_drain {
+                        drain.add();
+                    }
                     let rc = root_cancel.clone();
                     group.push(tokio::spawn(
                         async move { run_rule_task(task_config, rc).await },
@@ -1165,7 +1189,11 @@ pub(super) fn spawn_rule_tasks(
                             key_partitioned: true,
                             progress: progress.clone(),
                             conv_sink,
+                            batch_drain: batch_drain.clone(),
                         };
+                        if let Some(drain) = &batch_drain {
+                            drain.add();
+                        }
                         let rc = root_cancel.clone();
                         group.push(tokio::spawn(
                             async move { run_rule_task(task_config, rc).await },
@@ -1258,7 +1286,11 @@ pub(super) fn spawn_rule_tasks(
                         key_partitioned: false,
                         progress: progress.clone(),
                         conv_sink,
+                        batch_drain: batch_drain.clone(),
                     };
+                    if let Some(drain) = &batch_drain {
+                        drain.add();
+                    }
                     let rc = root_cancel.clone();
                     group.push(tokio::spawn(
                         async move { run_rule_task(task_config, rc).await },
@@ -1272,7 +1304,66 @@ pub(super) fn spawn_rule_tasks(
     // stay open until shutdown.
     drop(sink_fanout);
 
+    // 批量排空屏障：所有任务已 spawn → 封口（之后不再登记参与者）。
+    if let Some(drain) = &batch_drain {
+        drain.seal();
+    }
+
     group
+}
+
+/// 中间窗链路的最长跳数 → 关机排空需要的轮数（无链路时为 1）。
+///
+/// 边：规则 A 的 `yield` 目标是窗口 W，且规则 B `bind` 了 W → A → B。
+/// 最长链有 d 条边时，关机需要 d+1 轮：第 1 轮上游 pull+relay，第 2 轮下游
+/// 读到上一轮的 relay……最后一轮把链路末端消费完（issue #140 B11）。
+fn intermediate_chain_rounds(rules: &[RunRule]) -> usize {
+    let mut consumers: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, rule) in rules.iter().enumerate() {
+        for bind in &rule.executor.plan().binds {
+            consumers.entry(bind.window.as_str()).or_default().push(idx);
+        }
+    }
+    let edges: Vec<Vec<usize>> = rules
+        .iter()
+        .map(|rule| {
+            consumers
+                .get(rule.executor.plan().yield_plan.target.as_str())
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+
+    fn depth(
+        from: usize,
+        edges: &[Vec<usize>],
+        memo: &mut Vec<Option<usize>>,
+        on_stack: &mut Vec<bool>,
+    ) -> usize {
+        if let Some(d) = memo[from] {
+            return d;
+        }
+        if on_stack[from] {
+            return 0; // 环（yield 回环）：防御性截断，不再深入
+        }
+        on_stack[from] = true;
+        let best = edges[from]
+            .iter()
+            .map(|&to| 1 + depth(to, edges, memo, on_stack))
+            .max()
+            .unwrap_or(0);
+        on_stack[from] = false;
+        memo[from] = Some(best);
+        best
+    }
+
+    let mut memo = vec![None; rules.len()];
+    let mut on_stack = vec![false; rules.len()];
+    let max_edges = (0..rules.len())
+        .map(|i| depth(i, &edges, &mut memo, &mut on_stack))
+        .max()
+        .unwrap_or(0);
+    max_edges + 1
 }
 
 /// Resolve which windows a rule needs to subscribe to, based on its direct

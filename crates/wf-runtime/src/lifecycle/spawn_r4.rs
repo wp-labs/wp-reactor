@@ -254,6 +254,7 @@ async fn spawn_rule_tasks_stats_non_field_key_shard_filter() {
         None,
         eos_tx,
         2,
+        false,
     );
     cancel.cancel();
     group.wait(cancel).await.expect("rule tasks join cleanly");
@@ -341,6 +342,7 @@ async fn spawn_rule_tasks_push_mode_all_kinds() {
         None,
         eos_tx,
         2,
+        false,
     );
     cancel.cancel();
     group.wait(cancel).await.expect("rule tasks join cleanly");
@@ -965,4 +967,78 @@ async fn run_metrics_task_applies_monitor_filter_to_batches() {
             .any(|r| r.field_value("name") == Some("matches_total")),
         "other rule-stage records must survive the filter"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 批量关机排空轮数（issue #140 B11）
+// ---------------------------------------------------------------------------
+
+/// 构造一条带指定 binds / yield target 的规则（复用本模块的 `base_plan`）。
+fn chain_rule(name: &str, binds: &[&str], yield_target: &str) -> RunRule {
+    let mut plan = base_plan(name);
+    plan.binds = binds
+        .iter()
+        .map(|w| BindPlan {
+            alias: "b".into(),
+            window: (*w).into(),
+            filter: None,
+        })
+        .collect();
+    plan.yield_plan.target = yield_target.into();
+    RunRule {
+        kind: RunRuleKind::Each {
+            alias: "b".into(),
+            time_field: None,
+        },
+        executor: RuleExecutor::new(plan),
+        window_aliases: HashMap::new(),
+    }
+}
+
+#[test]
+fn batch_drain_rounds_without_intermediate_is_one() {
+    // 单规则、无下游：只需 1 轮（等价于原先的单次收口 pull）。
+    let rules = vec![chain_rule("solo", &["src"], "alerts")];
+    assert_eq!(super::intermediate_chain_rounds(&rules), 1);
+}
+
+#[test]
+fn batch_drain_rounds_follow_intermediate_hops() {
+    // src → forward(yield mid) → alert(bind mid, yield alerts)：一跳 → 2 轮
+    let rules = vec![
+        chain_rule("forward", &["src"], "mid"),
+        chain_rule("alert", &["mid"], "alerts"),
+    ];
+    assert_eq!(super::intermediate_chain_rounds(&rules), 2);
+
+    // 两跳：src → a(mid1) → b(mid2) → c(alerts) → 3 轮
+    let rules = vec![
+        chain_rule("a", &["src"], "mid1"),
+        chain_rule("b", &["mid1"], "mid2"),
+        chain_rule("c", &["mid2"], "alerts"),
+    ];
+    assert_eq!(super::intermediate_chain_rounds(&rules), 3);
+}
+
+#[test]
+fn batch_drain_rounds_take_longest_chain_not_sum() {
+    // 并行两条独立链：取最长链而非求和。
+    let rules = vec![
+        chain_rule("a", &["src"], "mid1"),
+        chain_rule("b", &["mid1"], "alerts"),
+        chain_rule("c", &["src"], "alerts2"),
+    ];
+    assert_eq!(super::intermediate_chain_rounds(&rules), 2);
+}
+
+#[test]
+fn batch_drain_rounds_tolerate_yield_cycles() {
+    // 防御：yield 回环不能无限递归，必须是有限轮数。
+    let rules = vec![
+        chain_rule("a", &["src"], "mid_b"),
+        chain_rule("b", &["mid_b"], "mid_a"),
+        chain_rule("a2", &["mid_a"], "alerts"),
+    ];
+    let rounds = super::intermediate_chain_rounds(&rules);
+    assert!(rounds >= 1 && rounds <= rules.len() + 1, "got {rounds}");
 }

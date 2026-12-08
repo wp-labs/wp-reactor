@@ -91,6 +91,7 @@ fn make_conv_sink_task() -> (
     let (alert_tx, _alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let (conv_tx, conv_rx) = mpsc::channel::<crate::engine_task::ConvCloseBatch>(4);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: Some(crate::engine_task::ConvShardSink {
             tx: conv_tx,

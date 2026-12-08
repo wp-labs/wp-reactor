@@ -295,6 +295,7 @@ fn make_deferred_join_task_with_over(
     let executor = RuleExecutor::new(rule_plan);
     let (alert_tx, alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         // deferred（emit at）规则是 each 形态：无状态机（rule_task 的 each 分支挂起）

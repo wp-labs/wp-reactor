@@ -211,6 +211,7 @@ fn make_hop_task(
     let router = Arc::new(Router::new(registry));
 
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: conv.then_some(ConvShardSink {
             tx: conv_tx,

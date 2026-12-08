@@ -436,6 +436,7 @@ fn minimal_plan() -> wf_lang::plan::RulePlan {
 
 fn make_bare_task() -> RuleTask {
     let config = RuleTaskConfig {
+        batch_drain: None,
         machine: None,
         each_alias: None,
         each_time_field: None,

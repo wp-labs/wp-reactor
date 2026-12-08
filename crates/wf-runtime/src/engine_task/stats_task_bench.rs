@@ -174,6 +174,7 @@ fn q17_config(
     push_rx: Option<mpsc::Receiver<RulePush>>,
 ) -> (StatsTaskConfig, CancellationToken) {
     let config = StatsTaskConfig {
+        batch_drain: None,
         stats: wf_engine::match_engine::StatsExecutor::with_row_fields(q17_stats_plan(), None),
         executor: RuleExecutor::new(q17_rule_plan()),
         window_sources: vec![],

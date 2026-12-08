@@ -253,6 +253,7 @@ fn make_sharded_match_tasks(
             progress.insert("auth_events".to_string(), slot);
         }
         let config = task_types::RuleTaskConfig {
+            batch_drain: None,
             progress,
             conv_sink: None,
             machine: Some(machine),
@@ -433,6 +434,7 @@ async fn round_robin_pulls_whole_batch_despite_foreign_window_sharding() {
     let executor = RuleExecutor::new(rule_plan);
     let (alert_tx, mut alert_rx) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: None,
@@ -579,6 +581,7 @@ async fn round_robin_shard_acks_processed_not_read_position() {
         progress.insert("auth_events".to_string(), slot);
     }
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress,
         conv_sink: None,
         machine: None,

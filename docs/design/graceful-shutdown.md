@@ -103,3 +103,41 @@ watcher 误判"输入完成"信号 EOS flush，规则 flush 的告警写入已�
 **30M 关闭时间线（修复后）**：SIGTERM → metrics/evictor 秒退 → 3s grace 到期
 批量 abort（alert 8 / rules 6 / receiver 9）→ +0.5-1.2s unwind →
 `reactor shutdown complete` ≈ 4.3-4.6s。
+
+## 批量模式关机排空屏障（2026-12-08，issue #140 B11）
+
+**现象**：`wfusion batch` 下「规则 → 中间窗 → 规则」链路的下游规则**静默 0 行**，
+daemon 同一份数据/同一份规则正常（`wf-examples/core/intermediate_window`）。
+
+**根因**：batch 回放在输入源结束时 `watch_receiver_group` 立即 `cancel.cancel()`，
+所有 rule task 同时进入关机分支，各自只做一次收口 `pull_and_advance + flush`：
+
+```
+.675589 <forward_metrics> read_since(src_events) → 1 batch   ← 上游开始拉
+.675593 <cpu_high>        rule task shutdown complete        ← 下游已退出
+.675743 <forward_metrics> rule output emitted target=mid_events ← 上游才 relay
+```
+
+下游比上游的 `flush_pipes`（把中间行 append 进目标窗口）早约 0.2ms 退出，因此读到空窗。
+daemon 模式下 rule task 持续轮询，天然掩盖了这个顺序问题；nexmark 的 q4/q13 链路一直在
+daemon+replay 下验证，batch 路径没有覆盖。
+
+**修复**：新增 `engine_task::BatchDrain`（`batch_drain.rs`），只在 `FusionMode::Batch`
+下创建：
+
+- 关机时每个参与者跑 `rounds` 轮，每轮「处理能拿到的输入 + `flush_pipes`（中间行立刻
+  对下游可见）」然后**会合**一次；
+- `rounds` = 中间窗链路的**最长跳数 + 1**（`spawn.rs::intermediate_chain_rounds`，按
+  `rule.yield_target → 消费该窗口的规则` 建边做最长路径；有回环时防御性截断）；
+- 参与者 = 所有 rule task + stats task；spawn 前 `add()` 登记、全部 spawn 完 `seal()`，
+  提前退出（通道关闭/异常）的任务 `leave()` 撤销名额，会合带 10s 兜底超时；
+- pull 任务用 `cancel_drain(&mut None, ..)`（每轮 `drain_round` = pull + flush_pipes），
+  push 任务与 stats 任务用 `cancel_drain(&mut Some(rx), ..)`（每轮 `drain_push_channel`）；
+- **daemon 模式不创建该屏障**（`batch_drain = None`），关机路径与原来逐字节一致；
+  热加载路径同样传 `false`。
+
+**代价**：batch 关机多 `<链路深度>` 轮空转（每轮是空窗 pull，微秒级）；无中间窗的规则
+`rounds = 1`，行为与修复前完全一致。
+
+**验证**：`wf-examples/core/intermediate_window`（batch 与 daemon 断言行数一致）+
+`batch_drain_rounds_*` 纯函数用例 + `batch_drain::tests`（会合/单人/leave/轮数）。

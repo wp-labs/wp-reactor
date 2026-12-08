@@ -34,6 +34,7 @@ impl RuleTask {
             shard_index,
             shard_count,
             key_partitioned,
+            batch_drain,
         } = config;
         let aliases: HashMap<String, Vec<String>> = window_sources
             .iter()
@@ -195,6 +196,7 @@ impl RuleTask {
             last_reported_memory: AtomicI64::new(0),
             pending_alerts: std::sync::Mutex::new(PendingAlertColumns::new(lifecycle_columns)),
             pipe_state: std::sync::Mutex::new(PipeState::Uninit),
+            batch_drain,
             each_direct,
             deferred,
             snapshot_pins,
@@ -1162,10 +1164,61 @@ impl RuleTask {
     /// Used by the push loop to drain the channel before a flush (EOS/cancel).
     /// After the source reports EOS no further pushes arrive, so draining via
     /// `try_recv` until empty is complete.
+    /// 关机已取消：收到取消后不再接受新 push，把剩下的排空。
+    ///
+    /// 批量模式（`batch_drain` 为 `Some`）按链路深度跑若干轮：每轮把通道里能
+    /// 拿到的都处理完 + `flush_pipes`（中间行立刻对下游可见）+ 会合；这样
+    /// 「上游 relay → 下游消费」在关机窗口内仍能收敛（issue #140 B11）。
+    /// daemon 模式保持原来的 1s 宽限（q13 中间管道关机竞态的止血）。
+    pub(crate) async fn cancel_drain(
+        &mut self,
+        rx: &mut Option<mpsc::Receiver<RulePush>>,
+        grace: std::time::Duration,
+    ) {
+        let drain = self.batch_drain.clone();
+        match (drain, rx.as_mut()) {
+            (Some(drain), Some(rx)) => {
+                for _ in 0..drain.rounds() {
+                    self.drain_push_channel(rx).await;
+                    self.flush_pipes().await;
+                    drain.meet().await;
+                }
+            }
+            (Some(drain), None) => {
+                for _ in 0..drain.rounds() {
+                    self.drain_round().await;
+                    drain.meet().await;
+                }
+            }
+            (None, Some(rx)) => {
+                // 旧行为（q13）：截止时间驱动的持续消费——生产者在自身 cancel 路径的
+                // flush_pipes 必然落在该窗口内。
+                let deadline = tokio::time::Instant::now() + grace;
+                loop {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(push)) => self.process_push(push).await,
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+            (None, None) => self.drain_round().await,
+        }
+    }
+
     pub(crate) async fn drain_push_channel(&mut self, rx: &mut mpsc::Receiver<RulePush>) {
         while let Ok(push) = rx.try_recv() {
             self.process_push(push).await;
         }
         self.update_rule_limit_metrics();
+    }
+
+    /// 批量模式关机的一轮（issue #140 B11）：把当前能拉到的输入处理完，并把
+    /// 中间行 relay 出去（`flush_pipes`），让下游在下一轮能读到。
+    ///
+    /// 调用方（`run_pull_loop` 的关机分支）负责轮数与会合；daemon 模式路径不变。
+    pub(crate) async fn drain_round(&mut self) {
+        self.pull_and_advance().await;
+        self.flush_pipes().await;
     }
 }

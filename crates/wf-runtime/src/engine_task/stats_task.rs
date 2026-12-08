@@ -122,6 +122,9 @@ pub(super) struct StatsTask {
     /// 分片共享批级 where mask 缓存（2026-08-27 q17 分片去重）; None = 不缓存。
     /// pub(crate) 供测试注入共享缓存验证。
     pub(crate) mask_cache: Option<Arc<wf_engine::match_engine::StatsMaskCache>>,
+    /// 批量模式关机排空屏障（issue #140 B11）：关机时按链路深度跑多轮消费 +
+    /// 逐轮会合，避免「上游 relay 未落 → 下游已退出」。daemon 模式为 `None`。
+    pub(crate) batch_drain: Option<Arc<super::BatchDrain>>,
     /// 当前窗口（fixed 桶, bucket 对齐首个事件; `None` = 尚未见事件）。
     window_start: Option<i64>,
     /// 当前窗口结束（= window_start + dur; close 判定 watermark >= window_end）。
@@ -171,6 +174,7 @@ impl StatsTask {
             merge_rx,
             merge_tx,
             mask_cache,
+            batch_drain,
         } = config;
         let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
         let task_id = format!("{}#{}", executor.plan().name, seq);
@@ -195,6 +199,7 @@ impl StatsTask {
             merge_rx,
             merge_tx,
             mask_cache,
+            batch_drain,
             window_start: None,
             window_end: None,
             last_watermark: i64::MIN,
@@ -1305,7 +1310,7 @@ pub(crate) async fn run_stats_task(
     let timeout_scan_interval = task.timeout_scan_interval;
     let mut timeout_tick = tokio::time::interval(timeout_scan_interval);
 
-    if let Some(rx) = task.push_rx.take() {
+    let result = if let Some(rx) = task.push_rx.take() {
         run_stats_push_loop(&mut task, rx, cancel, &mut eos, &mut timeout_tick, &task_id).await
     } else {
         run_stats_pull_loop(
@@ -1317,7 +1322,12 @@ pub(crate) async fn run_stats_task(
             &task_id,
         )
         .await
+    };
+    // 批量排空屏障：退出时撤销名额（含提前退出），避免其他参与者永久等待。
+    if let Some(drain) = task.batch_drain.clone() {
+        drain.leave();
     }
+    result
 }
 
 async fn run_stats_push_loop(
@@ -1332,7 +1342,19 @@ async fn run_stats_push_loop(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                task.drain_push_channel(&mut rx).await;
+                // 批量模式：按链路深度跑多轮消费 + 逐轮会合（#140 B11）——
+                // 上游规则的 relay 可能在本任务首次 drain 之后才落，旧实现
+                // 单轮 drain 后就退出（中间窗 → stats 链在 batch 下静默 0 行）。
+                match task.batch_drain.clone() {
+                    Some(drain) => {
+                        for _ in 0..drain.rounds() {
+                            task.drain_push_channel(&mut rx).await;
+                            drain.meet().await;
+                        }
+                        task.drain_push_channel(&mut rx).await;
+                    }
+                    None => task.drain_push_channel(&mut rx).await,
+                }
                 task.flush().await;
                 wf_debug!(pipe, task_id = %task_id, "stats task shutdown complete");
                 break;
@@ -1380,7 +1402,16 @@ async fn run_stats_pull_loop(
                 if root_cancel.is_cancelled() {
                     task.wait_shutdown_drain().await;
                 }
-                task.pull_and_process().await;
+                // 批量模式：按链路深度跑多轮 pull + 逐轮会合（#140 B11）。
+                match task.batch_drain.clone() {
+                    Some(drain) => {
+                        for _ in 0..drain.rounds() {
+                            task.pull_and_process().await;
+                            drain.meet().await;
+                        }
+                    }
+                    None => task.pull_and_process().await,
+                }
                 task.flush().await;
                 wf_debug!(pipe, task_id = %task_id, "stats task shutdown complete");
                 break;

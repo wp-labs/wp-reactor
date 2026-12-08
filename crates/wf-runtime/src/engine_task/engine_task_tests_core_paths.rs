@@ -132,6 +132,7 @@ fn make_filtered_close_config() -> (
     let registry = WindowRegistry::build(vec![]).unwrap();
     let router = Arc::new(Router::new(registry));
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: Some(machine),

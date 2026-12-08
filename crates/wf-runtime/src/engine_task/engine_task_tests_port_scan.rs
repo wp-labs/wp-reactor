@@ -169,6 +169,7 @@ async fn port_scan_rule_triggers_close_alert() {
     let router = Arc::new(Router::new(registry));
 
     let config = task_types::RuleTaskConfig {
+        batch_drain: None,
         progress: std::collections::HashMap::new(),
         conv_sink: None,
         machine: Some(machine),

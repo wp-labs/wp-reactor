@@ -165,6 +165,8 @@ impl Reactor {
             self.metrics.clone(),
             self.eos_tx.clone(),
             self.current_config.runtime.rule_shards,
+            // 热加载不是批量回放：关机排空屏障不启用（行为与原来一致）。
+            false,
         );
         self.rule_watch = watch_group(group, self.cancel.clone());
         Ok(())

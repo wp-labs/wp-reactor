@@ -1,8 +1,11 @@
+mod batch_drain;
 mod conv_stage;
 pub(crate) mod rule_task;
 mod stats_task;
 mod task_types;
 mod window_lookup;
+
+pub(crate) use batch_drain::BatchDrain;
 
 #[cfg(test)]
 mod columnar_join_integration_tests;
@@ -69,10 +72,11 @@ pub(crate) async fn run_rule_task(
 ) -> RuntimeResult<()> {
     let (mut task, cancel, timeout_scan_interval) = rule_task::RuleTask::new(config);
     let task_id = task.task_id.clone();
+    let drain = task.batch_drain.clone();
     let mut timeout_tick = tokio::time::interval(timeout_scan_interval);
     let mut eos = task.eos_flush.clone();
 
-    if let Some(rx) = task.push_rx.take() {
+    let result = if let Some(rx) = task.push_rx.take() {
         run_push_loop(&mut task, rx, cancel, &mut eos, &mut timeout_tick, &task_id).await
     } else {
         run_pull_loop(
@@ -84,7 +88,13 @@ pub(crate) async fn run_rule_task(
             &task_id,
         )
         .await
+    };
+    // 批量排空屏障：退出（含异常/提前退出）时撤销自己的名额，避免其他参与者
+    // 永远等不到会合。
+    if let Some(drain) = drain {
+        drain.leave();
     }
+    result
 }
 
 /// Push data path: consume `Arc<Vec<Arc<Event>>>` from the rule's channel.
@@ -107,21 +117,12 @@ async fn run_push_loop(
                 // 2026-08-28 q13：中间管道消费者关机竞态——生产者（上游规则
                 // flush_pipes 广播）与消费者同时被 cancel，生产者的剩余批次可能
                 // 在消费者**第一次 drain 后通道为空**的时刻之后才投递；旧实现
-                // `if rx.is_empty() { break }` 在此提前退出 → 尾部批次被丢
-                // （q13b 1M 丢 0~7%，rule_shards=1 时丢 ~96%）。改为截止
-                // 时间驱动的持续消费：通道关闭（recv None）或 1s 宽限耗尽才结束，
-                // 生产者在自身 cancel 路径的 flush_pipes 必然落入该窗口。
-                let deadline =
-                    tokio::time::Instant::now() + std::time::Duration::from_millis(1000);
-                loop {
-                    match tokio::time::timeout_at(deadline, rx.recv()).await {
-                        Ok(Some(push)) => task.process_push(push).await,
-                        // 通道关闭：所有生产者已 drop → 真正结束。
-                        Ok(None) => break,
-                        // 宽限预算耗尽（防拖长关机）。
-                        Err(_) => break,
-                    }
-                }
+                // `if rx.is_empty() { break }` 在此提前退出 → 尾部批次被丢。
+                // 批量模式（`batch_drain`）：按链路深度跑多轮 + 逐轮会合，
+                // 保证「上游 relay → 下游消费」在关机窗口内收敛（#140 B11）。
+                // daemon 模式：保持 1s 宽限的持续消费。
+                task.cancel_drain(&mut Some(rx), std::time::Duration::from_millis(1000))
+                    .await;
                 task.flush().await;
                 wf_debug!(pipe, task_id = %task_id, "rule task shutdown complete");
                 break;
@@ -191,7 +192,11 @@ async fn run_pull_loop(
                 if root_cancel.is_cancelled() {
                     task.wait_shutdown_drain().await;
                 }
-                task.pull_and_advance().await;
+                // 批量模式：按链路深度跑多轮 pull+relay 并逐轮会合，保证
+                // 「上游 relay → 下游消费」在关机窗口内收敛（#140 B11）。
+                // daemon 模式 `batch_drain` 为 `None` → 单轮，行为不变。
+                task.cancel_drain(&mut None, std::time::Duration::ZERO)
+                    .await;
                 task.flush().await;
                 wf_debug!(pipe, task_id = %task_id, "rule task shutdown complete");
                 break;

@@ -121,6 +121,7 @@ fn make_config(
     intermediate_targets: HashSet<String>,
 ) -> (StatsTaskConfig, CancellationToken) {
     let config = StatsTaskConfig {
+        batch_drain: None,
         stats: StatsExecutor::with_row_fields(stats_plan(), None),
         executor: RuleExecutor::new(stats_rule_plan()),
         window_sources,

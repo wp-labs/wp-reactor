@@ -81,6 +81,9 @@ pub(crate) struct RuleTaskConfig {
     /// raw qualifying closes to the conv stage (aggregation window). `None`
     /// otherwise (inline conv path).
     pub conv_sink: Option<ConvShardSink>,
+    /// 批量模式关机排空屏障（issue #140 B11）：`Some` 时关机按链路深度跑多轮
+    /// pull+relay（daemon 模式为 `None`，行为不变）。见 [`super::BatchDrain`]。
+    pub batch_drain: Option<Arc<super::BatchDrain>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -127,4 +130,6 @@ pub(crate) struct StatsTaskConfig {
     /// 一个 `Arc<StatsMaskCache>`——首片算 mask, 其余片 Arc 命中（免 S× 重复
     /// 向量化求值）。None = 不缓存（未分片/单实例规则）。
     pub mask_cache: Option<std::sync::Arc<wf_engine::match_engine::StatsMaskCache>>,
+    /// 批量模式关机排空屏障（issue #140 B11），语义同 `RuleTaskConfig`。
+    pub batch_drain: Option<Arc<super::BatchDrain>>,
 }
