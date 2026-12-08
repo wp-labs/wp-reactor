@@ -336,6 +336,7 @@ close → **不会**判定为 false。
 | `max_instances` 超限（新 episode 拒收） | **不伪造 resolved**；计入 `alert_episodes_dropped_total`，由 watchdog 兜底 |
 | 内存 `drop_oldest`（实例级淘汰） | 实例被驱逐、episode 保留（体量 3×i64，受跳分片共享的 `max_instances` 约束），**不伪造 resolved**；实例级驱逐由 evictor 指标观察 |
 | 正常停机 / EOS（`close_all(Flush)`） | **不发 resolved**：`close_all` 只收口尾部告警实例、不推进 episode 状态，剩余的 open episode 由 `discard_open_episodes` 丢弃（清表 + 释放跳分片账本），日志 debug 打 `alert episodes discarded at flush` |
+| **进程重启 / 崩溃**（无状态恢复） | 状态**完全丢弃**（episode 表 + 实例累加器 + 窗口缓冲都不落盘）。重启后首次命中会开一个**新 episode**（新 `episode_id`），旧告警由 watchdog 兜底；详见 §16.3 的决策与将来可选的最小账本方案 |
 | `max_throttle` 抑制 | 不改变 episode 状态（§7.5） |
 
 **为什么收尾不发 resolved（#140 B10）**：停机/EOS 时最后几个桶是**残缺窗口**
@@ -641,6 +642,7 @@ Alertmanager 的"resolved 重发 5 分钟"不必照搬（消费侧状态是持�
 - [x] B2 测试：`emit_once_emits_one_firing_per_episode` / `emit_every_reopens_after_resolve` / `wfl_emit_once_reports_one_firing_and_shared_episode_identity`
 - [x] B4：`resolve after <dur> [event | wall]`（默认 `event`）；墙钟扫描接入 `scan_timeouts`
 - [x] B4 测试：`wall_clock_resolves_without_further_events` / `wall_clock_does_not_resolve_without_observed_drop` / `event_clock_ignores_wall_scan` / `scan_timeouts_resolves_wall_clock_episode_without_new_events`
+- [x] B3（重启状态丢失）：**决策为不落盘**（§16.3）——重启丢弃全部状态，消费侧按 `(rule, entity)` 合并 + watchdog 兜底；将来若重启重复通知成为痛点，按 §16.3 的「最小账本」方案评估
 
 ---
 
@@ -706,3 +708,71 @@ resolve after 5m hysteresis 10% wall   // 回落条件与墙钟可叠加
   不依赖新事件——`scan_timeouts` 周期的 `scan_wall_resolved` 扫到点就输出。
 - 未注入处理墙钟（纯事件时间驱动 / 单测 / oracle）时不做墙钟判定，事件路径确定性不变。
 - 代价：不可确定性重放，checker 给 warning（R11）；这类规则不要进 wfgen oracle 对拍。
+
+### 16.3 B3 — 重启后 episode 状态丢失（决策：**不落盘，重启即丢弃**）
+
+**问题**：episode 表、实例累加器、窗口缓冲全在内存。进程重启（含崩溃/OOM）后全部丢失：
+
+- 首次命中会开**新 episode**（`starts_at` 变了 → 新 `episode_id`）→ 消费侧会看到一条重复的
+  firing（`emit once` 的去重账 `firing_emitted` 也随进程消失）；
+- 旧 episode 永远不会拿到 resolved，由**消费侧 watchdog** 收口；
+- 本桶的 count/avg 从 0 重算（检测侧也会短暂断片，不只是生命周期）。
+
+#### 决策（2026-12-08）
+
+**不实现状态落盘。重启/崩溃 = 丢弃全部内存状态，等下一步再说。**
+
+理由：
+
+1. 这是**质量改善而非功能**——“告警结束时推一条恢复通知”不依赖它；重启时的重复通知/孤儿告警
+   可以靠消费侧按 `(rule, entity)` 在窗口期内合并 + watchdog 兜底（**零成本**）。
+2. 重启同时丢的是实例累加器与窗口缓冲，**只恢复 episode 做不到“检测无损”**，只能做到
+   “生命周期不中断”——目标必须写成“不重复通知 / 不产生孤儿告警”，而不是“无感重启”。
+3. `emit once` 的 `firing_emitted` 恢复后有两个互相矛盾的期望：静默（不重发）会在消费侧
+   也重启时导致**漏报**；补发则放弃“不重复”。默认必须选补发 → 收益只剩下“id 稳定”。
+4. 收益可在真实数字下再判：先把停机丢弃从 debug 日志提到指标（`alert.episodes_discarded_total`
+   之类的待办），看到重启真丢多少条，再决定是否上账本。
+
+#### 为什么不能复用现有的“落盘”能力
+
+| 现有能力 | 实际语义 | 能否用于 B3 |
+|---|---|---|
+| `limits { disk_provider = "redb"; max_disk = ... }` | **stats 规则专用**（checker 限死）；**窗口内写回缓存**：`create` 删旧建新、close 后 `cleanup` 删文件；文件名 `spill_{rule}_{pid}{_shard}.rb`（带 pid），**启动时清掉 `spill_*.rb` 残留** | ❌ 三处语义相反：只 stats、close 即删、启动清残留 |
+| `AsyncPersister`（`docs/design/async-persist.md`） | 通用异步批量落盘管道（写侧后台 worker，热路径只入队） | ✅ 基础设施可复用，但今天没有任何 match/CEP/episode 状态落盘 |
+
+结论：对 match 规则存 episode 必须**新开一个用途**，不能拿开关打开。
+
+#### 将来若要做：最小账本（方案 B）的实施要点
+
+只持久化 **`scope` + `starts_at` + `firing_emitted`**（不存 `last_firing_at` / `false_since*`）：
+
+- 路径稳定（**不带 pid**）：`<state_dir>/episode_{rule}{_shard}.rb`，默认 `<work-dir>/alert_state/`，
+  `WF_ALERT_STATE_DIR` 可覆盖；按 (rule, shard) 隔离，分片键哈希稳定 → 恢复能归位到同一分片。
+- 写入时机只在**生命周期跃迁**：开 episode（含 `firing_emitted` 翻位）、resolve（删除）。
+  写侧入队 `AsyncPersister`，队列有界；写失败/磁盘满 → **降级丢弃持久化 + warn**，绝不阻塞 rule task。
+- 恢复时按年龄过滤：`starts_at` 超出 `max(over, 2×after)` 的直接丢弃（避免长时间停机后诈尸）。
+- **fail-open**：文件版本不符/反序列化失败 → 丢状态 + warn；绝不得“读到坏状态就永久抑制告警”。
+- 恢复后默认 **re-emit 一次**（可选 `quiet`）：`episode_id` 不变 → 有状态的消费侧幂等去重，
+  消费侧也重启过则能重建告警。
+- 只在**声明 `resolve` 的规则**上 opt-in（候选形式 `limits { episode_state = "redb" }`）；
+  `batch`/replay 模式**强制关闭**（不能污染确定性输出与 wfgen 对拍）。
+
+取舍（估）：只存这三个字段时不写 `last_firing_at` → 重启后 resolved 的 `ends_at` 可能偏短、
+回落计时重启后重新起算（恢复延后 `after`）；两类误差都在“少报”方向，与 B10 一致。
+
+#### 成本估
+
+| 方案 | 持久化字段 | 稳态写量（10k 活跃告警、30s 窗口） | 复杂度 |
+|---|---|---|---|
+| A 不落盘（**当前决策**） | — | 0 | — |
+| B 最小账本 | `scope`+`starts_at`+`firing_emitted` | **≈1 写/s**（只在开/关） | 中 |
+| C 全量账本 | + `last_firing_at` + `false_since*` | ≈333 写/s（≈20KB/s） | 中偏高 |
+
+性能不是瓶颈（每事件成本 0，写侧全在低频跃迁点）；C 买到的精确性（`ends_at` 精确、回落计时
+连续）收益很小，不建议。
+
+#### 重新评估的触发条件
+
+- 指标显示每次重启丢弃的 open episode 数量可观（先补 `alert.episodes_discarded_total`）；
+- 重启造成的重复通知已经落到用户可见渠道（短信/电话/企微群），而不是只进看板；
+- 消费侧确认自己无法按 `(rule, entity)` 合并（比如通知渠道没有幂等能力）。
