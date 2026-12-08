@@ -122,6 +122,7 @@ fn simple_rule_plan(
 
 fn close_output(event_step_data: Vec<StepData>, close_step_data: Vec<StepData>) -> CloseOutput {
     CloseOutput {
+        episode_start: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,

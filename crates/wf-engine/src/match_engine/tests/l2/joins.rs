@@ -351,6 +351,7 @@ fn join_close_with_joins() {
     );
 
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r_join_close".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -656,6 +657,7 @@ fn join_asof_close_uses_last_event_nanos() {
     );
 
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r_asof_close".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Flush,
@@ -764,6 +766,7 @@ fn join_interval_inner_close_miss_suppresses() {
     );
 
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r_interval_close".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -834,6 +837,7 @@ fn join_interval_inner_close_hit_outputs() {
     );
 
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r_interval_close_hit".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -903,6 +907,7 @@ fn join_plain_inner_close_miss_suppresses() {
     );
 
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r_inner_close".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,

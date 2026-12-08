@@ -14,6 +14,7 @@ use super::*;
 
 fn sample_close(close_mode: CloseMode, event_ok: bool, close_ok: bool) -> CloseOutput {
     CloseOutput {
+        episode_start: None,
         rule_name: "r_close".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,

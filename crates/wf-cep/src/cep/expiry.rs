@@ -195,6 +195,11 @@ impl CepStateMachine {
                     // 原本就被跳过的非告警 close：只为 episode 状态求值，不产出记录。
                     continue;
                 }
+                // 带 `on close` 规则的命中记录由 close 路径输出：把 episode 起点
+                // 一并带上，发射侧据此写生命周期字段（与后终 resolved 同身份）。
+                if resolved.is_none() && qualified {
+                    output.episode_start = self.episodes.get(&key.scope_key).map(|ep| ep.starts_at);
+                }
                 output.resolved = resolved;
                 self.rate_limit_close(&mut output, current_expire);
                 results.push(output);
@@ -374,7 +379,7 @@ impl CepStateMachine {
                     self.processing_wall_nanos,
                 );
                 let qualified = close_is_qualified(&output) || fired;
-                output.resolved = self.update_episode_on_close(
+                let resolved = self.update_episode_on_close(
                     &key.scope_key,
                     window_start,
                     wm,
@@ -382,6 +387,10 @@ impl CepStateMachine {
                     resolve_holds,
                     &machine_id,
                 );
+                if resolved.is_none() && qualified {
+                    output.episode_start = self.episodes.get(&key.scope_key).map(|ep| ep.starts_at);
+                }
+                output.resolved = resolved;
                 self.rate_limit_close(&mut output, wm);
                 results.push(output);
             }

@@ -600,6 +600,7 @@ fn scan_expired_at_skip_non_alerting_omits_unqualified() {
 fn close_is_qualified_and_rate_limit_close_qualifying_modes() {
     let mk =
         |event_ok: bool, close_ok: bool, mode: CloseMode, close_data: Vec<StepData>| CloseOutput {
+            episode_start: None,
             rule_name: "r".into(),
             scope_key: vec![num(1.0)],
             close_reason: CloseReason::Timeout,
@@ -670,6 +671,7 @@ fn close_is_qualified_and_rate_limit_close_qualifying_modes() {
 #[test]
 fn apply_conv_filtered_separates_qualifying_and_appends_rest() {
     let mk = |event_ok: bool, close_ok: bool, label: &str, _measure: f64| CloseOutput {
+        episode_start: None,
         rule_name: "r".into(),
         scope_key: vec![str_val(label)],
         close_reason: CloseReason::Timeout,
@@ -749,6 +751,7 @@ fn conv_apply_sorts_mixed_types_and_dedups_none() {
     // (Number < Str < Bool < Array < Object), and a dedup over a missing key
     // field collapses to "__none__".
     let mk = |scope: Vec<Value>| CloseOutput {
+        episode_start: None,
         rule_name: "r".into(),
         scope_key: scope,
         close_reason: CloseReason::Timeout,

@@ -216,6 +216,7 @@ fn q19_close_entry(
     field_values.insert("bidder".into(), vec![Value::Float(bidder as f64)]);
     field_values.insert("price".into(), vec![Value::Float(price as f64)]);
     CloseOutput {
+        episode_start: None,
         rule_name: rule.to_string(),
         scope_key: vec![Value::Float(auction as f64)],
         close_reason: CloseReason::Timeout,

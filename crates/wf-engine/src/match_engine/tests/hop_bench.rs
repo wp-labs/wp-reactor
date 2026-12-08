@@ -262,6 +262,7 @@ fn labeled_step(label: &str, value: f64) -> StepData {
 
 fn make_close(scope: Vec<Value>, m: f64) -> CloseOutput {
     CloseOutput {
+        episode_start: None,
         rule_name: "q5".to_string(),
         scope_key: scope,
         close_reason: CloseReason::Timeout,

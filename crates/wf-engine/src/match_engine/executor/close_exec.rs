@@ -3,7 +3,7 @@ use std::sync::Arc;
 use smol_str::SmolStr;
 use wf_lang::ast::{CloseMode, Expr, FieldRef};
 
-use crate::alert::{AlertColumnBuilder, AlertLifecycle, AlertOrigin, AlertStatus, OutputRecord};
+use crate::alert::{AlertColumnBuilder, AlertLifecycle, AlertOrigin, OutputRecord};
 use crate::error::CoreResult;
 use crate::match_engine::cep::{
     CloseOutput, CloseReason, Event, StepData, Value, WindowLookup, eval_field_value,
@@ -254,8 +254,12 @@ impl RuleExecutor {
             &origin,
         );
 
-        // 生命周期（resolved）：先算出再喂给 yield_meta，使 yield 表达式能引用
-        // `@__wfu_status` / `@__wfu_episode_*`（firing → 全 None）。
+        // 生命周期：三态
+        // 1) resolved（episode 收场）——带 id/start/end；
+        // 2) close 路径产出的 firing（带 `on close` 的 resolve 规则）——带 id/start，
+        //    不带 end（不猜 endsAt）；
+        // 3) 无生命周期（未声明 `resolve`，或事件路径已带上身份）。
+        // 先算出再喂给 yield_meta，使 yield 表达式能引用 `@__wfu_status` 等。
         let lifecycle = match close.resolved {
             Some(res) => AlertLifecycle::resolved(
                 Arc::from(build_episode_id(
@@ -266,7 +270,13 @@ impl RuleExecutor {
                 Arc::from(format_nanos_utc(res.starts_at)),
                 Arc::from(format_nanos_utc(res.ends_at)),
             ),
-            None => AlertLifecycle::default(),
+            None => match close.episode_start {
+                Some(start) => AlertLifecycle::firing(
+                    Arc::from(build_episode_id(&self.plan.name, &close.scope_key, start)),
+                    Arc::from(format_nanos_utc(start)),
+                ),
+                None => AlertLifecycle::default(),
+            },
         };
         let yield_fields = with_yield_eval_scope(|| -> CoreResult<Vec<(Arc<str>, Value)>> {
             let yield_meta = YieldMeta {
@@ -280,8 +290,7 @@ impl RuleExecutor {
                 fired_at: Some(&fired_at),
                 emit_time: Some(&emit_time),
                 summary: Some(&summary),
-                status: (lifecycle.status == AlertStatus::Resolved)
-                    .then_some(lifecycle.status.as_str()),
+                status: lifecycle.has_episode().then(|| lifecycle.status.as_str()),
                 episode_id: lifecycle.episode_id.as_deref(),
                 episode_start: lifecycle.episode_start.as_deref(),
                 episode_end: lifecycle.episode_end.as_deref(),

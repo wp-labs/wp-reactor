@@ -314,6 +314,15 @@ pub struct CloseOutput {
     /// 恢复事件**不满足** [`crate::cep::close_is_qualified`]，因此不会被 conv
     /// 的 top/dedup 吞掉（`apply_conv_filtered` 会把 non-qualifying 原样附回）。
     pub resolved: Option<EpisodeResolution>,
+    /// `Some` = 本次 close 输出的是一条约等于 firing 的记录，值是**所属 episode 的
+    /// 起点**（首个命中窗口起点）——发射侧据此写 `__wfu_episode_id` /
+    /// `__wfu_episode_start_time`。
+    ///
+    /// 只为**带 `on close` / `and close` 的 resolve 规则**填值：这类规则的命中由
+    /// close 路径产出，事件路径不开 episode，若不在这里带上身份，firing 行就与
+    /// resolved 无法配对（§16.1）。close-less 规则的 firing 走事件路径，这里恒为
+    /// `None`。
+    pub episode_start: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------

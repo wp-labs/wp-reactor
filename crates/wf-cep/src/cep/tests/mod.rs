@@ -19,6 +19,7 @@ use super::*;
 
 fn conv_close(label: &str, measure: f64, scope: Vec<Value>) -> CloseOutput {
     CloseOutput {
+        episode_start: None,
         rule_name: "t".into(),
         scope_key: scope,
         close_reason: CloseReason::Timeout,

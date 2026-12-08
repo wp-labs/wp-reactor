@@ -32,6 +32,7 @@ fn execute_close_yield_can_reference_score() {
     ];
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".into(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -122,6 +123,7 @@ fn execute_close_yield_can_reference_time_system_vars() {
     ];
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".into(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -189,6 +191,7 @@ fn execute_close_yield_can_reference_first_match_time() {
     }];
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".into(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -283,6 +286,7 @@ fn execute_close_yield_can_use_count_label_inside_if_and_concat() {
     ];
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".into(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -390,6 +394,7 @@ fn execute_close_yield_can_use_avg_on_field() {
     ];
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".into(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -503,6 +508,7 @@ fn execute_close_yield_can_use_bind_alias_aggregates() {
     ];
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".into(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -761,6 +767,7 @@ fn execute_close_yield_can_use_fmt_with_count() {
     }];
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".into(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,

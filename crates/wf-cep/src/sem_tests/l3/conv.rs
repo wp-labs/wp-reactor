@@ -10,6 +10,7 @@ fn make_close_output(
     close_step_data: Vec<StepData>,
 ) -> CloseOutput {
     CloseOutput {
+        episode_start: None,
         rule_name: "test".to_string(),
         scope_key,
         close_reason: CloseReason::Timeout,

@@ -1096,6 +1096,7 @@ impl WindowLookup for PersonLookup {
 
 fn close_output(rule: &str, scope_key: Vec<Value>, label: &str, measure: f64) -> CloseOutput {
     CloseOutput {
+        episode_start: None,
         rule_name: rule.to_string(),
         scope_key,
         close_reason: CloseReason::Timeout,

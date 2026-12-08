@@ -4,11 +4,21 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.10.3] — 2026-12-08
+
+### Fixed
+
+- **`resolve` + `on close` / `and close` 的规则命中行现在带 episode 身份**：这类记录的命中由 close 路径产出（事件路径不开场），2.10.2 只让 resolved 带身份，firing 行仍是“无主告警”——消费侧拿不到 `__wfu_episode_id`，无法把恢复通知配到对应告警上。现在命中行通过新增的 `CloseOutput.episode_start` 带上 episode 起点，发射侧写出与 resolved **同一个** `__wfu_episode_id` / `__wfu_episode_start_time`（firing 仍不带 `__wfu_episode_end_time`）。`emit once/every` 在 close 路径仍无法判定，逐窗行为不变。
+
+### Tests
+
+- close 形态命中行带 episode 起点（CEP 层）；引擎层 `and close` + `resolve` 的 firing 行 `__wfu_status=firing` 且与后终 resolved 同一 `episode_id`；行式/列式落盘形状一致。
+
 ## [2.10.2] — 2026-12-08
 
 ### Fixed
 
-- **`resolve` + `on close` / `and close` 的规则重新能恢复**（2.9.0 引入的回归）：该形态的命中记录由 close 路径产出、事件路径不开场，而 2.9.0 把 close 路径改成“只刷新”后，episode 永远不会被建立 → 永不产出 resolved，`__wfu_*` 字段也不出现。现在 close 路径会在首次命中时**补建** episode（不重复计拒收）。注意：这类规则的 firing 行仍不带 episode 身份（记录由 close 路径产出），只有 resolved 带——与 `emit` 不适用于 close 规则的 warning 一致。
+- **`resolve` + `on close` / `and close` 的规则重新能恢复**（2.9.0 引入的回归）：该形态的命中记录由 close 路径产出、事件路径不开场，而 2.9.0 把 close 路径改成“只刷新”后，episode 永远不会被建立 → 永不产出 resolved，`__wfu_*` 字段也不出现。现在 close 路径会在首次命中时**补建** episode（不重复计拒收）。注意：这类规则的 firing 行在当时仍不带 episode 身份（2.10.3 已补齐），与 `emit` 不适用于 close 规则的 warning 一致。
 - **batch 关机排空屏障的会合超时降级**：某个任务异常导致会合等不到时，不再每轮都等满 10s（否则关机时长放大成 `轮数 × 10s`），首次超时后后续轮次直接通过并打 warn。
 
 ### Tests

@@ -962,6 +962,7 @@ fn execute_close_missing_optional_float_field_is_omitted_not_fatal() {
         HashMap::from([("attacker_latitude".into(), FieldType::Base(BaseType::Float))]),
     );
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".into(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,

@@ -685,12 +685,15 @@ match<host:30s:fixed> {
 - episode 常规起点是 **fire 路径**（首个命中桶起点即 `starts_at`）；带 `on close` /
   `and close` 的规则命中由 close 路径产出、事件路径不开场，因此在 close 路径**补建**
   （`touch_episode(..., count_drop = !close_steps.is_empty())`，避免与事件路径重复计拒收）。
-  这类规则的 firing 行**不带** episode 身份（记录由 close 路径产出，D8 字段以身份为门），
-  只有 resolved 带——这是 R10 warning 已经声明的限制。
 - firing 记录带 `__wfu_status="firing"` + `__wfu_episode_id` + `__wfu_episode_start_time`
-  （D8 已于 2.9.0 修订），与后终的 resolved 同一个 id。
+  （D8 已于 2.9.0 修订；close 路径的 firing 于 2.10.3 补齐），与后终的 resolved 同一个 id。
 - **限制**：带 `on close` / `and close` 的规则命中记录由 close 路径产出，`emit` 策略
   无法在那里判定（checker 给 warning，行为保持逐窗）。
+
+> 2.10.3：close 路径产出的 firing 现在也带 episode 身份（`CloseOutput.episode_start`
+> 随命中记录输出，发射侧据此写 `__wfu_episode_id` / `__wfu_episode_start_time`），
+> 与 resolved 同一 id。此前 §16.1 记为“只有 resolved 带身份”的限制已消除；
+> `emit once/every` 在 close 路径仍无法判定，逐窗行为不变。
 
 ### 16.2 B4 — 无数据时的恢复时钟（✅ 已实施 2.10.0）
 

@@ -1256,6 +1256,7 @@ fn build_stats_close_output(
         row_field_ref.as_ref().cloned()
     };
     CloseOutput {
+        episode_start: None,
         rule_name: rule_name.to_string(),
         scope_key: scope_values,
         row_fields: row_fields_out.cloned(),

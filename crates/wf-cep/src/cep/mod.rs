@@ -619,6 +619,8 @@ impl CepStateMachine {
                 row_fields: None,
                 row_field_names: None,
                 resolved: Some(EpisodeResolution { starts_at, ends_at }),
+                // resolved 事件的身份由 `resolved` 携带，不再重复标 firing。
+                episode_start: None,
             });
         }
         out

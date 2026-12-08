@@ -291,6 +291,7 @@ async fn conv_stage_emits_sealed_close_to_sink() {
     // A qualified close in bucket 0; `drained` lifts the barrier so the bucket
     // is sealed and the close is emitted to the sink.
     let close = wf_engine::match_engine::CloseOutput {
+        episode_start: None,
         rule_name: "conv_stage_rule".into(),
         scope_key: vec![wf_engine::match_engine::Value::Str("10.0.0.1".into())],
         close_reason: wf_engine::match_engine::CloseReason::Timeout,
@@ -413,6 +414,7 @@ fn conv_stage_test_executor() -> RuleExecutor {
 /// A qualified close for bucket 0.
 fn conv_stage_test_close() -> wf_engine::match_engine::CloseOutput {
     wf_engine::match_engine::CloseOutput {
+        episode_start: None,
         rule_name: "conv_stage_rule".into(),
         scope_key: vec![wf_engine::match_engine::Value::Str("10.0.0.1".into())],
         close_reason: wf_engine::match_engine::CloseReason::Timeout,

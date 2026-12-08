@@ -25,6 +25,7 @@ fn execute_close_both_ok() {
     );
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -82,6 +83,7 @@ fn execute_close_close_not_ok() {
     );
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Flush,
@@ -128,6 +130,7 @@ fn execute_close_event_not_ok() {
     );
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Eos,
@@ -178,6 +181,7 @@ fn execute_close_score_can_use_count_alias() {
     );
     let exec = RuleExecutor::new(plan);
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -265,6 +269,7 @@ fn execute_close_yield_nested_path_via_bind_data() {
         ]),
     );
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -361,6 +366,7 @@ fn execute_close_yield_nested_path_missing_bind_omits() {
         HashMap::from([("risk_score".to_string(), FieldType::Base(BaseType::Float))]),
     );
     let close = CloseOutput {
+        episode_start: None,
         rule_name: "r1".to_string(),
         scope_key: vec![str_val("10.0.0.1")],
         close_reason: CloseReason::Timeout,
@@ -468,6 +474,7 @@ fn q12_like_close() -> CloseOutput {
     use wf_lang::ast::CloseMode;
 
     CloseOutput {
+        episode_start: None,
         rule_name: "q12_test".to_string(),
         scope_key: vec![crate::match_engine::cep::Value::Float(42.0)],
         close_reason: CloseReason::Timeout,

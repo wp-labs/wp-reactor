@@ -260,6 +260,7 @@ pub(super) fn evaluate_close(
         window_end_time_nanos: watermark_nanos,
         first_match_time_nanos,
         resolved: None,
+        episode_start: None,
     }
 }
 

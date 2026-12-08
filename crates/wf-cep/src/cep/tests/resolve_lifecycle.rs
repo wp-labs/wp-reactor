@@ -345,6 +345,14 @@ fn close_mode_rule_opens_episode_at_close() {
         0,
         "命中窗口不产 resolved"
     );
+    // 命中行由 close 路径产出，必须带上 episode 起点，发射侧才能写
+    // `__wfu_episode_id`，与后终 resolved 配对（§16.1）。
+    let firing_starts: Vec<i64> = outs.iter().filter_map(|o| o.episode_start).collect();
+    assert_eq!(
+        firing_starts,
+        vec![bucket_ts(0, 0)],
+        "close 路径的命中行必须带 episode 起点"
+    );
     assert_eq!(sm.episode_count(), 1, "close 路径必须补建 episode");
     assert_eq!(sm.episodes_dropped(), 0, "补建不累加拒收计数");
 
@@ -804,6 +812,7 @@ fn conv_does_not_swallow_resolved_outputs() {
     // resolved 不满足 close_is_qualified：conv 的 top/dedup 只作用于命中列表，
     // 恢复事件必须原样透传，不能被 top-N 截断。
     let resolved = CloseOutput {
+        episode_start: None,
         rule_name: "r".into(),
         scope_key: vec![Value::Str("10.0.0.1".into())],
         close_reason: CloseReason::Timeout,

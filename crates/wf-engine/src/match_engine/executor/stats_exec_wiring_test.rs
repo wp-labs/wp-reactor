@@ -153,6 +153,7 @@ fn synthetic_close(rule_name: &str, values: &[f64], labels: &[String]) -> CloseO
         })
         .collect();
     CloseOutput {
+        episode_start: None,
         rule_name: rule_name.to_string(),
         scope_key: vec![],
         machine_id: String::new(),

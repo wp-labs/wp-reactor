@@ -72,6 +72,24 @@ rule cpu_level {
 }
 "#;
 
+// 带 `and close` 的变体：命中由 close 路径产出，事件路径不开 episode。
+const SRC_CLOSE: &str = r#"
+rule cpu_close {
+    events { e : metrics }
+    match<host:1m:fixed> {
+        on event { e | count >= 3; }
+        and close { e | count >= 2; }
+        resolve after 2m { e | count <= 1; }
+    } -> score(80.0)
+    entity(host, e.host)
+    yield alerts (
+        host    = e.host,
+        status  = @__wfu_status,
+        episode = @__wfu_episode_id,
+    )
+}
+"#;
+
 fn host_event() -> Event {
     Event {
         fields: [("host", Value::Str("h1".into()))]
@@ -154,8 +172,72 @@ fn wfl_resolve_end_to_end_emits_resolved_record() {
         "resolved 的 origin 来自 close 路径: {json}"
     );
     assert!(
-        !json.contains("__wfu_origin\":\"resolved\""),
+        !json.contains("__wfu_origin\":\"resolved"),
         "不得新增 Origin::Resolved: {json}"
+    );
+}
+
+#[test]
+fn wfl_close_rule_firing_row_carries_episode_identity() {
+    // #140：带 `and close` 的规则命中由 close 路径产出（事件路径不开 episode）。
+    // firing 行必须与后终 resolved 带**同一个** episode 身份（设计文档 §16.1），
+    // 否则消费侧无法 1:1 配对，恢复通知就找不到对应的告警。
+    let file = parse_wfl(SRC_CLOSE).expect("parse");
+    let plans = compile_wfl(&file, &schemas()).expect("compile");
+    let plan = plans.into_iter().next().expect("one rule");
+    let exec = RuleExecutor::new(plan.clone());
+    let mut sm = CepStateMachine::new(
+        plan.name.clone(),
+        plan.match_plan.clone(),
+        Some("event_time".into()),
+    );
+
+    // 桶 0：3 条事件 → 事件步 + close 步均成立 → 命中记录由 close 路径产出。
+    feed_bucket(&mut sm, 0, 3);
+    let outs = close_bucket(&mut sm, 0);
+    assert_eq!(outs.len(), 1, "命中桶产出一条 close 记录");
+    assert!(outs[0].resolved.is_none(), "命中桶不产 resolved");
+    assert_eq!(
+        outs[0].episode_start,
+        Some(0),
+        "close 路径的命中行必须带 episode 起点"
+    );
+
+    let firing = exec
+        .execute_close(&outs[0])
+        .expect("execute_close")
+        .expect("firing 记录必须产出");
+    assert_eq!(firing.lifecycle.status, AlertStatus::Firing);
+    assert!(firing.lifecycle.episode_end.is_none(), "firing 不猜 endsAt");
+    let firing_id = firing.lifecycle.episode_id.clone().expect("firing 带身份");
+
+    // 落盘形状：firing 行出现 __wfu_status=firing + 身份，但不出现 end_time。
+    let mut builder = AlertColumnBuilder::new_with_lifecycle(Arc::from("alerts"));
+    builder.append_record(&firing).expect("append record");
+    let batch = builder.finish();
+    let row = batch.iter_data_records().next().unwrap().unwrap();
+    let json = data_record_to_json_string(&row).unwrap();
+    assert!(json.contains("\"__wfu_status\":\"firing\""), "{json}");
+    assert!(json.contains("\"__wfu_episode_id\""), "{json}");
+    assert!(
+        !json.contains("\"__wfu_episode_end_time\""),
+        "firing 不带 endsAt: {json}"
+    );
+    assert!(
+        json.contains("\"status\":\"firing\""),
+        "yield 可引用状态: {json}"
+    );
+
+    // 桶 1/2：回落 → 满 after 后 resolved，身份与 firing 相同。
+    feed_bucket(&mut sm, 1, 1);
+    let _ = close_bucket(&mut sm, 1);
+    feed_bucket(&mut sm, 2, 1);
+    let resolved = resolved_of(&exec, &close_bucket(&mut sm, 2));
+    assert_eq!(resolved.len(), 1, "close 形态的规则也要能恢复");
+    assert_eq!(
+        resolved[0].lifecycle.episode_id.as_deref(),
+        Some(&*firing_id),
+        "resolved 必须与 firing 是同一个 episode id"
     );
 }
 
