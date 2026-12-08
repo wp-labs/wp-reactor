@@ -631,6 +631,8 @@ Alertmanager 的"resolved 重发 5 分钟"不必照搬（消费侧状态是持�
 - [x] inline 测试 DSL：`hit[i].status == "firing"/"resolved"` 断言（收尾不 drain：要靠 `tick` 推进水位）
 - [x] 停机/EOS 不发 resolved：`discard_open_episodes` 清表 + 释放跳分片账本，有单测覆盖账本不泄漏
 - [ ] 消费侧对齐：按 `episode_id` 幂等、`send_resolved` 开关、watchdog 兜底
+- [ ] B2：episode 在 fire 时建立 + `emit once/every` 语法（§16）
+- [ ] B4：`clock event|processing` 恢复时钟（§16）
 
 ---
 
@@ -642,3 +644,56 @@ Alertmanager 的"resolved 重发 5 分钟"不必照搬（消费侧状态是持�
 - 本仓：[match-expiry-semantics.md](match-expiry-semantics.md)（fire/reset 生命周期，§3/§5 必读）
 - 本仓：[warp-fusion.md](warp-fusion.md) §4.5（告警输出与 sink 路由）
 - 本仓：[wfl-design.md](wfl-design.md) §11.1（reload = Drop）、§12（语义约束）
+
+---
+
+## 16. 开放项：issue #140 的待办设计
+
+本节记录已拍板的决策与待实施的语法形态，避免重复讨论。
+
+### 16.1 B2 — episode 内发一次还是多次（已决策：语法显式）
+
+**问题**：`on event` 每窗口命中都产一条 firing，稳态下每 30s 一条，消费侧要自己判定
+“同一告警还在”才能不重复通知。且 episode 目前只在 **window close** 才建立，所以 firing
+记录拿不到 `episode_id`（B1/B5 同一根因）。
+
+**决策**：在 WFL 语法里**显式**区分，不做隐式行为：
+
+```wfl
+match<host:30s:fixed> {
+    on event { m.cpu | avg >= 80; }
+    resolve after 2m hysteresis 10%
+    emit once              // 一个 episode 只发一条 firing（默认）
+    // emit every          // 每个命中窗口都发（2.8.x 旧行为）
+}
+```
+
+- `emit` 子句**只允许**与 `resolve` 同现（无生命周期就没有“一个 episode”的概念），
+  否则 checker 报错。
+- 默认值取 `once`：引擎的职责是“episode 开始/结束各一次”，重复通知（`repeat_interval`）
+  属于消费侧策略；`every` 留给需要心跳语义的规则。
+- **实现前提**：episode 建立前移到 **fire 路径**（首个命中桶起点即 `starts_at`），
+  close 路径只做刷新/恢复判定。这样 firing 也能带 `episode` 身份，
+  `emit once` 才能在 fire 时判定“本 episode 是否已发”。
+- **契约影响**：`once` 模式下 firing 记录数量下降（输出变化，需在 CHANGELOG 明写）；
+  firing 是否带 `__wfu_episode_id` 会反转 D8（消费侧 schema 变更），
+  建议与 `emit` 语法同批做，避免两次变更。
+
+### 16.2 B4 — 无数据时的恢复时钟（已决策：默认事件时间，可选处理时间）
+
+**问题**：`after` 走事件时间，实体彻底停报时不产生窗口 → 永不恢复（§7.6 的刻意行为）。
+
+**决策**：默认保持事件时间（确定性、可 replay/对拍），另给一个**显式 opt-in** 的
+处理时间时钟：
+
+```wfl
+resolve after 5m clock processing     // 墙钟兜底：无数据满 5m 判恢复
+resolve after 5m                      // 默认 clock event
+```
+
+- `clock processing` 需要 `scan_timeouts` 周期扫描 open episode（按 `processing_wall_nanos`
+  推进 `false_since`），成本与现有实例超时扫描同量级（episode 表体量 ≪ 实例表）。
+- `clock processing` 的规则**不参与 wfgen oracle 对拍**（墙钟不可确定性重放），
+  与 `scan_timeouts` 同源的非确定性（`match-expiry-semantics.md` §5）。
+- 语义边界：它报的是“**没数据**”而不是“**回落了**”，启用的规则要在告警文案里说清楚；
+  不启用时保持 §7.6（停报由 watchdog 兜底）。
