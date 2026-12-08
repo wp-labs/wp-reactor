@@ -636,6 +636,7 @@ async fn scan_timeouts_deferred_only_returns_early() {
 /// on event count>=1 + and close count>=1 的步骤（q11 形态）。
 fn count_branch_step() -> StepPlan {
     StepPlan {
+        combine: Default::default(),
         branches: vec![BranchPlan {
             label: None,
             source: "b".into(),
@@ -721,6 +722,7 @@ async fn scan_timeouts_resolves_wall_clock_episode_without_new_events() {
     plan.match_plan.window_spec = WindowSpec::Fixed(window);
     plan.match_plan.needs_field_history = true;
     plan.match_plan.event_steps = vec![StepPlan {
+        combine: Default::default(),
         branches: vec![BranchPlan {
             label: None,
             source: "b".into(),
@@ -738,6 +740,7 @@ async fn scan_timeouts_resolves_wall_clock_episode_without_new_events() {
         after: std::time::Duration::from_millis(20),
         clock: wf_lang::ast::ResolveClock::Wall,
         steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "b".into(),
@@ -894,6 +897,7 @@ fn high_threshold_sliding_task(
     plan.match_plan.keys = vec![FieldRef::Simple("sip".into())];
     plan.match_plan.window_spec = WindowSpec::Sliding(ttl);
     plan.match_plan.event_steps = vec![StepPlan {
+        combine: Default::default(),
         branches: vec![BranchPlan {
             label: None,
             source: "b".into(),

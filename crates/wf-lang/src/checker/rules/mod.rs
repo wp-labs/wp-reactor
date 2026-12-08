@@ -659,6 +659,7 @@ fn check_stage(
             .iter()
             .map(|s| crate::ast::MatchStep {
                 branches: vec![s.branch.clone()],
+                combine: crate::ast::StepCombine::Or,
             })
             .collect();
         let mut chain_labels = HashSet::new();

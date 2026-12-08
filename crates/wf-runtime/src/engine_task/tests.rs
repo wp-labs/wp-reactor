@@ -266,6 +266,7 @@ fn make_task_inner(
         key_join: None,
         window_spec: WindowSpec::Sliding(Duration::from_secs(300)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("fail".into()),
                 source: "fail".into(),
@@ -425,6 +426,7 @@ fn make_pipeline_stage_task_opts(
         key_join: None,
         window_spec: WindowSpec::Sliding(Duration::from_secs(300)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("ev_count".into()),
                 source: "fail".into(),

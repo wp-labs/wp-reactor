@@ -66,7 +66,10 @@ fn branch(source: &str, agg: AggPlan) -> BranchPlan {
 }
 
 fn step(branches: Vec<BranchPlan>) -> wf_lang::plan::StepPlan {
-    wf_lang::plan::StepPlan { branches }
+    wf_lang::plan::StepPlan {
+        combine: Default::default(),
+        branches,
+    }
 }
 
 fn simple_plan(keys: Vec<FieldRef>, steps: Vec<wf_lang::plan::StepPlan>) -> MatchPlan {

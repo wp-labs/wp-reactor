@@ -357,6 +357,7 @@ fn execute_close_yield_can_use_avg_on_field() {
         simple_plan(
             vec![simple_key("sip")],
             vec![StepPlan {
+                combine: Default::default(),
                 branches: vec![BranchPlan {
                     label: None,
                     source: "x".into(),

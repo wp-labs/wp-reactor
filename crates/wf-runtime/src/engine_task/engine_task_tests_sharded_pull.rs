@@ -180,6 +180,7 @@ fn make_sharded_match_tasks(
             key_join: None,
             window_spec: WindowSpec::Sliding(Duration::from_secs(300)),
             event_steps: vec![StepPlan {
+                combine: Default::default(),
                 branches: vec![BranchPlan {
                     label: Some("x".into()),
                     source: "x".into(),

@@ -79,7 +79,10 @@ fn branch_guard(source: &str, guard: Option<Expr>, agg: AggPlan) -> BranchPlan {
 }
 
 fn step(branches: Vec<BranchPlan>) -> StepPlan {
-    StepPlan { branches }
+    StepPlan {
+        combine: Default::default(),
+        branches,
+    }
 }
 
 fn simple_plan(keys: Vec<FieldRef>, steps: Vec<StepPlan>) -> MatchPlan {

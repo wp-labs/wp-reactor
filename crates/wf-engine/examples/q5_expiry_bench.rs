@@ -36,6 +36,7 @@ fn build_plan(window_dur: Duration) -> MatchPlan {
         key_join: None,
         window_spec: WindowSpec::Fixed(window_dur),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "b".to_string(),

@@ -79,6 +79,7 @@ fn q4_key_join_plan() -> _Plan {
         }),
         window_spec: WindowSpec::Fixed(Duration::from_secs(600)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("c".into()),
                 source: "b".into(),

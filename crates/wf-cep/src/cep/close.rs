@@ -1,4 +1,4 @@
-use wf_lang::ast::CloseMode;
+use wf_lang::ast::{CloseMode, StepCombine};
 use wf_lang::plan::{MatchPlan, StepPlan};
 
 use super::eval::{eval_expr, eval_expr_ext};
@@ -177,28 +177,39 @@ fn evaluate_close_steps(
 ///   event) is treated as "don't filter" — event-field guards were already
 ///   applied during accumulation.
 /// - Check accumulated measure against threshold (NO new accumulation)
-/// - First branch satisfied → step passes
+/// - `Or`：首个满足分支就算 step 满足；`And`：所有分支都满足才算满足（区间）。
 fn evaluate_close_step(
     step_plan: &StepPlan,
     step_state: &StepState,
     synthetic_event: &Event,
 ) -> Option<(usize, f64)> {
+    let and_mode = step_plan.combine == StepCombine::And;
+    let mut first_satisfied: Option<(usize, f64)> = None;
     for (branch_idx, branch) in step_plan.branches.iter().enumerate() {
         // Permissive guard: only explicit false blocks
         if let Some(guard) = &branch.guard
             && let Some(Value::Bool(false)) = eval_expr(guard, synthetic_event)
         {
+            if and_mode {
+                return None;
+            }
             continue;
         }
 
         // Check accumulated threshold (no new accumulation)
         let bs = &step_state.branch_states[branch_idx];
         if check_threshold(&branch.agg, bs) {
-            let measure_val = compute_measure(&branch.agg.measure, bs);
-            return Some((branch_idx, measure_val));
+            if first_satisfied.is_none() {
+                first_satisfied = Some((branch_idx, compute_measure(&branch.agg.measure, bs)));
+            }
+            if !and_mode {
+                return first_satisfied;
+            }
+        } else if and_mode {
+            return None;
         }
     }
-    None
+    first_satisfied
 }
 
 /// Internal: evaluate close steps and build CloseOutput for a removed instance.

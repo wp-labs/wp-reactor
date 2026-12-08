@@ -11,7 +11,7 @@ use winnow::token::literal;
 use crate::ast::*;
 use crate::parse_utils::{duration_value, ident, kw, number_literal, ws_skip};
 
-use super::branch::parse_or_branches;
+use super::branch::parse_step_branches;
 use super::seq::seq_block_body;
 use super::window::field_ref;
 
@@ -276,9 +276,9 @@ fn hysteresis_tail(input: &mut &str) -> ModalResult<f64> {
     Ok(pct)
 }
 
-/// `step_branch { "||" step_branch } ";"`
+/// `step_branch { ("||" | "&&") step_branch } ";"`
 fn match_step(input: &mut &str) -> ModalResult<MatchStep> {
-    let branches = parse_or_branches(input)?;
+    let (branches, combine) = parse_step_branches(input)?;
 
     ws_skip.parse_next(input)?;
     cut_err(literal(";"))
@@ -287,7 +287,7 @@ fn match_step(input: &mut &str) -> ModalResult<MatchStep> {
         )))
         .parse_next(input)?;
 
-    Ok(MatchStep { branches })
+    Ok(MatchStep { branches, combine })
 }
 #[cfg(test)]
 mod tests {

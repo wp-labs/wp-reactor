@@ -127,6 +127,7 @@ fn make_hop_task(
             slide: std::time::Duration::from_secs(slide_secs),
         },
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "c".into(),
@@ -141,6 +142,7 @@ fn make_hop_task(
             }],
         }],
         close_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "c".into(),

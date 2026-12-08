@@ -46,6 +46,7 @@ fn plan(with_resolve: bool, after: Duration) -> MatchPlan {
         key_join: None,
         window_spec: WindowSpec::Fixed(Duration::from_secs(60)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![branch(Measure::Count, CmpOp::Ge, 2.0)],
         }],
         close_steps: vec![],
@@ -54,6 +55,7 @@ fn plan(with_resolve: bool, after: Duration) -> MatchPlan {
             after,
             hysteresis_percent: None,
             steps: vec![StepPlan {
+                combine: Default::default(),
                 branches: vec![branch(Measure::Count, CmpOp::Le, 1.0)],
             }],
             emit: wf_lang::ast::FiringEmit::Once,

@@ -781,3 +781,50 @@ resolve after 5m hysteresis 10% wall   // 回落条件与墙钟可叠加
 - 指标显示每次重启丢弃的 open episode 数量可观（先补 `alert.episodes_discarded_total`）；
 - 重启造成的重复通知已经落到用户可见渠道（短信/电话/企微群），而不是只进看板；
 - 消费侧确认自己无法按 `(rule, entity)` 合并（比如通知渠道没有幂等能力）。
+
+### 16.4 B6/B7 — 区间/多谓词（`&&`）触发与恢复（✅ 已实施 2.11.0）
+
+**问题**：`on event` 里分号是**时序阶段**（step 序列），分支 `||` 是**或**。两条路都表达不了
+「同一个窗口的均值同时满足上下界」（区间型告警，如 `0.80 ≤ x < 0.90`）：拆成两个 step 会
+变成两阶段状态机（条件永不满足），同一步里又写不出 `&&`。`hysteresis` 也因此只能用于单分支。
+
+**语法**：同一步的两个谓词用 `&&` 连接（与 `||` 同族，**同一 step 内不允许混用**）：
+
+```wfl
+match<host:1m:fixed> {
+    on event { m.cpu | avg >= 0.80 && m.cpu | avg < 0.90; }   // 区间（且）
+    // 恢复 = 触发条件的补（`&&` 的补是 `||`）：
+    resolve after 5m { m.cpu | avg < 0.80 || m.cpu | avg >= 0.90; }
+    // 或让引擎机械展开迟滞：恢复为 avg < 0.72 || avg >= 0.99
+    // resolve after 5m hysteresis 10%
+}
+```
+
+- `&&` step 是一个**单阶段**：所有分支在**同一事件**上同时成立才算命中（不是先满足 A 再等
+  下一个事件满足 B）。
+- 每个分支仍各有自己的累积器（可与 `||` 一致地按 source/field/measure 镜像）；`StepData`/
+  yield 取**首个满足分支**的度量——区间场景各分支度量相同（都是同一个 `avg`）。
+- 恢复条件按**位置**镜像触发步（R6b 不变：同 source/field/guard/transforms/measure，只有
+  cmp/threshold 可不同）。因为 `&&` 的补是 `||`，触发是 `&&`、恢复写 `||` 是合法的镜像。
+- `hysteresis` 现支持单 step 的**多谓词**：checker 逐分支要求「无 guard + 数值字面量阈值 +
+  单调比较符」，编译期逐分支翻转比较符/缩放阈值，并把组合方式取补（`&&` ↔ `||`）。
+
+**实现落点**：
+
+| 层 | 文件 | 改动 |
+|---|---|---|
+| AST | `wf-lang/src/ast/match_.rs` | `MatchStep.combine: StepCombine`（`Or` 默认 / `And`） |
+| Parser | `wf-lang/src/wfl_parser/match_p/branch.rs`、`steps.rs` | `parse_step_branches` 支持 `\|\|` 与 `&&`，混用报错 |
+| Plan | `wf-lang/src/plan.rs` | `StepPlan.combine: StepCombine` |
+| Compiler | `wf-lang/src/compiler/match_build.rs` | 透传 `combine`；`expand_hysteresis` 逐分支翻转 + 组合取补 |
+| Checker | `wf-lang/src/checker/rules/resolve.rs` | `hysteresis` 放开到多谓词单 step（逐分支校验） |
+| CEP 触发 | `wf-cep/src/cep/step.rs` | `evaluate_and_step`：所有分支满足才命中（全部累积，不提前返回） |
+| CEP close/恢复 | `wf-cep/src/cep/close.rs` | `evaluate_close_step` 支持 `And`（全部满足） |
+
+**边界**：
+
+- `&&` 只用于单 stage 的 `on event`（以及 `resolve`/`close` 块）；链式 `chain`/`seq` 步仍单分支。
+- 有 `&&` guard 的分支不再适合 `hysteresis`（checker 报错），改用显式 `resolve` 块。
+- 区间恢复也可以用**事件级守卫**绕过（`events { m : feed && m.cpu < 95 }`），但那是**事件级
+  预过滤**：高值样本被挡在窗口外会让均值失真（幸存者偏差），恢复也会跟着偏——`&&` step 是
+  正确的窗口内谓词，优先用它。

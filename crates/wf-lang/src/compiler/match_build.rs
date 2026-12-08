@@ -6,7 +6,7 @@
 use super::*;
 
 use super::clause_build::measure_output_name;
-use crate::ast::CmpOp;
+use crate::ast::{CmpOp, StepCombine};
 use crate::plan::ResolvePlan;
 
 // ---------------------------------------------------------------------------
@@ -69,6 +69,7 @@ pub(super) fn compile_match(
             .iter()
             .filter(|s| !s.neg)
             .map(|s| StepPlan {
+                combine: Default::default(),
                 branches: vec![compile_branch(
                     &s.branch,
                     inject_implicit_stage_labels,
@@ -226,6 +227,7 @@ fn compile_step(
             .iter()
             .map(|b| compile_branch(b, inject_implicit_stage_labels, lets))
             .collect(),
+        combine: step.combine,
     }
 }
 
@@ -298,6 +300,7 @@ fn expand_hysteresis(event_steps: &[StepPlan], pct: f64) -> StepPlan {
         );
         StepPlan {
             branches: Vec::new(),
+            combine: StepCombine::Or,
         }
     });
     let fraction = pct / 100.0;
@@ -322,5 +325,10 @@ fn expand_hysteresis(event_steps: &[StepPlan], pct: f64) -> StepPlan {
         branch.agg.cmp = cmp;
         branch.agg.threshold = Expr::Number(scaled);
     }
+    // 恢复条件是触发条件的**补**：`&&`（且）的补是 `||`（或），反之亦然。
+    step.combine = match step.combine {
+        StepCombine::And => StepCombine::Or,
+        StepCombine::Or => StepCombine::And,
+    };
     step
 }

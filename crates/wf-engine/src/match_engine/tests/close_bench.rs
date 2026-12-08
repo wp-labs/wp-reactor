@@ -193,7 +193,10 @@ fn q15_close_steps() -> Vec<StepPlan> {
     count_branches
         .into_iter()
         .chain(distinct_branches)
-        .map(|b| StepPlan { branches: vec![b] })
+        .map(|b| StepPlan {
+            combine: Default::default(),
+            branches: vec![b],
+        })
         .collect()
 }
 
@@ -206,6 +209,7 @@ fn q15_plan() -> MatchPlan {
         window_spec: WindowSpec::Fixed(std::time::Duration::from_secs(1800)),
         // q15 的 on-event 步骤：`on event { b | count >= 1; }`。
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "b".to_string(),

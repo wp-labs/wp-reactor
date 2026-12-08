@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::ast::{
     CloseMode, CmpOp, Expr, FieldRef, FieldSelector, FiringEmit, JoinMode, MatchMode, Measure,
-    ReduceClause, ResolveClock, Transform, WithinSpec,
+    ReduceClause, ResolveClock, StepCombine, Transform, WithinSpec,
 };
 
 // ---------------------------------------------------------------------------
@@ -351,11 +351,13 @@ impl Default for WindowSpec {
     }
 }
 
-/// One match step containing one or more OR branches.
+/// One match step containing one or more branches.
 #[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
 #[jumo(kind = "struct", domain = "Lang", module = "Lang.LangCompile")]
 pub struct StepPlan {
     pub branches: Vec<BranchPlan>,
+    /// 分支组合方式：`Or`（默认，任一满足）/ `And`（全部满足）。
+    pub combine: StepCombine,
 }
 
 /// A single branch within a match step.

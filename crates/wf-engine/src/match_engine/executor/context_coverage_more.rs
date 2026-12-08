@@ -318,6 +318,7 @@ fn build_eval_context_named_bind_count_and_out_of_range_branch() {
         field_values: EngineHashMap::default(),
     };
     let plan = StepPlan {
+        combine: Default::default(),
         branches: vec![BranchPlan {
             label: Some("login".into()),
             source: "e".into(),

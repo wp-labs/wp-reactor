@@ -47,6 +47,7 @@ fn make_filtered_close_config() -> (
         key_join: None,
         window_spec: WindowSpec::Sliding(Duration::from_secs(300)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("fail".into()),
                 source: "fail".into(),
@@ -61,6 +62,7 @@ fn make_filtered_close_config() -> (
             }],
         }],
         close_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("close_count".into()),
                 source: "fail".into(),

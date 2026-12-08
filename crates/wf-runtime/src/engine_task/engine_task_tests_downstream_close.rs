@@ -176,6 +176,7 @@ fn make_intermediate_score_tasks() -> (
         key_join: None,
         window_spec: WindowSpec::Fixed(Duration::from_secs(1)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "x".into(),
@@ -190,6 +191,7 @@ fn make_intermediate_score_tasks() -> (
             }],
         }],
         close_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "x".into(),
@@ -451,6 +453,7 @@ fn make_intermediate_score_band_tasks() -> (
         key_join: None,
         window_spec: WindowSpec::Fixed(Duration::from_secs(1)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "x".into(),
@@ -465,6 +468,7 @@ fn make_intermediate_score_band_tasks() -> (
             }],
         }],
         close_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "x".into(),
@@ -678,6 +682,7 @@ fn make_filtered_bind_alias_match_task() -> (
         key_join: None,
         window_spec: WindowSpec::Sliding(Duration::from_secs(300)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "x".into(),

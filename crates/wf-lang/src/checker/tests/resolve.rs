@@ -272,7 +272,7 @@ rule cpu_level {
     yield out (x = e.sip)
 }
 "#;
-    assert_has_error(input, &schemas(), "single branch");
+    assert_has_error(input, &schemas(), "must not carry a `&&` guard");
 }
 
 #[test]
@@ -412,8 +412,60 @@ rule cpu_level {
 }
 
 // ---------------------------------------------------------------------------
-// R8 lint + phase-2 告警
+// B6/B7：区间/多谓词（`&&`）
 // ---------------------------------------------------------------------------
+
+#[test]
+fn resolve_hysteresis_multi_predicate_interval_ok() {
+    // 区间双档：`avg >= 8 && avg < 10` 是单 step 的两个谓词（而非两个时序 stage），
+    // hysteresis 可机械展开为 `&&` 的补。
+    let input = r#"
+rule band_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | avg >= 8 && e.count | avg < 10; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+}
+
+#[test]
+fn resolve_explicit_interval_complement_ok() {
+    // 显式恢复块：`&&` 触发步按位置镜像为 `||` 补步（同 source/field/measure）。
+    let input = r#"
+rule band_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | avg >= 8 && e.count | avg < 10; }
+        resolve after 2m { e.count | avg < 8 || e.count | avg >= 10; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+}
+
+#[test]
+fn resolve_rejects_interval_branch_count_mismatch() {
+    // 触发是 2 谓词、恢复只写 1 个 → 仍按位置镜像失败。
+    let input = r#"
+rule band_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | avg >= 8 && e.count | avg < 10; }
+        resolve after 2m { e.count | avg < 8; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "same number of branches");
+}
 
 #[test]
 fn resolve_warns_when_after_shorter_than_window() {

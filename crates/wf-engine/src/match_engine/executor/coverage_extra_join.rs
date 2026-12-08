@@ -29,6 +29,7 @@ fn build_eval_context_all_and_named_synthetic_fields() {
     let sd2 = step_data(Some("brute"), 1.0, fv2);
 
     let step_plan_login = StepPlan {
+        combine: Default::default(),
         branches: vec![BranchPlan {
             label: Some("login".into()),
             source: "e".into(),
@@ -38,6 +39,7 @@ fn build_eval_context_all_and_named_synthetic_fields() {
         }],
     };
     let step_plan_brute = StepPlan {
+        combine: Default::default(),
         branches: vec![BranchPlan {
             label: Some("brute".into()),
             source: "f".into(),
@@ -86,7 +88,10 @@ fn build_eval_context_all_and_named_synthetic_fields() {
         &scope_key,
         &[colliding],
         &[],
-        &[&StepPlan { branches: vec![] }],
+        &[&StepPlan {
+            combine: Default::default(),
+            branches: vec![],
+        }],
         None,
         &all,
         None,
@@ -101,7 +106,10 @@ fn build_eval_context_all_and_named_synthetic_fields() {
         &scope_key,
         std::slice::from_ref(&sd1),
         &[],
-        &[&StepPlan { branches: vec![] }],
+        &[&StepPlan {
+            combine: Default::default(),
+            branches: vec![],
+        }],
         Some(&TriggerEvent::from_event(Arc::new(trigger.clone()))),
         &all,
         None,

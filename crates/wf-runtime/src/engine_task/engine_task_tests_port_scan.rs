@@ -80,6 +80,7 @@ async fn port_scan_rule_triggers_close_alert() {
         key_join: None,
         window_spec: WindowSpec::Sliding(Duration::from_secs(10)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "c".into(),
@@ -94,6 +95,7 @@ async fn port_scan_rule_triggers_close_alert() {
             }],
         }],
         close_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "c".into(),

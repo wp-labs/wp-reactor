@@ -50,7 +50,10 @@ fn branch(source: &str, agg: AggPlan) -> BranchPlan {
 }
 
 fn step(branches: Vec<BranchPlan>) -> StepPlan {
-    StepPlan { branches }
+    StepPlan {
+        combine: Default::default(),
+        branches,
+    }
 }
 
 fn match_plan(keys: Vec<FieldRef>, event_steps: Vec<StepPlan>) -> MatchPlan {

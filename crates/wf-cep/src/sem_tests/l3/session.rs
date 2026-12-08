@@ -14,6 +14,7 @@ fn session_plan(gap_secs: u64) -> wf_lang::plan::MatchPlan {
         key_join: None,
         window_spec: wf_lang::plan::WindowSpec::Session(Duration::from_secs(gap_secs)),
         event_steps: vec![wf_lang::plan::StepPlan {
+            combine: Default::default(),
             branches: vec![wf_lang::plan::BranchPlan {
                 label: None,
                 source: "e".to_string(),

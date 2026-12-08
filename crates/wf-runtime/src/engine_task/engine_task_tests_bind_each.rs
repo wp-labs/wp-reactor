@@ -53,6 +53,7 @@ fn make_filtered_match_task() -> (
         key_join: None,
         window_spec: WindowSpec::Sliding(Duration::from_secs(300)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("fail".into()),
                 source: "fail".into(),
@@ -280,6 +281,7 @@ fn make_window_has_match_task() -> (
         key_join: None,
         window_spec: WindowSpec::Sliding(Duration::from_secs(300)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("fail".into()),
                 source: "fail".into(),

@@ -264,6 +264,7 @@ fn q4_q6_plan(fixed: bool) -> MatchPlan {
             WindowSpec::Sliding(Duration::from_secs(600))
         },
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "b".into(),
@@ -290,6 +291,7 @@ fn q4_q6_plan(fixed: bool) -> MatchPlan {
         close_steps: if fixed {
             // Q4: `and close { w: b.price | avg >= 10; }`
             vec![StepPlan {
+                combine: Default::default(),
                 branches: vec![BranchPlan {
                     label: Some("w".into()),
                     source: "b".into(),
@@ -330,6 +332,7 @@ fn q5_q7_plan(max_measure: bool) -> MatchPlan {
         key_join: None,
         window_spec: WindowSpec::Fixed(Duration::from_secs(10)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "b".into(),
@@ -339,6 +342,7 @@ fn q5_q7_plan(max_measure: bool) -> MatchPlan {
             }],
         }],
         close_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some(if max_measure { "m".into() } else { "n".into() }),
                 source: "b".into(),
@@ -388,6 +392,7 @@ fn q11_q12_plan(session: bool) -> MatchPlan {
             WindowSpec::Fixed(Duration::from_secs(10))
         },
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "b".into(),
@@ -397,6 +402,7 @@ fn q11_q12_plan(session: bool) -> MatchPlan {
             }],
         }],
         close_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("n".into()),
                 source: "b".into(),
@@ -434,6 +440,7 @@ fn q13_rule() -> RulePlan {
             key_join: None,
             window_spec: WindowSpec::Sliding(Duration::from_secs(600)),
             event_steps: vec![StepPlan {
+                combine: Default::default(),
                 branches: vec![BranchPlan {
                     label: None,
                     source: "b".into(),
@@ -652,6 +659,7 @@ fn q16_plan() -> MatchPlan {
         key_join: None,
         window_spec: WindowSpec::Fixed(Duration::from_secs(1800)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "b".into(),
@@ -663,7 +671,10 @@ fn q16_plan() -> MatchPlan {
         close_steps: count_branches
             .into_iter()
             .chain(distinct_branches)
-            .map(|b| StepPlan { branches: vec![b] })
+            .map(|b| StepPlan {
+                combine: Default::default(),
+                branches: vec![b],
+            })
             .collect(),
         close_mode: CloseMode::And,
         resolve: None,
@@ -726,6 +737,7 @@ fn q17_plan() -> MatchPlan {
         key_join: None,
         window_spec: WindowSpec::Fixed(Duration::from_secs(1800)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "b".into(),
@@ -737,7 +749,10 @@ fn q17_plan() -> MatchPlan {
         close_steps: count_branches
             .into_iter()
             .chain(stat_branches)
-            .map(|b| StepPlan { branches: vec![b] })
+            .map(|b| StepPlan {
+                combine: Default::default(),
+                branches: vec![b],
+            })
             .collect(),
         close_mode: CloseMode::And,
         resolve: None,
@@ -772,6 +787,7 @@ fn q18_plan() -> MatchPlan {
         key_join: None,
         window_spec: WindowSpec::Fixed(Duration::from_secs(1800)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: None,
                 source: "b".into(),
@@ -781,6 +797,7 @@ fn q18_plan() -> MatchPlan {
             }],
         }],
         close_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("n".into()),
                 source: "b".into(),

@@ -129,6 +129,10 @@ pub(crate) fn check_resolve(
 }
 
 /// `hysteresis <pct>%` 的适用性：必须能机械展开成"翻转比较符 + 缩放阈值"。
+///
+/// 支持单 step 的**多谓词**（`&&` 区间 / `||` 分支）：checker 只要求每个分支
+/// 无 guard、数值字面量阈值、单调比较符；编译期逐分支翻转并把组合方式取补
+/// （`&&` ↔ `||`），即“区间 `lo <= x < hi` 的恢复是 `x < lo' || x >= hi'`”。
 fn check_hysteresis_shape(
     match_clause: &MatchClause,
     pct: f64,
@@ -143,42 +147,55 @@ fn check_hysteresis_shape(
         );
     }
 
-    // 恰好一个 `on event` 步骤、单分支、无 `&&` guard。
-    let single_branch = match match_clause.on_event.as_slice() {
-        [step] => match step.branches.as_slice() {
-            [branch] => branch.guard.is_none(),
-            _ => false,
-        },
-        _ => false,
-    };
-    if !single_branch {
+    // 恰好一个 `on event` 步骤（多步骤是时序状态机，无法机械镜像）。
+    let [step] = match_clause.on_event.as_slice() else {
         error(
             errors,
             rule_name,
-            "`hysteresis` requires exactly one `on event` step with a single branch and no `&&` guard; \
-             write an explicit resolve block instead: `resolve after <dur> { <alias> | <measure> <cmp> <threshold>; }`",
+            "`hysteresis` requires exactly one `on event` step; write an explicit resolve block \
+             instead: `resolve after <dur> { <alias> | <measure> <cmp> <threshold>; }`",
+        );
+        return;
+    };
+    if step.branches.is_empty() {
+        error(
+            errors,
+            rule_name,
+            "`hysteresis` requires at least one predicate",
         );
         return;
     }
 
-    let branch = &match_clause.on_event[0].branches[0];
-    if !matches!(
-        branch.pipe.cmp,
-        CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le
-    ) {
-        error(
-            errors,
-            rule_name,
-            "`hysteresis` is not applicable to `==` / `!=` thresholds (no monotone recovery)",
-        );
-    }
-    if !matches!(branch.pipe.threshold, Expr::Number(_)) {
-        error(
-            errors,
-            rule_name,
-            "`hysteresis` requires a numeric literal threshold (e.g. `avg > 8`); \
-             write an explicit resolve block for computed thresholds",
-        );
+    for (idx, branch) in step.branches.iter().enumerate() {
+        if branch.guard.is_some() {
+            error(
+                errors,
+                rule_name,
+                format!(
+                    "`hysteresis` branch {} must not carry a `&&` guard (a guarded threshold has no \
+                     monotone recovery); write an explicit resolve block",
+                    idx + 1
+                ),
+            );
+        }
+        if !matches!(
+            branch.pipe.cmp,
+            CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le
+        ) {
+            error(
+                errors,
+                rule_name,
+                "`hysteresis` is not applicable to `==` / `!=` thresholds (no monotone recovery)",
+            );
+        }
+        if !matches!(branch.pipe.threshold, Expr::Number(_)) {
+            error(
+                errors,
+                rule_name,
+                "`hysteresis` requires a numeric literal threshold (e.g. `avg > 8`); \
+                 write an explicit resolve block for computed thresholds",
+            );
+        }
     }
 }
 

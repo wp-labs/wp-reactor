@@ -128,9 +128,11 @@ fn q5_plan(window_spec: WindowSpec) -> MatchPlan {
         key_join: None,
         window_spec,
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![branch()],
         }],
         close_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![branch()],
         }],
         close_mode: CloseMode::And,

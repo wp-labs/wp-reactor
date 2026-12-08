@@ -51,7 +51,10 @@ fn branch(source: &str, agg: AggPlan) -> BranchPlan {
 }
 
 fn step(branches: Vec<BranchPlan>) -> wf_lang::plan::StepPlan {
-    wf_lang::plan::StepPlan { branches }
+    wf_lang::plan::StepPlan {
+        combine: Default::default(),
+        branches,
+    }
 }
 
 /// 单步 count>=1、key=sip、sliding 60s 的 match 计划。`mode`/`accu` 由调用方定。

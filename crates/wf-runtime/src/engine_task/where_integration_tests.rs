@@ -127,6 +127,7 @@ fn make_join_where_task() -> (
         key_join: None,
         window_spec: WindowSpec::Sliding(std::time::Duration::from_secs(300)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("fail".into()),
                 source: "fail".into(),
@@ -262,6 +263,7 @@ fn make_dual_join_task() -> (
         key_join: None,
         window_spec: WindowSpec::Sliding(std::time::Duration::from_secs(300)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("fail".into()),
                 source: "fail".into(),
@@ -747,6 +749,7 @@ fn make_key_join_task() -> (
         }),
         window_spec: WindowSpec::Fixed(std::time::Duration::from_secs(600)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("c".into()),
                 source: "b".into(),
@@ -1107,6 +1110,7 @@ fn make_interval_join_task() -> (
         key_join: None,
         window_spec: WindowSpec::Sliding(std::time::Duration::from_secs(300)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("fail".into()),
                 source: "fail".into(),

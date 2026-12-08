@@ -164,12 +164,32 @@ pub struct KeyMapItem {
     pub source_field: FieldRef,
 }
 
-/// One semicolon-terminated match step, potentially with `||` OR branches.
+/// One semicolon-terminated match step.
+///
+/// 步骤内多个分支默认用 `||` 组合（或：任一分支满足即满足）。用 `&&` 组合则
+/// 变为**且**（所有分支同时满足才满足），用于表达区间/多谓词条件（见
+/// [`StepCombine`] 与 `docs/design/alert-lifecycle-design.md` §16.4）。
 #[non_exhaustive]
 #[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
 #[jumo(kind = "struct", domain = "Lang", module = "Lang.LangMatch")]
 pub struct MatchStep {
     pub branches: Vec<StepBranch>,
+    /// 分支组合方式：`||`（默认，或）/ `&&`（且）。同一 step 内不允许混用。
+    pub combine: StepCombine,
+}
+
+/// 一个 match step 内多个分支的组合方式。
+///
+/// - `Or`（默认）：`a | count >= 1 || b | count >= 1` —— 任一分支满足即满足；
+/// - `And`：`m.cpu | avg >= 80 && m.cpu | avg < 90` —— **所有**分支同时满足
+///   （区间/多谓词条件）。
+#[non_exhaustive]
+#[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[jumo(kind = "state", domain = "Lang", module = "Lang.LangMatch")]
+pub enum StepCombine {
+    #[default]
+    Or,
+    And,
 }
 
 /// `[label:] source[.field]["field"] [&& guard] pipe_chain`

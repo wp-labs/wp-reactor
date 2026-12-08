@@ -13,14 +13,28 @@ use crate::parse_utils::{ident, kw, quoted_string, ws_skip};
 
 use super::super::expr;
 
-/// `step_branch { "||" step_branch }` —— `||` 分隔的分支列表（不含结尾 `;`）。
-pub(super) fn parse_or_branches(input: &mut &str) -> ModalResult<Vec<StepBranch>> {
+/// `step_branch { ("||" | "&&") step_branch }` —— 分隔分支列表（不含结尾 `;`），
+/// 同时返回分支组合方式：`||` = 或（默认），`&&` = 且。同一 step 内不允许混用。
+pub(super) fn parse_step_branches(input: &mut &str) -> ModalResult<(Vec<StepBranch>, StepCombine)> {
     let first = step_branch.parse_next(input)?;
     let mut branches = vec![first];
+    let mut combine: Option<StepCombine> = None;
 
     loop {
         ws_skip.parse_next(input)?;
         if opt(literal("||")).parse_next(input)?.is_some() {
+            if combine == Some(StepCombine::And) {
+                return Err(winnow::error::ErrMode::Cut(mixed_combine_error("&&")));
+            }
+            combine = Some(StepCombine::Or);
+            ws_skip.parse_next(input)?;
+            let branch = cut_err(step_branch).parse_next(input)?;
+            branches.push(branch);
+        } else if opt(literal("&&")).parse_next(input)?.is_some() {
+            if combine == Some(StepCombine::Or) {
+                return Err(winnow::error::ErrMode::Cut(mixed_combine_error("||")));
+            }
+            combine = Some(StepCombine::And);
             ws_skip.parse_next(input)?;
             let branch = cut_err(step_branch).parse_next(input)?;
             branches.push(branch);
@@ -28,7 +42,20 @@ pub(super) fn parse_or_branches(input: &mut &str) -> ModalResult<Vec<StepBranch>
             break;
         }
     }
-    Ok(branches)
+    Ok((branches, combine.unwrap_or(StepCombine::Or)))
+}
+
+/// 同一 step 内 `||` 与 `&&` 混用 → 带位置的语法错误。
+///
+/// `next` 是引发冲突的**第二个**分隔符（前一个就是它的反面）。
+fn mixed_combine_error(next: &'static str) -> winnow::error::ContextError<StrContext> {
+    let mut err = winnow::error::ContextError::<StrContext>::new();
+    err.push(StrContext::Label(if next == "&&" {
+        "'&&' after '||' (mixing '||' and '&&' in one step is ambiguous; use one or the other)"
+    } else {
+        "'||' after '&&' (mixing '||' and '&&' in one step is ambiguous; use one or the other)"
+    }));
+    err
 }
 
 /// 解析可选的 `&& <expr>` guard（含前置空白）。
@@ -214,13 +241,34 @@ mod tests {
     #[test]
     fn or_branches_parse_and_stop_before_semicolon() {
         let mut s = "e | count >= 2 || b | sum == 1;";
-        let branches = parse_or_branches
+        let (branches, combine) = parse_step_branches
             .parse_next(&mut s)
             .unwrap_or_else(|e| panic!("or branches failed: {e:?}"));
+        assert_eq!(combine, StepCombine::Or);
         assert_eq!(branches.len(), 2);
         assert_eq!(branches[0].source, "e");
         assert_eq!(branches[1].source, "b");
-        assert_eq!(s, ";", "|| 分支列表不含结尾 ;");
+        assert_eq!(s, ";", "分支列表不含结尾 ;");
+    }
+
+    #[test]
+    fn and_branches_parse_to_and_combine() {
+        let mut s = "m.cpu | avg >= 80 && m.cpu | avg < 90;";
+        let (branches, combine) = parse_step_branches
+            .parse_next(&mut s)
+            .unwrap_or_else(|e| panic!("and branches failed: {e:?}"));
+        assert_eq!(combine, StepCombine::And);
+        assert_eq!(branches.len(), 2);
+        assert_eq!(s, ";");
+    }
+
+    #[test]
+    fn mixing_and_or_in_one_step_is_an_error() {
+        let mut s = "a | count >= 1 || b | count >= 1 && c | count >= 1;";
+        assert!(
+            parse_step_branches.parse_next(&mut s).is_err(),
+            "同一 step 混用 || 与 && 必须报错"
+        );
     }
 
     #[test]

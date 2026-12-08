@@ -8,7 +8,8 @@
 use std::time::Duration;
 
 use wf_lang::ast::{
-    CloseMode, CmpOp, Expr, FieldRef, FiringEmit, MatchMode, Measure, ResolveClock,
+    CloseMode, CmpOp, Expr, FieldRef, FieldSelector, FiringEmit, MatchMode, Measure, ResolveClock,
+    StepCombine,
 };
 use wf_lang::plan::{
     AggPlan, BranchPlan, ConvChainPlan, ConvOpPlan, ConvPlan, MatchPlan, ResolvePlan, StepPlan,
@@ -38,6 +39,7 @@ fn branch(source: &str, measure: Measure, cmp: CmpOp, threshold: f64) -> BranchP
 
 fn step(branch: BranchPlan) -> StepPlan {
     StepPlan {
+        combine: Default::default(),
         branches: vec![branch],
     }
 }
@@ -80,6 +82,15 @@ fn plan_default(after: Duration) -> MatchPlan {
 fn ev(sip: &str) -> Event {
     Event {
         fields: [("sip", Value::Str(sip.into()))]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v))
+            .collect(),
+    }
+}
+
+fn ev_cpu(sip: &str, cpu: f64) -> Event {
+    Event {
+        fields: [("sip", Value::Str(sip.into())), ("cpu", Value::Float(cpu))]
             .into_iter()
             .map(|(k, v)| (k.into(), v))
             .collect(),
@@ -849,4 +860,111 @@ fn conv_does_not_swallow_resolved_outputs() {
     let out = apply_conv_filtered(vec![resolved], Some(&conv), &[]);
     assert_eq!(out.len(), 1, "top(0) 也不得丢弃 resolved");
     assert!(out[0].resolved.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// B6/B7：区间/多谓词（`&&`）—— 触发与恢复
+// ---------------------------------------------------------------------------
+
+/// 区间步分支：`e.cpu | <measure> <cmp> <threshold>`。
+fn cpu_branch(cmp: CmpOp, threshold: f64) -> BranchPlan {
+    BranchPlan {
+        label: None,
+        source: "e".into(),
+        field: Some(FieldSelector::Dot("cpu".into())),
+        guard: None,
+        agg: AggPlan {
+            transforms: vec![],
+            measure: Measure::Avg,
+            cmp,
+            threshold: Expr::Number(threshold),
+        },
+    }
+}
+
+fn feed_cpu_hits(sm: &mut CepStateMachine, sip: &str, bucket: u64, values: &[f64]) -> usize {
+    let mut hits = 0;
+    for (i, v) in values.iter().enumerate() {
+        if matches!(
+            sm.advance_at("e", &ev_cpu(sip, *v), bucket_ts(bucket, i as i64 + 1)),
+            StepResult::Matched(_)
+        ) {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+fn interval_plan(after: Duration) -> MatchPlan {
+    // on event { e.cpu | avg >= 80 && e.cpu | avg < 90; }
+    // resolve after <after> { e.cpu | avg < 80 || e.cpu | avg >= 90; }
+    let mut plan = plan_default(after);
+    plan.event_steps = vec![StepPlan {
+        combine: StepCombine::And,
+        branches: vec![cpu_branch(CmpOp::Ge, 80.0), cpu_branch(CmpOp::Lt, 90.0)],
+    }];
+    plan.resolve = Some(ResolvePlan {
+        after,
+        hysteresis_percent: None,
+        steps: vec![StepPlan {
+            combine: StepCombine::Or,
+            branches: vec![cpu_branch(CmpOp::Lt, 80.0), cpu_branch(CmpOp::Ge, 90.0)],
+        }],
+        emit: FiringEmit::Once,
+        clock: Default::default(),
+    });
+    plan
+}
+
+#[test]
+fn interval_and_step_is_single_stage_not_a_sequence() {
+    // 单个 `&&` 步：两个谓词在**同一事件**上同时成立即命中（不是先满足 >=80
+    // 再等下一个事件满足 <90 的两阶段时序）。
+    let mut sm = CepStateMachine::new("r".into(), interval_plan(Duration::from_secs(120)), None);
+    // 单条 cpu=85 即命中（若按 `;` 拆成两阶段则需第二个事件）。
+    assert_eq!(feed_cpu_hits(&mut sm, "10.0.0.1", 0, &[85.0]), 1);
+}
+
+#[test]
+fn interval_and_step_rejects_out_of_range_samples() {
+    // cpu=95 超出上界（<90 不成立）→ 不命中；cpu=75 低于下界 → 不命中。
+    let mut sm = CepStateMachine::new("r".into(), interval_plan(Duration::from_secs(120)), None);
+    assert_eq!(
+        feed_cpu_hits(&mut sm, "10.0.0.1", 0, &[95.0]),
+        0,
+        "超上界不命中"
+    );
+
+    let mut sm2 = CepStateMachine::new("r".into(), interval_plan(Duration::from_secs(120)), None);
+    assert_eq!(
+        feed_cpu_hits(&mut sm2, "10.0.0.1", 0, &[75.0]),
+        0,
+        "低于下界不命中"
+    );
+}
+
+#[test]
+fn interval_recovers_when_either_bound_is_violated() {
+    // 恢复条件 = 触发条件的补（`&&` → `||`）：一旦任意一边越界（>=90 或 <80）
+    // 即视为回落，迟滞后输出 resolved。
+    let mut sm = CepStateMachine::new("r".into(), interval_plan(Duration::from_secs(120)), None);
+
+    // 桶 0：cpu=85（区间内）→ 命中，建立 episode。
+    assert_eq!(feed_cpu_hits(&mut sm, "10.0.0.1", 0, &[85.0]), 1);
+    let _ = close_bucket(&mut sm, 0);
+    assert_eq!(sm.episode_count(), 1);
+
+    // 桶 1：cpu=95（越过上界）→ 不再命中，起算恢复计时（after 未到）。
+    assert_eq!(feed_cpu_hits(&mut sm, "10.0.0.1", 1, &[95.0]), 0);
+    let outs = close_bucket(&mut sm, 1);
+    assert!(outs.iter().all(|o| o.resolved.is_none()));
+
+    // 桶 2：cpu=95 → 连续越界满 2 个桶 → resolved。
+    assert_eq!(feed_cpu_hits(&mut sm, "10.0.0.1", 2, &[95.0]), 0);
+    let outs = close_bucket(&mut sm, 2);
+    let resolved: Vec<_> = outs.iter().filter_map(|o| o.resolved).collect();
+    assert_eq!(resolved.len(), 1, "区间告警必须能恢复");
+    assert_eq!(resolved[0].starts_at, bucket_ts(0, 0));
+    assert_eq!(resolved[0].ends_at, bucket_ts(1, 0));
+    assert_eq!(sm.episode_count(), 0);
 }

@@ -4,6 +4,27 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.11.0] — 2026-12-08
+
+### Added
+
+- **WFL 支持同一 step 的多谓词 `&&`（区间 / AND 触发条件）**：`on event` 里分号是**时序阶段**、`||` 是**或**，都表达不了「同一窗口的均值同时满足上下界」。现在同一步的两个谓词可用 `&&` 连接：
+  ```wfl
+  match<host:1m:fixed> {
+      on event { m.cpu | avg >= 0.80 && m.cpu | avg < 0.90; }
+      resolve after 5m { m.cpu | avg < 0.80 || m.cpu | avg >= 0.90; }
+  }
+  ```
+  `&&` step 是**单阶段**：所有分支在**同一事件**上同时成立才算命中（不是先满足 A 再等下一个事件满足 B）。每个分支仍各有自己的累积器；`StepData`/yield 取首个满足分支的度量（区间场景各分支度量相同）。同一 step 内 `||` 与 `&&` 不允许混用。
+- **`hysteresis` 支持多谓词区间**：`on event { x | avg >= lo && x | avg < hi; }` + `resolve after 5m hysteresis 10%` 会机械展开为 `x | avg < lo*(1-h) || x | avg >= hi*(1+h)`——逐分支翻转比较符/缩放阈值，并把组合方式取补（`&&` 的补是 `||`）。
+- **显式 `resolve` 块可与 `&&` 触发步镜像**：触发是 `&&`、恢复写 `||`（补）即合法（仍按位置镜像 source/field/guard/transforms/measure，只有比较符/阈值可不同）。
+
+### Notes
+
+- 有 `&&` guard 的分支不适用于 `hysteresis`（checker 报错），改用显式 `resolve` 块。
+- 链式 `chain`/`seq` 步仍为单分支；`&&` 只用于单 stage 的 `on event` / `resolve` / `close` 块。
+- 设计说明见 `docs/design/alert-lifecycle-design.md` §16.4。
+
 ## [2.10.3] — 2026-12-08
 
 ### Fixed

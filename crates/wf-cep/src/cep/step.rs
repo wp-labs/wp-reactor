@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 
-use wf_lang::ast::{BinOp, CmpOp, Expr, FieldSelector, Measure, Transform};
+use wf_lang::ast::{BinOp, CmpOp, Expr, FieldSelector, Measure, StepCombine, Transform};
 use wf_lang::plan::{AggPlan, StepPlan};
 
 use super::eval::{cmp::numeric_cmp, eval_expr_ext, try_eval_expr_to_f64, try_eval_expr_to_value};
@@ -48,6 +48,12 @@ pub(super) fn evaluate_step_with_progress<E: FieldSource>(
     step_state: &mut StepState,
     baselines: &mut EngineHashMap<String, RollingStats>,
 ) -> (Option<(usize, f64)>, Option<StepProgress>) {
+    // `&&`（区间/多谓词）：所有分支同时满足才算本 step 满足。与 `||` 的
+    // “首个满足即返回”不同，这里必须先把每个分支都累积/判定完（不能提前返回，
+    // 否则后续分支漏掉本事件）。
+    if step_plan.combine == StepCombine::And {
+        return evaluate_and_step(input, step_plan, step_state, baselines);
+    }
     let mut progress = None;
     let mut threshold_checked_branches = 0usize;
     for (branch_idx, branch) in step_plan.branches.iter().enumerate() {
@@ -133,6 +139,109 @@ pub(super) fn evaluate_step_with_progress<E: FieldSource>(
         }
     }
     (None, progress)
+}
+
+/// `&&` 步骤：所有分支同时满足才算满足。
+///
+/// 与 `||` 不同，这里**必须**把每个匹配当前 alias 的分支都累积再判定（不能
+/// 首个满足就返回，否则后续分支漏掉本事件）；不匹配别名/被 guard 挡掉/被
+/// distinct 去重/本次未达阈值的分支都使整个 step 不满足。返回首个满足分支的
+/// (索引, 度量)，供 `StepData`/yield 使用（区间场景各分支度量相同）。
+fn evaluate_and_step<E: FieldSource>(
+    input: StepEvaluationInput<'_, E>,
+    step_plan: &StepPlan,
+    step_state: &mut StepState,
+    baselines: &mut EngineHashMap<String, RollingStats>,
+) -> (Option<(usize, f64)>, Option<StepProgress>) {
+    let mut progress = None;
+    let mut threshold_checked_branches = 0usize;
+    let mut first_satisfied: Option<(usize, f64)> = None;
+    let mut all_satisfied = true;
+
+    for (branch_idx, branch) in step_plan.branches.iter().enumerate() {
+        // 本事件不喂这个分支：用已累积状态判定（不重算 guard）。
+        if branch.source != input.alias {
+            let bs = &step_state.branch_states[branch_idx];
+            if check_threshold(&branch.agg, bs) {
+                if first_satisfied.is_none() {
+                    first_satisfied = Some((branch_idx, compute_measure(&branch.agg.measure, bs)));
+                }
+            } else {
+                all_satisfied = false;
+            }
+            continue;
+        }
+
+        // Guard check
+        if let Some(guard) = &branch.guard {
+            let guard_ok = match input
+                .masks
+                .and_then(|m| m.event_value(input.step_index, branch_idx, input.row))
+            {
+                Some(ok) => ok,
+                None => matches!(
+                    eval_expr_ext(guard, input.event, input.windows, baselines),
+                    Some(Value::Bool(true))
+                ),
+            };
+            if !guard_ok {
+                all_satisfied = false;
+                continue;
+            }
+        }
+
+        let field_value = extract_branch_field(input.event, &branch.field);
+        let bs = &mut step_state.branch_states[branch_idx];
+        if !apply_transforms(&branch.agg.transforms, &field_value, bs) {
+            all_satisfied = false;
+            continue;
+        }
+        threshold_checked_branches += 1;
+        record_evidence_time(bs, input.event_time_nanos);
+        update_measure(&branch.agg.measure, &field_value, bs);
+        if input.collect_step_values
+            && let Some(val) = &field_value
+        {
+            bs.push_collected(val.clone());
+        }
+
+        let satisfied = check_threshold(&branch.agg, bs);
+        let measure_val = if input.progress.is_some() || satisfied {
+            compute_measure(&branch.agg.measure, bs)
+        } else {
+            0.0
+        };
+        if let Some(progress_capture) = input.progress {
+            progress = Some(StepProgress {
+                rule_name: progress_capture.rule_name.to_string(),
+                scope_key: progress_capture.scope_key.to_vec(),
+                machine_id: progress_capture.machine_id.to_string(),
+                step_index: progress_capture.step_index,
+                branch_index: branch_idx,
+                step_label: branch.label.clone(),
+                branch_source: branch.source.clone(),
+                threshold_checked_branches,
+                measure_value: measure_val,
+                cmp: cmp_symbol(branch.agg.cmp).to_string(),
+                threshold: expr_debug_string(&branch.agg.threshold),
+                satisfied,
+                instances: 0,
+            });
+        }
+        if satisfied {
+            if first_satisfied.is_none() {
+                first_satisfied = Some((branch_idx, measure_val));
+            }
+        } else {
+            all_satisfied = false;
+        }
+    }
+
+    if all_satisfied {
+        (first_satisfied, progress)
+    } else {
+        (None, progress)
+    }
 }
 
 fn expr_debug_string(expr: &Expr) -> String {

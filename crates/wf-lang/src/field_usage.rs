@@ -758,6 +758,7 @@ mod tests {
             key_join: None,
             window_spec: WindowSpec::Sliding(std::time::Duration::from_secs(600)),
             event_steps: vec![StepPlan {
+                combine: Default::default(),
                 branches: vec![BranchPlan {
                     label: None,
                     source: "b".into(),

@@ -252,6 +252,7 @@ pub(super) fn machine_rule() -> (RulePlan, CepStateMachine) {
         key_join: None,
         window_spec: WindowSpec::Sliding(std::time::Duration::from_secs(300)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("fail".into()),
                 source: "fail".into(),

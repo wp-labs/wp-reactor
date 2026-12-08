@@ -84,7 +84,10 @@ pub fn branch_with_label(source: &str, label: &str, agg: AggPlan) -> BranchPlan 
 }
 
 pub fn step(branches: Vec<BranchPlan>) -> StepPlan {
-    StepPlan { branches }
+    StepPlan {
+        combine: Default::default(),
+        branches,
+    }
 }
 
 #[allow(clippy::needless_update)] // P3 定点加固：全字段字面量 + Default spread，防新增字段逐点改

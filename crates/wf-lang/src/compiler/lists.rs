@@ -319,7 +319,10 @@ fn resolve_steps(
                 .iter()
                 .map(|b| resolve_branch(b, lists))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(MatchStep { branches })
+            Ok(MatchStep {
+                branches,
+                combine: s.combine,
+            })
         })
         .collect()
 }

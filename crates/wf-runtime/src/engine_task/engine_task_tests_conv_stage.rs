@@ -25,6 +25,7 @@ fn make_conv_sink_task() -> (
         key_join: None,
         window_spec: WindowSpec::Fixed(Duration::from_secs(60)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("fail".into()),
                 source: "fail".into(),
@@ -211,6 +212,7 @@ async fn conv_stage_emits_sealed_close_to_sink() {
         key_join: None,
         window_spec: WindowSpec::Fixed(Duration::from_secs(60)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("count".into()),
                 source: "fail".into(),
@@ -356,6 +358,7 @@ fn conv_stage_test_executor() -> RuleExecutor {
         key_join: None,
         window_spec: WindowSpec::Fixed(Duration::from_secs(60)),
         event_steps: vec![StepPlan {
+            combine: Default::default(),
             branches: vec![BranchPlan {
                 label: Some("count".into()),
                 source: "fail".into(),

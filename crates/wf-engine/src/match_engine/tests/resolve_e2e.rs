@@ -28,6 +28,10 @@ fn schemas() -> Vec<WindowSchema> {
                     field_type: FieldType::Base(BaseType::Chars),
                 },
                 FieldDef {
+                    name: "cpu".into(),
+                    field_type: FieldType::Base(BaseType::Float),
+                },
+                FieldDef {
                     name: "event_time".into(),
                     field_type: FieldType::Base(BaseType::Time),
                 },
@@ -90,12 +94,42 @@ rule cpu_close {
 }
 "#;
 
+// 区间告警：`avg >= 80 && avg < 90` 是同一 step 的两个谓词（AND），不是两个
+// 时序阶段。恢复条件 = 互补的 `||`。
+const SRC_INTERVAL: &str = r#"
+rule cpu_band {
+    events { e : metrics }
+    match<host:1m:fixed> {
+        on event { e.cpu | avg >= 80 && e.cpu | avg < 90; }
+        resolve after 2m { e.cpu | avg < 80 || e.cpu | avg >= 90; }
+    } -> score(80.0)
+    entity(host, e.host)
+    yield alerts (
+        host    = e.host,
+        status  = @__wfu_status,
+        episode = @__wfu_episode_id,
+    )
+}
+"#;
+
 fn host_event() -> Event {
     Event {
         fields: [("host", Value::Str("h1".into()))]
             .into_iter()
             .map(|(k, v)| (k.into(), v))
             .collect(),
+    }
+}
+
+fn host_event_cpu(cpu: f64) -> Event {
+    Event {
+        fields: [
+            ("host", Value::Str("h1".into())),
+            ("cpu", Value::Float(cpu)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v))
+        .collect(),
     }
 }
 
@@ -239,6 +273,64 @@ fn wfl_close_rule_firing_row_carries_episode_identity() {
         Some(&*firing_id),
         "resolved 必须与 firing 是同一个 episode id"
     );
+}
+
+#[test]
+fn wfl_interval_and_rule_fires_and_resolves() {
+    // B6/B7：`on event { avg >= 80 && avg < 90 }` 单事件内两个谓词同时成立即命中；
+    // 恢复条件 `avg < 80 || avg >= 90` 一旦越界即回落。
+    let file = parse_wfl(SRC_INTERVAL).expect("parse");
+    let plans = compile_wfl(&file, &schemas()).expect("compile");
+    let plan = plans.into_iter().next().expect("one rule");
+    let exec = RuleExecutor::new(plan.clone());
+    let mut sm = CepStateMachine::new(
+        plan.name.clone(),
+        plan.match_plan.clone(),
+        Some("event_time".into()),
+    );
+
+    // 桶 0：cpu=85（区间内）→ 单条事件即命中（不是两阶段时序）。
+    let firing = exec
+        .execute_match(&firing_ctx(&mut sm, 0, 85.0))
+        .expect("区间步应命中");
+    let firing_id = firing.lifecycle.episode_id.clone().expect("firing 带身份");
+    let _ = close_bucket(&mut sm, 0);
+
+    // 桶 1：cpu=95（越过上界）→ 不命中，起算恢复计时。
+    assert!(
+        !matches!(
+            sm.advance_at("e", &host_event_cpu(95.0), BUCKET + 1),
+            crate::match_engine::cep::StepResult::Matched(_)
+        ),
+        "超上界不应命中"
+    );
+    let _ = close_bucket(&mut sm, 1);
+
+    // 桶 2：cpu=95 → after 满 → resolved，身份与 firing 相同。
+    let _ = sm.advance_at("e", &host_event_cpu(95.0), 2 * BUCKET + 1);
+    let resolved = resolved_of(&exec, &close_bucket(&mut sm, 2));
+    assert_eq!(resolved.len(), 1, "区间告警必须能恢复");
+    assert_eq!(
+        resolved[0].lifecycle.episode_id.as_deref(),
+        Some(&*firing_id),
+        "resolved 与 firing 共用 episode id"
+    );
+}
+
+/// 向第 `bucket` 个桶注入一条 `cpu` 事件并返回首次命中的 `MatchedContext`。
+fn firing_ctx(
+    sm: &mut CepStateMachine,
+    bucket: i64,
+    cpu: f64,
+) -> crate::match_engine::cep::MatchedContext {
+    for i in 1..=8 {
+        if let crate::match_engine::cep::StepResult::Matched(ctx) =
+            sm.advance_at("e", &host_event_cpu(cpu), bucket * BUCKET + i)
+        {
+            return ctx;
+        }
+    }
+    panic!("bucket {bucket} cpu={cpu} 未命中");
 }
 
 #[test]
