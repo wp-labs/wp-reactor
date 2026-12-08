@@ -440,7 +440,7 @@ yield alerts (
 | Checker | `wf-lang/src/checker/rules/resolve.rs`（新增） | R1–R8；`hysteresis` 展开为显式 `StepPlan` |
 | 测试 DSL | `wf-lang/src/wfl_parser/contract/expect.rs`、`wf-engine/src/match_engine/contract.rs` | `expect { hit[i].status == "resolved"; }`（`HitAssert::Status`）；收尾不 drain（要靠 `tick` 推进水位产生恢复） |
 | CEP 状态 | `wf-cep/src/cep/state.rs` | `Instance.fired_in_window: bool`；`CepStateMachine.episodes: EngineHashMap<ScopeKey, Episode>`；`Episode.firing_emitted`（`emit once` 去重账） |
-| CEP close | `wf-cep/src/cep/expiry.rs`、`close.rs`、`mod.rs`、`window.rs` | episode 在 fire 路径开场（`touch_episode` / `note_firing`）、close 只刷新；三态判定（§7.5）；`skip_close` 增加 episode 门控（§10.2.1）；`resolved: Option<EpisodeResolution { starts_at, ends_at }>`；`discard_open_episodes`（收尾只丢弃、不输出） |
+| CEP close | `wf-cep/src/cep/expiry.rs`、`close.rs`、`mod.rs`、`window.rs` | episode 在 fire 路径开场（`touch_episode` / `note_firing`）；带 `on close` 的规则在 close 路径**补建**（不重复计拒收）；三态判定（§7.5）；`skip_close` 增加 episode 门控（§10.2.1）；`resolved: Option<EpisodeResolution { starts_at, ends_at }>`；`discard_open_episodes`（收尾只丢弃、不输出） |
 | 输出 | `wf-cep/src/cep/types.rs` | `CloseOutput.resolved`（`None` = 普通 close；`Some` = 同身份恢复事件） |
 | 告警 | `wf-engine/src/alert/types.rs`、`column_batch*.rs` | `AlertLifecycle { status, episode_id, episode_start, episode_end }`；4 列（`Const`/`Rows` 折叠纪律） |
 | 常量 | `wf-lang/src/wfu_meta.rs` | 4 个 `WFU_*` 常量 + `WfuMetaField` 变体 |
@@ -682,9 +682,11 @@ match<host:30s:fixed> {
   否则是语法错误。
 - 默认值 `once`：引擎负责“episode 开始/结束各一次”，重复通知属于消费侧策略
   （`repeat_interval`）；`every` 留给需要逐窗心跳的规则。
-- episode 建立在 **fire 路径**（首个命中桶起点即 `starts_at`），close 路径只做刷新/
-  恢复判定；`Episode.firing_emitted` 记“本 episode 已发过 firing”，只在实际发射后
-  置位（被限速/上限抑制的命中不占额度）。
+- episode 常规起点是 **fire 路径**（首个命中桶起点即 `starts_at`）；带 `on close` /
+  `and close` 的规则命中由 close 路径产出、事件路径不开场，因此在 close 路径**补建**
+  （`touch_episode(..., count_drop = !close_steps.is_empty())`，避免与事件路径重复计拒收）。
+  这类规则的 firing 行**不带** episode 身份（记录由 close 路径产出，D8 字段以身份为门），
+  只有 resolved 带——这是 R10 warning 已经声明的限制。
 - firing 记录带 `__wfu_status="firing"` + `__wfu_episode_id` + `__wfu_episode_start_time`
   （D8 已于 2.9.0 修订），与后终的 resolved 同一个 id。
 - **限制**：带 `on close` / `and close` 的规则命中记录由 close 路径产出，`emit` 策略

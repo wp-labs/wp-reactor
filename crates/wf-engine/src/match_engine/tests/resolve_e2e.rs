@@ -160,6 +160,124 @@ fn wfl_resolve_end_to_end_emits_resolved_record() {
 }
 
 #[test]
+fn firing_and_resolved_row_shape_matches_column_batch() {
+    // 行式（`to_data_record`）与列式（`iter_data_records`）两条落盘路径必须**逐字段
+    // 一致**（名称/顺序/类型/值）——sink 按行式落库、列式走 Arrow，两条路径必须可对齐。
+    // 同时钉住：只有带 episode 身份的记录才出现生命周期字段，且 firing 不带 endsAt。
+    let (exec, mut sm) = setup();
+
+    let mut firing = None;
+    for i in 1..=3 {
+        if let crate::match_engine::cep::StepResult::Matched(ctx) =
+            sm.advance_at("e", &host_event(), i)
+        {
+            firing = Some(exec.execute_match(&ctx).expect("firing"));
+        }
+    }
+    let _ = close_bucket(&mut sm, 0);
+    let firing = firing.expect("必须有一条 firing");
+
+    feed_bucket(&mut sm, 1, 1);
+    let _ = close_bucket(&mut sm, 1);
+    feed_bucket(&mut sm, 2, 1);
+    let resolved = resolved_of(&exec, &close_bucket(&mut sm, 2));
+    assert_eq!(resolved.len(), 1);
+
+    for rec in [&firing, &resolved[0]] {
+        let row = rec.to_data_record().expect("row path");
+        let mut builder = AlertColumnBuilder::new_with_lifecycle(Arc::from("alerts"));
+        builder.append_record(rec).expect("append");
+        let batch = builder.finish();
+        let col_row = batch
+            .iter_data_records()
+            .next()
+            .expect("row")
+            .expect("row ok");
+
+        assert_eq!(
+            row.items.len(),
+            col_row.items.len(),
+            "行式与列式字段数不一致"
+        );
+        for (a, b) in row.items.iter().zip(col_row.items.iter()) {
+            assert_eq!(a.get_name(), b.get_name(), "字段顺序/名称必须一致");
+            assert_eq!(
+                a.get_meta(),
+                b.get_meta(),
+                "字段类型不一致: {}",
+                a.get_name()
+            );
+            assert_eq!(
+                a.get_value(),
+                b.get_value(),
+                "字段值不一致: {}",
+                a.get_name()
+            );
+        }
+
+        let names: Vec<&str> = row.items.iter().map(|f| f.get_name()).collect();
+        match rec.lifecycle.status {
+            AlertStatus::Firing => {
+                assert!(names.contains(&"__wfu_status"), "firing 必须带 status");
+                assert!(names.contains(&"__wfu_episode_id"), "firing 必须带身份");
+                assert!(
+                    !names.contains(&"__wfu_episode_end_time"),
+                    "firing 不带 endsAt: {names:?}"
+                );
+            }
+            AlertStatus::Resolved => {
+                assert!(
+                    names.contains(&"__wfu_episode_end_time"),
+                    "resolved 必须带 endsAt"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_lifecycle_record_keeps_legacy_shape() {
+    // 未启用生命周期的记录（`episode_start_time_nanos = None`）：四个 `__wfu_episode_*` /
+    // `__wfu_status` 字段一个都不能出现（旧消费侧零改动）。
+    let (exec, _sm) = setup();
+    let ctx = crate::match_engine::cep::MatchedContext {
+        rule_name: "r".into(),
+        scope_key: vec![crate::match_engine::Value::Str("h1".into())],
+        step_data: vec![],
+        bind_data: vec![],
+        event_time_nanos: 0,
+        event_first_time_nanos: 0,
+        event_last_time_nanos: 0,
+        evidence_first_time_nanos: 0,
+        evidence_last_time_nanos: 0,
+        first_match_time_nanos: None,
+        window_start_time_nanos: 0,
+        window_end_time_nanos: 60,
+        episode_start_time_nanos: None,
+        machine_id: String::new(),
+        trigger_event: None,
+    };
+    let rec = exec.execute_match(&ctx).expect("record");
+    assert!(!rec.lifecycle.has_episode());
+
+    let row = rec.to_data_record().expect("row path");
+    let names: Vec<&str> = row.items.iter().map(|f| f.get_name()).collect();
+    for lc in [
+        "__wfu_status",
+        "__wfu_episode_id",
+        "__wfu_episode_start_time",
+        "__wfu_episode_end_time",
+    ] {
+        assert!(!names.contains(&lc), "legacy 记录不得出现 {lc}: {names:?}");
+    }
+    // 对照：同样的规则在 ctx 带 episode 起点时**必须**写出身份。
+    let mut with_episode = ctx;
+    with_episode.episode_start_time_nanos = Some(0);
+    let rec = exec.execute_match(&with_episode).expect("record");
+    assert!(rec.lifecycle.has_episode());
+}
+
+#[test]
 fn wfl_emit_once_reports_one_firing_and_shared_episode_identity() {
     // `emit once`（默认）：稳态每桶命中只发**一条** firing，且它带 episode 身份——
     // 与后终的 resolved 同一个 id（消费侧因此能 1:1 配对，不需要自己推断）。

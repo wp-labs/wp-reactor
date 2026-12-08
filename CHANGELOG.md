@@ -4,6 +4,17 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.10.2] — 2026-12-08
+
+### Fixed
+
+- **`resolve` + `on close` / `and close` 的规则重新能恢复**（2.9.0 引入的回归）：该形态的命中记录由 close 路径产出、事件路径不开场，而 2.9.0 把 close 路径改成“只刷新”后，episode 永远不会被建立 → 永不产出 resolved，`__wfu_*` 字段也不出现。现在 close 路径会在首次命中时**补建** episode（不重复计拒收）。注意：这类规则的 firing 行仍不带 episode 身份（记录由 close 路径产出），只有 resolved 带——与 `emit` 不适用于 close 规则的 warning 一致。
+- **batch 关机排空屏障的会合超时降级**：某个任务异常导致会合等不到时，不再每轮都等满 10s（否则关机时长放大成 `轮数 × 10s`），首次超时后后续轮次直接通过并打 warn。
+
+### Tests
+
+- 补齐回归用例：close 形态 episode 开场/恢复、close 形态容量拒收只计一次、限速不消耗 `emit once` 额度、墙钟恢复释放跳分片账本、会合超时降级、行式与列式落盘逐字段一致、legacy 记录无生命周期字段。
+
 ## [2.10.1] — 2026-12-08
 
 ### Fixed

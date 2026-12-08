@@ -194,7 +194,11 @@ pub(super) struct Episode {
 ///
 /// 调用方据此实现 `emit once`（“每个 episode 只发一条 firing”）：episode 在**首个
 /// 命中桶**就建立，所以新开场 == 还没发过 firing。被 `max_instances` 拒收时返回
-/// `false` 且不建表项（调用方按“无 episode”发射），拒收计入 `dropped`。
+/// `false` 且不建表项（调用方按“无 episode”发射）。
+///
+/// `count_drop`：是否把本次拒收计入 `episodes_dropped`。只在**事件路径的首次
+/// 命中**计（那里是 episode 的自然起点）；close 路径的补建不计，免得一次拒收
+/// 被记成两次。
 #[allow(clippy::too_many_arguments)] // 共用辅助：事件路径经 `AdvanceView` 拆借，无法从 `self` 取
 pub(super) fn touch_episode(
     episodes: &mut EngineHashMap<ScopeKey, Episode>,
@@ -205,6 +209,7 @@ pub(super) fn touch_episode(
     window_start: i64,
     window_end: i64,
     machine_id: &str,
+    count_drop: bool,
 ) -> bool {
     if let Some(ep) = episodes.get_mut(scope) {
         ep.last_firing_at = window_end;
@@ -222,7 +227,9 @@ pub(super) fn touch_episode(
                 None => episodes.len() < max,
             };
             if !allowed {
-                *dropped += 1;
+                if count_drop {
+                    *dropped += 1;
+                }
                 return false;
             }
         }
@@ -451,8 +458,9 @@ impl CepStateMachine {
 
     /// 窗口关闭时推进 episode 状态；`Some` = 应输出 resolved。
     ///
-    /// episode 的**开场在事件路径**（首个命中桶，§16.1 阶段 A）：这里只做刷新与
-    /// 恢复判定。
+    /// episode 的常规起点是**事件路径的首个命中桶**（§16.1）；带 `on close` /
+    /// `and close` 的规则命中由 close 路径产出、事件路径不开场，因此在 `qualified`
+    /// 这里**补建**（不重复计拒收）。
     ///
     /// - `qualified`：本窗口条件成立（事件路径 fire 或 close 命中，**包含**被限速
     ///   抑制的命中——限速影响发射，不影响“条件成立”）；
@@ -468,23 +476,32 @@ impl CepStateMachine {
     fn update_episode_on_close(
         &mut self,
         scope: &ScopeKey,
+        window_start: i64,
         window_end: i64,
         qualified: bool,
         resolve_holds: bool,
+        machine_id: &str,
     ) -> Option<EpisodeResolution> {
         let resolve = self.plan.resolve.as_ref()?;
         let after_nanos = resolve.after.as_nanos() as i64;
         let wall_clock = resolve.clock == ResolveClock::Wall;
 
         if qualified {
-            // 命中：episode 已在**事件路径**（首个命中桶）开场，这里只刷新。
-            // 没有表项说明 fire 时已被 `max_instances` 拒收（或无事件路径）——
-            // 不在此重试开场，否则一次拒收会被记成两次数（`episodes_dropped`）。
-            if let Some(ep) = self.episodes.get_mut(scope) {
-                ep.last_firing_at = window_end;
-                ep.false_since = None;
-                ep.false_since_wall = None;
-            }
+            // 命中：事件路径已开场的只刷新；close 路径首次命中的在这里补建。
+            // 带 close 块的规则事件路径**不**建 episode（只在 close 路径建），
+            // 所以拒收计数在这里记一次；无 close 块的规则在事件路径记，
+            // 这里不再重复计。
+            touch_episode(
+                &mut self.episodes,
+                self.limits.as_ref().and_then(|l| l.max_instances),
+                &self.shared,
+                &mut self.episodes_dropped,
+                scope,
+                window_start,
+                window_end,
+                machine_id,
+                !self.plan.close_steps.is_empty(),
+            );
             return None;
         }
 

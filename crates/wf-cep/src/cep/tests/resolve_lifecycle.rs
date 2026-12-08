@@ -287,6 +287,150 @@ fn emit_once_exposes_episode_start_to_emit_side() {
 }
 
 #[test]
+fn close_mode_episode_capacity_rejection_counted_once() {
+    // 带 close 块的规则 episode 在 close 路径开：容量拒收也要在那里计一次
+    // （事件路径不会开、不计数），否则 `alert.episodes_dropped_total` 恒为 0。
+    use wf_lang::plan::{ExceedAction, LimitsPlan};
+
+    let limits = LimitsPlan {
+        max_memory_bytes: None,
+        max_instances: Some(1),
+        max_throttle: None,
+        on_exceed: ExceedAction::Throttle,
+        disk_provider: None,
+        max_disk_bytes: None,
+    };
+    let mut plan = plan_default(Duration::from_secs(120));
+    plan.close_steps = vec![step(branch("e", Measure::Count, CmpOp::Ge, 2.0))];
+    plan.close_mode = CloseMode::And;
+    let mut sm = CepStateMachine::with_limits("r".into(), plan, None, Some(limits));
+
+    // 实体 A 在桶 0 开场（实例与 episode 共用 `max_instances` 上限，所以必须先
+    // 收口桶 0 释放实例槽位，才能让 B 的实例入场、从而走到 episode 拒收）。
+    feed_sip(&mut sm, "10.0.0.1", 0, 3);
+    let outs = close_bucket(&mut sm, 0);
+    assert_eq!(sm.episode_count(), 1, "A 在 close 路径开场");
+    assert_eq!(sm.episodes_dropped(), 0);
+    assert!(
+        outs.iter().all(|o| o.resolved.is_none()),
+        "命中窗口不产 resolved"
+    );
+
+    // 实体 B 在桶 1 命中：实例可入场（槽位已释放），episode 已到顶 → 拒收计一次。
+    feed_sip(&mut sm, "10.0.0.2", 1, 3);
+    let outs = close_bucket(&mut sm, 1);
+    assert_eq!(sm.episode_count(), 1, "上限 1 → 只保留一个 episode");
+    assert_eq!(sm.episodes_dropped(), 1, "close 路径的拒收计一次");
+    assert!(
+        outs.iter().all(|o| o.resolved.is_none()),
+        "被拒收的 episode 不得伪造恢复"
+    );
+}
+
+#[test]
+fn close_mode_rule_opens_episode_at_close() {
+    // 回归（review 发现）：带 `and close` 的规则命中由 close 路径产出，事件路径
+    // 不开 episode——若不在这里补建，`resolve` + `on close` 会**永远不恢复**
+    // （2.9.0 引入的回归）。
+    let mut plan = plan_default(Duration::from_secs(120));
+    plan.close_steps = vec![step(branch("e", Measure::Count, CmpOp::Ge, 2.0))];
+    plan.close_mode = CloseMode::And;
+    let mut sm = CepStateMachine::new("r".into(), plan, None);
+
+    // 桶 0：3 条事件 → 事件步成立 + close 步成立（且 close）→ 在 close 路径开 episode。
+    feed(&mut sm, 0, 3);
+    let outs = close_bucket(&mut sm, 0);
+    assert_eq!(
+        outs.iter().filter(|o| o.resolved.is_some()).count(),
+        0,
+        "命中窗口不产 resolved"
+    );
+    assert_eq!(sm.episode_count(), 1, "close 路径必须补建 episode");
+    assert_eq!(sm.episodes_dropped(), 0, "补建不累加拒收计数");
+
+    // 桶 1/2：回落（1 条，低于 close 阈值）→ 连续满 after(2m) 后恢复。
+    feed(&mut sm, 1, 1);
+    let outs = close_bucket(&mut sm, 1);
+    assert_eq!(outs.iter().filter(|o| o.resolved.is_some()).count(), 0);
+    feed(&mut sm, 2, 1);
+    let outs = close_bucket(&mut sm, 2);
+    let resolved: Vec<_> = outs.iter().filter_map(|o| o.resolved).collect();
+    assert_eq!(resolved.len(), 1, "close 形态的规则也要能恢复");
+    assert_eq!(resolved[0].starts_at, bucket_ts(0, 0), "起点 = 首命中桶");
+    assert_eq!(
+        resolved[0].ends_at,
+        bucket_ts(1, 0),
+        "ends_at = 最后一次命中桶末端"
+    );
+    assert_eq!(sm.episode_count(), 0);
+}
+
+#[test]
+fn emit_once_budget_survives_a_throttled_fire() {
+    // 首次命中被限速抑制时，`emit once` 的额度不能被消耗——否则这个 episode
+    // 永远没有 firing 记录（消费侧看不到告警，只有后终一条 resolved）。
+    use wf_lang::plan::{ExceedAction, LimitsPlan, RateSpec};
+
+    let limits = LimitsPlan {
+        max_memory_bytes: None,
+        max_instances: None,
+        max_throttle: Some(RateSpec {
+            count: 1,
+            per: Duration::from_secs(60),
+        }),
+        on_exceed: ExceedAction::Throttle,
+        disk_provider: None,
+        max_disk_bytes: None,
+    };
+    let plan = with_emit(plan_default(Duration::from_secs(120)), FiringEmit::Once);
+    let mut sm = CepStateMachine::with_limits("r".into(), plan, None, Some(limits));
+
+    // 桶 0：A 先命中消耗限速预算，B 同桶命中被抑制（但 episode 已开场）。
+    assert_eq!(feed_sip_hits(&mut sm, "10.0.0.1", 0, 3), 1, "A 正常发射");
+    assert_eq!(
+        feed_sip_hits(&mut sm, "10.0.0.2", 0, 3),
+        0,
+        "B 被限速抑制（不发射）"
+    );
+    let _ = close_bucket(&mut sm, 0);
+    assert_eq!(sm.episode_count(), 2, "两个实体都有 episode");
+
+    // 桶 1（新的限速窗口）：B 再次命中 → `emit once` 额度仍在 → 必须发射。
+    let mut b_hits = 0;
+    for i in 1..=3 {
+        if matches!(
+            sm.advance_at("e", &ev("10.0.0.2"), bucket_ts(1, i)),
+            StepResult::Matched(_)
+        ) {
+            b_hits += 1;
+        }
+    }
+    assert_eq!(b_hits, 1, "被抑制过的首条 firing 必须在下一个窗口补发");
+}
+
+#[test]
+fn wall_resolution_releases_shared_episode_budget() {
+    // 墙钟恢复也要释放跳分片 episode 账本（与 close 路径一致），否则长时间
+    // 运行后账本只增不减，新 episode 会被永久拒收。
+    let shared = crate::cep::SharedLimits::new();
+    let plan = with_clock(plan_default(Duration::from_secs(120)), ResolveClock::Wall);
+    let mut sm = CepStateMachine::with_limits_shared("r".into(), plan, None, None, shared.clone());
+
+    sm.set_processing_wall(WALL0);
+    feed(&mut sm, 0, 3);
+    let _ = close_bucket(&mut sm, 0);
+    sm.set_processing_wall(WALL0);
+    feed(&mut sm, 1, 1);
+    let _ = close_bucket(&mut sm, 1);
+    assert_eq!(shared.episode_count(), 1, "开场即入账本");
+
+    let resolved = sm.scan_wall_resolved(WALL0 + 120 * NS);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(shared.episode_count(), 0, "墙钟恢复必须释放账本槽位");
+    assert_eq!(sm.episode_count(), 0);
+}
+
+#[test]
 fn episode_resolves_after_quiet_windows() {
     // after = 2m（= 2 个桶）
     let mut sm = CepStateMachine::new("r".into(), plan_default(Duration::from_secs(120)), None);

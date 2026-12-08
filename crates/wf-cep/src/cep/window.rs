@@ -174,6 +174,7 @@ impl AdvanceView<'_> {
             window_start,
             window_end,
             machine_id,
+            true,
         );
         if resolve.emit == FiringEmit::Every || is_new {
             return true;

@@ -61,6 +61,9 @@ pub(crate) struct BatchDrain {
     notify: Notify,
     sealed: AtomicBool,
     left: AtomicUsize,
+    /// 会合超时后置位：后续轮次直接通过，避免每轮都等满超时（关机降级，
+    /// 不再拼正确性——此时已有任务异常）。
+    poisoned: AtomicBool,
 }
 
 impl BatchDrain {
@@ -72,6 +75,7 @@ impl BatchDrain {
             notify: Notify::new(),
             sealed: AtomicBool::new(false),
             left: AtomicUsize::new(0),
+            poisoned: AtomicBool::new(false),
         })
     }
 
@@ -98,6 +102,12 @@ impl BatchDrain {
         self.state.lock().unwrap().expected
     }
 
+    /// 测试专用：模拟一次会合超时后的降级状态。
+    #[cfg(test)]
+    pub(crate) fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+    }
+
     /// 提前退出：撤销自己的名额，避免其他参与者永久等待。
     pub(crate) fn leave(&self) {
         let mut st = self.state.lock().unwrap();
@@ -116,6 +126,9 @@ impl BatchDrain {
 
     /// 一次会合：等本轮所有存活参与者到齐。
     pub(crate) async fn meet(&self) {
+        if self.poisoned.load(Ordering::Acquire) {
+            return;
+        }
         {
             let st = self.state.lock().unwrap();
             // 只剩自己（或没人注册）——直接通过。
@@ -127,8 +140,10 @@ impl BatchDrain {
             .await
             .is_err()
         {
+            // 降级：标记失效，后续轮次不再等待（否则 rounds × 10s）。
+            self.poisoned.store(true, Ordering::Release);
             log::warn!(
-                "batch drain barrier timed out after {:?} — continuing shutdown",
+                "batch drain barrier timed out after {:?} — continuing shutdown without waiting",
                 MEET_TIMEOUT
             );
         }
@@ -219,6 +234,24 @@ mod tests {
         })
         .await
         .expect("leave 后剩余参与者必须完成会合");
+    }
+
+    #[tokio::test]
+    async fn poisoned_barrier_passes_immediately() {
+        // 一次会合超时后（已有任务异常），后续轮次不得再等满超时——否则关机
+        // 时长会被放大成 rounds × MEET_TIMEOUT。
+        let drain = BatchDrain::new(3);
+        drain.add();
+        drain.add();
+        drain.seal();
+        drain.poison();
+        tokio::time::timeout(Duration::from_millis(100), async {
+            for _ in 0..3 {
+                drain.meet().await;
+            }
+        })
+        .await
+        .expect("降级后每次 meet 必须立即返回");
     }
 
     #[tokio::test]

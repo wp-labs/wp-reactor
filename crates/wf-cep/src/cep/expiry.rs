@@ -169,6 +169,9 @@ impl CepStateMachine {
                         &instance.step_states,
                         CloseReason::Timeout,
                     );
+                // episode 补建需要桶起点与实例 machine（`evaluate_close` 会消费实例）。
+                let window_start = instance.created_at;
+                let machine_id = instance.machine_id.clone();
                 let mut output = evaluate_close(
                     &self.rule_name,
                     &self.plan,
@@ -182,9 +185,11 @@ impl CepStateMachine {
                 let qualified = close_is_qualified(&output) || fired;
                 let resolved = self.update_episode_on_close(
                     &key.scope_key,
+                    window_start,
                     current_expire,
                     qualified,
                     resolve_holds,
+                    &machine_id,
                 );
                 if resolved.is_none() && base_skip {
                     // 原本就被跳过的非告警 close：只为 episode 状态求值，不产出记录。
@@ -357,6 +362,8 @@ impl CepStateMachine {
                 let fired = instance.fired_in_window;
                 let resolve_holds =
                     !fired && resolve_condition_holds(&self.plan, &instance.step_states, reason);
+                let window_start = instance.created_at;
+                let machine_id = instance.machine_id.clone();
                 let mut output = evaluate_close(
                     &self.rule_name,
                     &self.plan,
@@ -367,8 +374,14 @@ impl CepStateMachine {
                     self.processing_wall_nanos,
                 );
                 let qualified = close_is_qualified(&output) || fired;
-                output.resolved =
-                    self.update_episode_on_close(&key.scope_key, wm, qualified, resolve_holds);
+                output.resolved = self.update_episode_on_close(
+                    &key.scope_key,
+                    window_start,
+                    wm,
+                    qualified,
+                    resolve_holds,
+                    &machine_id,
+                );
                 self.rate_limit_close(&mut output, wm);
                 results.push(output);
             }
