@@ -7,7 +7,7 @@
 > | Phase 1 | `ast::ResolveClause`、`match_p` parser、checker R1–R9、`MatchPlan.resolve` + `hysteresis` 展开 | ✅ |
 > | Phase 2a | `wf-cep`：episode 状态机、`fired_in_window`、`CloseOutput.resolved`、`close_bench_resolve` | ✅ |
 > | Phase 2b | `wf-engine` 契约字段/列 + `build_episode_id` + 行式 close；`wf-runtime` builder 接线 | ✅ |
-> | Phase 2c | `@__wfu_status`/`@__wfu_episode_*` 在 yield 中可引用；`drain_resolved_episodes` + flush 收尾；端到端用例 | ✅ |
+> | Phase 2c | `@__wfu_status`/`@__wfu_episode_*` 在 yield 中可引用；flush 收尾（**2.8.1 起改为不发 resolved**，见 §7.8）；端到端用例 | ✅ |
 > | 指标 | `alert_resolved_total`（emitted 子集）+ `alert_episodes_dropped_total` | ✅ |
 > | 尾项 | wfgen oracle（跨仓、需升 tag）；firing 记录带 `episode_id` | ⏳ |
 >
@@ -22,7 +22,7 @@
 > - `resolve` 与 `conv` 暂互斥（checker R9）。
 > - resolved 的 `score` 使用 close 上下文求值（常量 score 与 `last_score` 等价；动态 score 有偏差）。
 > - 表达式侧**不新增 `@status` 等 SystemVar**，而是直接复用 `@__wfu_status` / `@__wfu_episode_*`（已有 `WfuMeta` 机制，零 AST 变更）。
-> - flush / reload（reload = drain + flush）会调用 `drain_resolved_episodes` 对 open episode 收尾；淘汰（`max_instances`）不伪造 resolved，由 watchdog 兜底。
+> - **停机 / EOS / reload 收尾不合成 resolved**（`discard_open_episodes`）："关闭"不是"恢复"，恢复通知由 watchdog 兜底（§7.8、#140 B10）。淘汰（`max_instances`）同样不伪造 resolved。
 >
 > 2026-12-07 · 代码基线：`wp-reactor` HEAD
 > · 相关实现：`crates/wf-lang`（AST/parser/checker）、`crates/wf-cep`（状态机）、
@@ -328,11 +328,17 @@ close → **不会**判定为 false。
 
 | 场景 | 处理 |
 |---|---|
-| 热加载（`reload = Drop`，`wfl-design.md` §11.1） | reload 的 rule task 走 **drain + flush**，`drain_resolved_episodes` 对 open episodes 输出 resolved |
+| 热加载（`reload = Drop`，`wfl-design.md` §11.1） | 新 generation 从零开始，旧状态丢弃；open episode 走 `discard_open_episodes`，**不输出 resolved**（旧告警由 watchdog 兜底） |
 | `max_instances` 超限（新 episode 拒收） | **不伪造 resolved**；计入 `alert_episodes_dropped_total`，由 watchdog 兜底 |
 | 内存 `drop_oldest`（实例级淘汰） | 实例被驱逐、episode 保留（体量 3×i64，受跳分片共享的 `max_instances` 约束），**不伪造 resolved**；实例级驱逐由 evictor 指标观察 |
-| 正常停机（`close_all(Flush)`） | 对 open episodes 输出 resolved（`drain_resolved_episodes`，与 flush 出的尾部告警同批） |
+| 正常停机 / EOS（`close_all(Flush)`） | **不发 resolved**：`close_all` 只收口尾部告警实例、不推进 episode 状态，剩余的 open episode 由 `discard_open_episodes` 丢弃（清表 + 释放跳分片账本），日志 debug 打 `alert episodes discarded at flush` |
 | `max_throttle` 抑制 | 不改变 episode 状态（§7.5） |
+
+**为什么收尾不发 resolved（#140 B10）**：停机/EOS 时最后几个桶是**残缺窗口**
+（事件只到了一部分），残缺桶里的低计数/低均值分不清"指标真的回落了"还是
+"数据还没到"。拿它当恢复证据就是误报——**宁可少报，也别错报**。所以 episode
+状态只由**完整到期窗口**（expiry）推进；"告警确实结束了但引擎没机会观察"这种
+情形属于消费侧 watchdog 的职责（`resolve_timeout` 兜底），不是引擎的事。
 
 ---
 
@@ -425,9 +431,9 @@ yield alerts (
 | Parser | `wf-lang/src/wfl_parser/match_p/steps.rs` | `parse_ordered_block` 补 `opt(resolve_block)`；`OnEventBody` → `struct MatchBody` |
 | Plan | `wf-lang/src/plan.rs` | `MatchPlan.resolve: Option<ResolvePlan>`（`None` = 旧行为，零分支差异） |
 | Checker | `wf-lang/src/checker/rules/resolve.rs`（新增） | R1–R8；`hysteresis` 展开为显式 `StepPlan` |
-| 测试 DSL | `wf-lang/src/wfl_parser/contract/expect.rs`、`wf-engine/src/match_engine/contract.rs` | `expect { hit[i].status == "resolved"; }`（`HitAssert::Status`）；EOS/Flush 收尾 `drain_resolved_episodes` |
+| 测试 DSL | `wf-lang/src/wfl_parser/contract/expect.rs`、`wf-engine/src/match_engine/contract.rs` | `expect { hit[i].status == "resolved"; }`（`HitAssert::Status`）；收尾不 drain（要靠 `tick` 推进水位产生恢复） |
 | CEP 状态 | `wf-cep/src/cep/state.rs` | `Instance.fired_in_window: bool`；`CepStateMachine.episodes: EngineHashMap<ScopeKey, Episode>` |
-| CEP close | `wf-cep/src/cep/expiry.rs`、`close.rs`、`mod.rs` | 三态判定（§7.5）；`skip_close` 增加 episode 门控（§10.2.1）；`resolved: Option<EpisodeResolution { starts_at, ends_at }>`；`drain_resolved_episodes` |
+| CEP close | `wf-cep/src/cep/expiry.rs`、`close.rs`、`mod.rs` | 三态判定（§7.5）；`skip_close` 增加 episode 门控（§10.2.1）；`resolved: Option<EpisodeResolution { starts_at, ends_at }>`；`discard_open_episodes`（收尾只丢弃、不输出） |
 | 输出 | `wf-cep/src/cep/types.rs` | `CloseOutput.resolved`（`None` = 普通 close；`Some` = 同身份恢复事件） |
 | 告警 | `wf-engine/src/alert/types.rs`、`column_batch*.rs` | `AlertLifecycle { status, episode_id, episode_start, episode_end }`；4 列（`Const`/`Rows` 折叠纪律） |
 | 常量 | `wf-lang/src/wfu_meta.rs` | 4 个 `WFU_*` 常量 + `WfuMetaField` 变体 |
@@ -622,7 +628,8 @@ Alertmanager 的"resolved 重发 5 分钟"不必照搬（消费侧状态是持�
 - [ ] memory_stability：百万级 key + `resolve` 不突破 `max_instances`
 - [x] 契约文档更新：`close` vs `resolved` 语义对照、4 个新字段、`@status`
 - [x] 指标：`alert.resolved_total` / `alert.episodes_dropped_total` 有读数，且随 flush 增量上报
-- [x] inline 测试 DSL：`hit[i].status == "firing"/"resolved"` 断言 + EOS/Flush drain
+- [x] inline 测试 DSL：`hit[i].status == "firing"/"resolved"` 断言（收尾不 drain：要靠 `tick` 推进水位）
+- [x] 停机/EOS 不发 resolved：`discard_open_episodes` 清表 + 释放跳分片账本，有单测覆盖账本不泄漏
 - [ ] 消费侧对齐：按 `episode_id` 幂等、`send_resolved` 开关、watchdog 兜底
 
 ---

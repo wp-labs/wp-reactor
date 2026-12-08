@@ -345,39 +345,68 @@ fn max_instances_drops_new_episode_without_fake_resolved() {
     assert_eq!(sm.episode_count(), 2, "已有 episode 不受影响");
     assert_eq!(sm.episodes_dropped(), 1, "被拒收的 episode 计入计量");
 
-    // 收尾只输出保留的两个 episode。
-    assert_eq!(sm.drain_resolved_episodes().len(), 2);
+    // 收尾：停机/EOS 不发 resolved（关闭 ≠ 恢复），只丢弃并清理。
+    assert_eq!(sm.discard_open_episodes(), 2, "返回被丢弃的 episode 数");
     assert_eq!(sm.episode_count(), 0);
+    // 幂等：表已空，再收一次不会出现负数/重复计数。
+    assert_eq!(sm.discard_open_episodes(), 0);
 }
 
 #[test]
-fn drain_uses_last_firing_bucket_end() {
-    // 持续命中多个桶后收尾：ends_at 取最后一次命中桶末端，而不是首次命中。
-    let mut sm = CepStateMachine::new("r".into(), plan_default(Duration::from_secs(120)), None);
-    for bucket in 0..3u64 {
-        feed(&mut sm, bucket, 3);
-        let _ = close_bucket(&mut sm, bucket);
-    }
-    assert_eq!(sm.episode_count(), 1);
+fn discard_open_episodes_emits_nothing_and_releases_shared_budget() {
+    // B10（#140）：停机/EOS 收尾不得把“关闭”报成“恢复”——既不产出记录，
+    // 又必须释放跳分片 episode 账本（否则下游分片以为槽位仍被占，后续 episode
+    // 全被拒）。共享账本是这里唯一容易泄漏的副作用，所以单独覆盖。
+    use wf_lang::plan::{ExceedAction, LimitsPlan};
 
-    let drained = sm.drain_resolved_episodes();
-    assert_eq!(drained.len(), 1);
-    let close = &drained[0];
-    let res = close.resolved.expect("resolved");
-    assert_eq!(res.starts_at, bucket_ts(0, 0), "starts_at = 首次命中桶起点");
-    assert_eq!(
-        res.ends_at,
-        bucket_ts(3, 0),
-        "ends_at = 最后一次命中桶（桶 2）末端"
+    let limits = LimitsPlan {
+        max_memory_bytes: None,
+        max_instances: Some(1),
+        max_throttle: None,
+        on_exceed: ExceedAction::Throttle,
+        disk_provider: None,
+        max_disk_bytes: None,
+    };
+    let shared = crate::cep::SharedLimits::new();
+    let plan = plan_default(Duration::from_secs(120));
+    let mut a = CepStateMachine::with_limits_shared(
+        "r".into(),
+        plan.clone(),
+        None,
+        Some(limits.clone()),
+        shared.clone(),
     );
-    // 回收时没有实例：事件/证据时间跨度回填为 episode 边界（不是 0）。
-    assert_eq!(close.event_first_time_nanos, bucket_ts(0, 0));
-    assert_eq!(close.event_last_time_nanos, bucket_ts(3, 0));
-    assert_eq!(close.evidence_first_time_nanos, bucket_ts(0, 0));
-    assert_eq!(close.evidence_last_time_nanos, bucket_ts(3, 0));
-    assert_eq!(close.last_event_nanos, bucket_ts(3, 0));
-    assert_eq!(close.window_start_time_nanos, bucket_ts(0, 0));
-    assert_eq!(close.window_end_time_nanos, bucket_ts(3, 0));
+    let mut b =
+        CepStateMachine::with_limits_shared("r".into(), plan, None, Some(limits), shared.clone());
+
+    // shard a：持续命中 3 个桶 → episode 仍 open（永不回落）。
+    for bucket in 0..3u64 {
+        feed(&mut a, bucket, 3);
+        let outs = close_bucket(&mut a, bucket);
+        assert!(
+            outs.iter().all(|o| o.resolved.is_none()),
+            "持续命中不应产出 resolved"
+        );
+    }
+    assert_eq!(a.episode_count(), 1);
+    assert_eq!(shared.episode_count(), 1);
+
+    // shard b 命中 → 跨分片上限已满（模拟真实分片行为）。
+    feed_sip(&mut b, "10.0.0.2", 0, 3);
+    let _ = close_bucket(&mut b, 0);
+    assert_eq!(b.episode_count(), 0);
+    assert_eq!(b.episodes_dropped(), 1);
+
+    // a 停机：丢弃不产出，但账本必须回到 0。
+    assert_eq!(a.discard_open_episodes(), 1);
+    assert_eq!(a.episode_count(), 0);
+    assert_eq!(shared.episode_count(), 0, "丢弃必须释放跳分片账本");
+
+    // b 重新命中：帐本已释放 → 可以开 episode（未泄漏）。
+    feed_sip(&mut b, "10.0.0.2", 1, 3);
+    let _ = close_bucket(&mut b, 1);
+    assert_eq!(b.episode_count(), 1, "账本泄漏会永久拒收后续 episode");
+    assert_eq!(shared.episode_count(), 1);
 }
 
 #[test]

@@ -4,6 +4,21 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.8.1] — 2026-12-08
+
+### Changed
+
+- **停机 / EOS / reload 收尾不再合成恢复（`resolved`）事件**：收尾时不再有数据，不等于指标已经回落——把「关闭」报成「恢复」会给消费侧送假通知（#140 B10：宁可少报，也别错报）。收尾只丢弃仍在打开的告警 episode，恢复通知统一交给消费侧看门狗（`resolve_timeout`）兜底。正常工作流里的恢复不受影响：episode 状态仍由**完整到期窗口**推进，`alert.resolved_total` 只统计真实回落。
+- **`close_all` 收尾不推进告警生命周期**：残缺的尾部窗口（事件只到了一部分）里的低计数/低均值分不清「指标回落」与「数据没到」，不作为恢复证据。
+
+### Breaking
+
+- **`wf_cep::cep::CepStateMachine::drain_resolved_episodes` 移除**，替换为 `discard_open_episodes() -> usize`：清空 episode 表并释放跨分片 episode 账本，**不产生任何输出**，返回被丢弃的条数（用于日志/指标）。调用它的下游（`wf-runtime` 收尾路径、内联测试 DSL、`wfgen` oracle）已同步改完。
+
+### Notes
+
+- 停机时若有未恢复的告警被丢弃，`debug` 日志会打 `alert episodes discarded at flush (no resolved emitted)`，便于确认「没有恢复通知」是预期行为而非漏发。
+
 ## [2.8.0] — 2026-12-07
 
 ### Added

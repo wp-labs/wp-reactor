@@ -684,7 +684,7 @@ impl RuleTask {
         let lookup = RegistryLookup::new(&self.router);
         // P2c: on flush a conv-rule shard routes ALL remaining raw closes to the
         // conv stage and publishes a drained barrier (i64::MAX via the batch).
-        let (rule_name, closes, routed) = {
+        let (rule_name, closes, routed, discarded_episodes) = {
             let machine = self.machine.as_mut().expect("checked above");
             let rule_name = machine.rule_name().to_string();
             // 注入本次 flush 的处理墙钟（issue #82）——收口 close 首次命中的
@@ -713,8 +713,10 @@ impl RuleTask {
                 let watermark = final_wm.max(machine.watermark_nanos());
                 let mut qualifying: Vec<_> = raw.into_iter().filter(close_is_qualified).collect();
                 qualifying.extend(extra.into_iter().filter(close_is_qualified));
-                // 收尾：open episode 全部以 resolved 吐出（不入 conv 去重）。
-                qualifying.extend(machine.drain_resolved_episodes());
+                // 停机/EOS 收尾**不发 resolved**：这里不再有数据，不等于指标已回落
+                // （issue #140 B10，「宁可少报，也别错报」）。只清表 + 释放跨分片
+                // episode 账本；恢复通知交给消费侧 watchdog 兜底。
+                let discarded = machine.discard_open_episodes();
                 if let Some(sink) = self.conv_sink.as_ref() {
                     // P3-D: log when the conv stage is gone (drained closes dropped).
                     if sink
@@ -731,7 +733,7 @@ impl RuleTask {
                         log::debug!("conv sink channel closed — drained flush dropped");
                     }
                 }
-                (rule_name, Vec::new(), true)
+                (rule_name, Vec::new(), true, discarded)
             } else {
                 let mut closes = Vec::new();
                 if final_wm > machine_wm {
@@ -743,11 +745,21 @@ impl RuleTask {
                 closes.extend(
                     machine.close_all_with_conv(CloseReason::Flush, self.conv_plan.as_ref()),
                 );
-                // 收尾：open episode 全部以 resolved 吐出（不受 conv 影响）。
-                closes.extend(machine.drain_resolved_episodes());
-                (rule_name, closes, false)
+                // 停机/EOS 收尾**不发 resolved**（不受 conv 影响），理由同上。
+                let discarded = machine.discard_open_episodes();
+                (rule_name, closes, false, discarded)
             }
         };
+        if discarded_episodes > 0 {
+            // 让「为什么没有恢复通知」在日志里可查：这是**预期行为**（关闭 ≠ 恢复），
+            // 不是漏发。
+            wf_debug!(pipe,
+                task_id = %self.task_id,
+                rule = %rule_name,
+                episodes = discarded_episodes,
+                "alert episodes discarded at flush (no resolved emitted)"
+            );
+        }
         let mut stats = RuleBatchDebugStats::default();
         let debug_enabled = tracing::enabled!(tracing::Level::DEBUG);
         // When routed to the conv stage, skip inline close processing.

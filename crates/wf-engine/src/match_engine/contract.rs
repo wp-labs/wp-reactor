@@ -252,15 +252,11 @@ fn execute_test_run(
         }
     }
 
-    // 生命周期收尾：open episode 以 resolved 吐出（与运行时 flush 语义一致，
-    // 供 `expect { hit[i].status == "resolved" }` 断言）。`Timeout` 模拟水位推进
-    // 收口、不是 flush，不在此 drain。
+    // 生命周期收尾：open episode **不**以 resolved 吐出——EOS/停机是「输入到头」，
+    // 不是「指标回落」，合成 resolved 会把关闭报成恢复（issue #140 B10）。
+    // 测试里要看 resolved，就继续 `tick` 推进水位，让窗口自然收口。
     if !matches!(close_trigger, Some(CloseTrigger::Timeout)) {
-        for close in sm.drain_resolved_episodes() {
-            if let Ok(Some(alert)) = executor.execute_close(&close) {
-                alerts.push(alert);
-            }
-        }
+        sm.discard_open_episodes();
     }
 
     alerts

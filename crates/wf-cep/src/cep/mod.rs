@@ -359,58 +359,28 @@ impl CepStateMachine {
         self.episodes_dropped
     }
 
-    /// 收尾：把所有 open episode 以 `resolved` 事件吐出（reload / shutdown）。
+    /// 收尾：丢弃全部 open episode（**不输出任何记录**），返回丢弃条数。
     ///
-    /// 不合成 firing 记录；`close_reason = Flush`，`event_ok/close_ok = false`，
-    /// 仅靠 `resolved` 携带 episode 身份与时间边界。调用后 episode 表清空。
+    /// 停机 / EOS / reload 的语义是「这里不再有数据了」，**不是**「指标已经回落」；
+    /// 在这里合成 `resolved` 会把「关闭」报成「恢复」（issue #140 B10：宁可少报，
+    /// 也别错报）。所以这里只清表 + 释放跨分片 episode 账本，剩下的恢复通知由
+    /// 消费侧 watchdog 兜底（设计文档 §7.8 / §11）。
     ///
-    /// 注意：回收时没有实例，`machine_id` 为空、`scope_key` 由 typed key 重建
-    /// （数字分量渲染为字符串，与 firing 记录的 `scope_key` 可能存在类型差异）；
-    /// 事件/证据时间跨度回填为 episode 边界，避免 resolved 记录带出 epoch 0 的
-    /// 伪时间（消费侧展示持续时长会用到）。
-    pub fn drain_resolved_episodes(&mut self) -> Vec<CloseOutput> {
-        if self.plan.resolve.is_none() || self.episodes.is_empty() {
-            return Vec::new();
+    /// 返回值为废弃的 episode 数，供运行时打日志/指标（不是 resolved 条数）。
+    pub fn discard_open_episodes(&mut self) -> usize {
+        let n = self.episodes.len();
+        if n == 0 {
+            return 0;
         }
-        let rule_name = self.rule_name.clone();
-        let close_mode = self.plan.close_mode;
-        let watermark_nanos = self.watermark_nanos;
-        let mut out = Vec::with_capacity(self.episodes.len());
-        for (scope, ep) in self.episodes.drain() {
-            // 共享账本：收尾同样释放 episode 槽位（与 resolved 路径一致）。
-            if let Some(shared) = &self.shared {
+        self.episodes.clear();
+        // 共享账本必须同步释放，否则下游分片会以为槽位仍被占用，后续 episode
+        // 全部被拒（跨分片计数泄漏）。
+        if let Some(shared) = &self.shared {
+            for _ in 0..n {
                 shared.release_episode();
             }
-            out.push(CloseOutput {
-                rule_name: rule_name.clone(),
-                scope_key: InstanceKey::sliding(&scope).scope_key_values(),
-                close_reason: CloseReason::Flush,
-                event_ok: false,
-                close_ok: false,
-                close_mode,
-                event_emitted: false,
-                event_step_data: Vec::new(),
-                close_step_data: Vec::new(),
-                bind_data: Vec::new(),
-                watermark_nanos,
-                machine_id: String::new(),
-                event_first_time_nanos: ep.starts_at,
-                event_last_time_nanos: ep.last_firing_at,
-                evidence_first_time_nanos: ep.starts_at,
-                evidence_last_time_nanos: ep.last_firing_at,
-                window_start_time_nanos: ep.starts_at,
-                window_end_time_nanos: ep.last_firing_at,
-                first_match_time_nanos: None,
-                last_event_nanos: ep.last_firing_at,
-                row_fields: None,
-                row_field_names: None,
-                resolved: Some(EpisodeResolution {
-                    starts_at: ep.starts_at,
-                    ends_at: ep.last_firing_at,
-                }),
-            });
         }
-        out
+        n
     }
 
     /// 窗口关闭时推进 episode 状态；`Some` = 应输出 resolved。

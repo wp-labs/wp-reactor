@@ -10,7 +10,7 @@ use wf_lang::{BaseType, FieldDef, FieldType, WindowSchema, compile_wfl, parse_wf
 
 use crate::alert::{AlertColumnBuilder, AlertStatus, OutputRecord, data_record_to_json_string};
 use crate::match_engine::RuleExecutor;
-use crate::match_engine::cep::{CepStateMachine, Event, Value};
+use crate::match_engine::cep::{CepStateMachine, CloseReason, Event, Value};
 
 const NS: i64 = 1_000_000_000;
 const BUCKET: i64 = 60 * NS;
@@ -160,8 +160,9 @@ fn wfl_resolve_end_to_end_emits_resolved_record() {
 }
 
 #[test]
-fn wfl_resolve_flush_drains_open_episodes() {
-    // 停机/热加载：flush 时对 open episode 输出 resolved（不合成 firing）。
+fn wfl_resolve_flush_discards_open_episodes() {
+    // 停机 / EOS / 热加载：open episode 直接丢弃，**不合成 resolved**。
+    // 这里不再有数据，不等于指标已回落——把“关闭”报成“恢复”是错报（#140 B10）。
     let file = parse_wfl(SRC).expect("parse");
     let plans = compile_wfl(&file, &schemas()).expect("compile");
     let plan = plans.into_iter().next().expect("one rule");
@@ -175,30 +176,59 @@ fn wfl_resolve_flush_drains_open_episodes() {
         let _ = sm.advance_at("e", &host_event(), i);
     }
     let _ = sm.scan_expired_at_skip_non_alerting_unbounded(BUCKET + 1);
-    assert_eq!(sm.episode_count(), 1);
+    assert_eq!(sm.episode_count(), 1, "桶 0 命中后 episode 处于 open");
 
-    let drained = sm.drain_resolved_episodes();
-    assert_eq!(drained.len(), 1, "flush 收尾必须产出 resolved");
-    let res = drained[0].resolved.expect("resolved");
-    assert_eq!(res.starts_at, 0, "starts_at = 首命中桶起点");
-    assert_eq!(res.ends_at, BUCKET, "ends_at = 最后命中桶末端");
+    // 收尾：不产出任何记录，只清表 + 释放账本。
+    assert_eq!(sm.discard_open_episodes(), 1, "丢弃 1 个 open episode");
     assert_eq!(sm.episode_count(), 0, "收尾后 episode 表清空");
+    // 幂等：再收一次无副作用。
+    assert_eq!(sm.discard_open_episodes(), 0);
 
-    // 收尾产出的 origin 是 close:flush（与窗口到期的 close:timeout 区分）。
-    let exec = RuleExecutor::new(plan);
-    let rec = exec
-        .execute_close(&drained[0])
-        .expect("execute_close")
-        .expect("flush resolved 必须产出");
-    assert_eq!(rec.origin.as_str(), "close:flush");
-    // 收尾记录的事件时间回填为 episode 末端（而不是 epoch 0）。
-    assert_eq!(
-        rec.event_time_nanos, BUCKET,
-        "resolved 的 event_time 取最后一次命中桶末端"
+    // 收尾之后仍可从零开新 episode（丢弃不残留状态）。
+    for i in 1..=3 {
+        let _ = sm.advance_at("e", &host_event(), 2 * BUCKET + i);
+    }
+    let _ = sm.scan_expired_at_skip_non_alerting_unbounded(3 * BUCKET + 1);
+    assert_eq!(sm.episode_count(), 1);
+}
+
+#[test]
+fn wfl_resolve_flush_never_resolves_even_with_apparent_drop() {
+    // 边界：flush 只负责收口尾部告警，**不推进生命周期**——因此即使收口的那
+    // 几个桶看起来是回落，也不会输出 resolved。
+    //
+    // 原因：EOS 时最后几个桶是**残缺窗口**（事件只到了一部分）。残缺桶里的
+    // 低计数/低均值分不清“指标真的回落了”还是“数据还没到”，拿它当恢复证据
+    // 就是误报。episode 状态只由**完整到期窗口**（expiry）推进。
+    let file = parse_wfl(SRC).expect("parse");
+    let plans = compile_wfl(&file, &schemas()).expect("compile");
+    let plan = plans.into_iter().next().expect("one rule");
+    let exec = RuleExecutor::new(plan.clone());
+    let mut sm = CepStateMachine::new(
+        plan.name.clone(),
+        plan.match_plan.clone(),
+        Some("event_time".into()),
     );
 
-    // 幂等：再收一次无输出
-    assert!(sm.drain_resolved_episodes().is_empty());
+    // 桶 0 命中；桶 1 回落且正常到期（累计只 1m < after 2m）。
+    for i in 1..=3 {
+        let _ = sm.advance_at("e", &host_event(), i);
+    }
+    let _ = sm.scan_expired_at_skip_non_alerting_unbounded(BUCKET + 1);
+    let _ = sm.advance_at("e", &host_event(), BUCKET + 1);
+    let _ = sm.scan_expired_at_skip_non_alerting_unbounded(2 * BUCKET + 1);
+    assert_eq!(sm.episode_count(), 1, "未满 after，episode 仍 open");
+
+    // 桶 2 回落但**未到期**（没有水位推进，直接 flush 收口）。
+    let _ = sm.advance_at("e", &host_event(), 2 * BUCKET + 1);
+    let outs = sm.close_all(CloseReason::Flush);
+    assert!(
+        resolved_of(&exec, &outs).is_empty(),
+        "flush 不得把残缺尾桶当恢复证据"
+    );
+    assert_eq!(sm.episode_count(), 1, "episode 保留到丢弃时");
+    assert_eq!(sm.discard_open_episodes(), 1);
+    assert_eq!(sm.episode_count(), 0);
 }
 
 // ---------------------------------------------------------------------------
