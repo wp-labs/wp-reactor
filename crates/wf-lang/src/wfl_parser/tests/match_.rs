@@ -570,3 +570,28 @@ rule bad_any {
         "within in `on event any` should be a parse error"
     );
 }
+
+#[test]
+fn parse_and_combined_step_alongside_sequence() {
+    // 分号仍是「时序阶段」，单步内 `&&` 是「且」：两步里第二步是 2 谓词 AND。
+    let input = r#"
+rule r {
+    events { a : win }
+    match<sip:5m> {
+        on event {
+            a | count >= 1;
+            a | count >= 2 && a | count <= 10;
+        }
+    } -> score(60.0)
+    entity(ip, a.sip)
+    yield out (x = a.sip)
+}
+"#;
+    let file = parse_wfl(input).unwrap();
+    let steps = &file.rules[0].match_clause.on_event;
+    assert_eq!(steps.len(), 2, "分号 = 两个时序阶段");
+    assert_eq!(steps[0].combine, StepCombine::Or);
+    assert_eq!(steps[0].branches.len(), 1);
+    assert_eq!(steps[1].combine, StepCombine::And);
+    assert_eq!(steps[1].branches.len(), 2);
+}

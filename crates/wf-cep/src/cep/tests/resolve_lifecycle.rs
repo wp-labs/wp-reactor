@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use wf_lang::ast::{
     CloseMode, CmpOp, Expr, FieldRef, FieldSelector, FiringEmit, MatchMode, Measure, ResolveClock,
-    StepCombine,
+    StepCombine, Transform,
 };
 use wf_lang::plan::{
     AggPlan, BranchPlan, ConvChainPlan, ConvOpPlan, ConvPlan, MatchPlan, ResolvePlan, StepPlan,
@@ -967,4 +967,146 @@ fn interval_recovers_when_either_bound_is_violated() {
     assert_eq!(resolved[0].starts_at, bucket_ts(0, 0));
     assert_eq!(resolved[0].ends_at, bucket_ts(1, 0));
     assert_eq!(sm.episode_count(), 0);
+}
+
+#[test]
+fn interval_and_step_needs_accumulated_avg_inside_band() {
+    // 均值跨事件累积：[75] 低于下界不命中；再注入 95 → 均值 (75+95)/2 = 85 落入
+    // 区间 [80,90) → 同一步的两个谓词同时成立，命中一次。
+    let mut sm = CepStateMachine::new("r".into(), interval_plan(Duration::from_secs(120)), None);
+    assert_eq!(
+        feed_cpu_hits(&mut sm, "10.0.0.1", 0, &[75.0, 95.0]),
+        1,
+        "均值 85 落入区间即命中"
+    );
+}
+
+/// 带 `distinct` 的计数分支（对 cpu 去重后计数）。
+fn cpu_count_distinct_branch(cmp: CmpOp, threshold: f64) -> BranchPlan {
+    BranchPlan {
+        label: None,
+        source: "e".into(),
+        field: Some(FieldSelector::Dot("cpu".into())),
+        guard: None,
+        agg: AggPlan {
+            transforms: vec![Transform::Distinct],
+            measure: Measure::Count,
+            cmp,
+            threshold: Expr::Number(threshold),
+        },
+    }
+}
+
+#[test]
+fn interval_and_step_tolerates_distinct_duplicate() {
+    // 两个分支都带 `distinct`：重复样本被去重过滤时，不能把整个 AND 步误判失败。
+    // 85,85,95 → 去重计数 1,1,2；第 3 个事件使 >=2 与 <=10 同时成立 → 只命中一次。
+    let mut plan = plan_default(Duration::from_secs(120));
+    plan.event_steps = vec![StepPlan {
+        combine: StepCombine::And,
+        branches: vec![
+            cpu_count_distinct_branch(CmpOp::Ge, 2.0),
+            cpu_count_distinct_branch(CmpOp::Le, 10.0),
+        ],
+    }];
+    plan.resolve = None;
+    let mut sm = CepStateMachine::new("r".into(), plan, None);
+    assert_eq!(
+        feed_cpu_hits(&mut sm, "10.0.0.1", 0, &[85.0, 85.0, 95.0]),
+        1,
+        "去重过滤的分支不应让 AND 步失败"
+    );
+}
+
+#[test]
+fn interval_and_step_with_different_sources_accumulates_each() {
+    // 不同 source 的 AND：a 分支累积 a 事件、b 分支累积 b 事件；两边都满足才命中。
+    // （验证非喂入分支用**已有累积状态**判定，而不是本事件未喂就算失败。）
+    use wf_lang::ast::FieldSelector;
+    let a = BranchPlan {
+        label: None,
+        source: "a".into(),
+        field: Some(FieldSelector::Dot("cpu".into())),
+        guard: None,
+        agg: AggPlan {
+            transforms: vec![],
+            measure: Measure::Count,
+            cmp: CmpOp::Ge,
+            threshold: Expr::Number(2.0),
+        },
+    };
+    let b = BranchPlan {
+        label: None,
+        source: "b".into(),
+        field: Some(FieldSelector::Dot("cpu".into())),
+        guard: None,
+        agg: AggPlan {
+            transforms: vec![],
+            measure: Measure::Count,
+            cmp: CmpOp::Ge,
+            threshold: Expr::Number(1.0),
+        },
+    };
+    let mut plan = plan_default(Duration::from_secs(120));
+    plan.event_steps = vec![StepPlan {
+        combine: StepCombine::And,
+        branches: vec![a, b],
+    }];
+    plan.resolve = None;
+    let mut sm = CepStateMachine::new("r".into(), plan, None);
+
+    // 先喂两条 a 事件（b 尚未满足）→ 不命中。
+    assert_eq!(
+        sm.advance_at("a", &ev_cpu("10.0.0.1", 85.0), bucket_ts(0, 1)),
+        StepResult::Accumulate,
+        "a 只到 1 条，不命中"
+    );
+    assert_eq!(
+        sm.advance_at("a", &ev_cpu("10.0.0.1", 85.0), bucket_ts(0, 2)),
+        StepResult::Accumulate,
+        "a 满足但 b 未满足 → 不命中"
+    );
+    // 再喂一条 b 事件 → 两边都满足 → 命中（a 分支用已有累积状态判定）。
+    assert!(
+        matches!(
+            sm.advance_at("b", &ev_cpu("10.0.0.1", 85.0), bucket_ts(0, 3)),
+            StepResult::Matched(_)
+        ),
+        "b 达到阈值后 AND 步命中"
+    );
+}
+
+#[test]
+fn resolve_and_step_requires_all_predicates_to_hold() {
+    // 恢复条件本身写成 AND（`avg >= 90 && avg < 200`）：两个谓词同时成立才恢复。
+    // 覆盖 `evaluate_close_step` 的 And 正向路径。
+    let mut plan = interval_plan(Duration::from_secs(120));
+    plan.resolve = Some(ResolvePlan {
+        after: Duration::from_secs(120),
+        hysteresis_percent: None,
+        steps: vec![StepPlan {
+            combine: StepCombine::And,
+            branches: vec![cpu_branch(CmpOp::Ge, 90.0), cpu_branch(CmpOp::Lt, 200.0)],
+        }],
+        emit: FiringEmit::Once,
+        clock: Default::default(),
+    });
+    let mut sm = CepStateMachine::new("r".into(), plan, None);
+
+    // 桶 0：cpu=85（区间内）→ 命中。
+    assert_eq!(feed_cpu_hits(&mut sm, "10.0.0.1", 0, &[85.0]), 1);
+    let _ = close_bucket(&mut sm, 0);
+
+    // 桶 1：cpu=95，恢复两谓词均成立（>=90 且 <200），after 未满。
+    assert_eq!(feed_cpu_hits(&mut sm, "10.0.0.1", 1, &[95.0]), 0);
+    let outs = close_bucket(&mut sm, 1);
+    assert!(outs.iter().all(|o| o.resolved.is_none()));
+
+    // 桶 2：cpu=95 → 满 after → resolved。
+    assert_eq!(feed_cpu_hits(&mut sm, "10.0.0.1", 2, &[95.0]), 0);
+    let resolved: Vec<_> = close_bucket(&mut sm, 2)
+        .into_iter()
+        .filter_map(|o| o.resolved)
+        .collect();
+    assert_eq!(resolved.len(), 1, "AND 恢复条件两谓词同时成立才恢复");
 }

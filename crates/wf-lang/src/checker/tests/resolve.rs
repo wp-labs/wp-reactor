@@ -468,6 +468,44 @@ rule band_level {
 }
 
 #[test]
+fn resolve_warns_when_multibranch_combine_not_complemented() {
+    // 触发是 `&&`、恢复也写 `&&`（没取补）→ 提醒：恢复应是触发的补（`||`）。
+    let input = r#"
+rule band_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | avg >= 8 && e.count | avg < 10; }
+        resolve after 2m { e.count | avg < 8 && e.count | avg >= 10; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_warning(input, &schemas(), "complement");
+}
+
+#[test]
+fn resolve_complemented_multibranch_combine_has_no_warning() {
+    // 正确取补（`&&` → `||`）不应产生该警告。
+    let input = r#"
+rule band_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | avg >= 8 && e.count | avg < 10; }
+        resolve after 2m { e.count | avg < 8 || e.count | avg >= 10; }
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    let ws = warnings(input);
+    assert!(
+        !ws.iter().any(|w| w.contains("complement")),
+        "正确取补不应报警告: {ws:?}"
+    );
+}
+
+#[test]
 fn resolve_warns_when_after_shorter_than_window() {
     let input = r#"
 rule cpu_level {

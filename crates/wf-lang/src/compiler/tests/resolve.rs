@@ -210,3 +210,36 @@ rule band_level {
     assert_eq!(r.steps[0].branches.len(), 2);
     assert_eq!(plans[0].match_plan.event_steps[0].combine, StepCombine::And);
 }
+
+#[test]
+fn hysteresis_or_branches_expand_to_and_complement() {
+    // `avg > 8 || avg < 3` + hysteresis 10% → `avg <= 7.2 && avg >= 3.3`
+    // （`||` 的补是 `&&`，逐分支翻转比较符 / 缩放阈值）。
+    let src = r#"
+rule either_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | avg > 8 || e.count | avg < 3; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    let plans = compile_with(src, &[auth_events_window(), output_window()]);
+    let r = plans[0].match_plan.resolve.as_ref().expect("resolve plan");
+    assert_eq!(r.steps.len(), 1);
+    let step = &r.steps[0];
+    assert_eq!(step.combine, StepCombine::And, "`||` 的补是 `&&`");
+    assert_eq!(step.branches.len(), 2);
+    assert_eq!(step.branches[0].agg.cmp, CmpOp::Le);
+    match &step.branches[0].agg.threshold {
+        Expr::Number(v) => assert!((v - 7.2).abs() < 1e-9, "expected 7.2, got {v}"),
+        other => panic!("expected numeric threshold, got {other:?}"),
+    }
+    assert_eq!(step.branches[1].agg.cmp, CmpOp::Ge);
+    match &step.branches[1].agg.threshold {
+        Expr::Number(v) => assert!((v - 3.3).abs() < 1e-9, "expected 3.3, got {v}"),
+        other => panic!("expected numeric threshold, got {other:?}"),
+    }
+}

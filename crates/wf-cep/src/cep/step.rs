@@ -144,9 +144,12 @@ pub(super) fn evaluate_step_with_progress<E: FieldSource>(
 /// `&&` 步骤：所有分支同时满足才算满足。
 ///
 /// 与 `||` 不同，这里**必须**把每个匹配当前 alias 的分支都累积再判定（不能
-/// 首个满足就返回，否则后续分支漏掉本事件）；不匹配别名/被 guard 挡掉/被
-/// distinct 去重/本次未达阈值的分支都使整个 step 不满足。返回首个满足分支的
-/// (索引, 度量)，供 `StepData`/yield 使用（区间场景各分支度量相同）。
+/// 首个满足就返回，否则后续分支漏掉本事件）。
+///
+/// 每个分支的满足判定始终基于**它自己的累积状态**：当前事件不喂这个分支（别名
+/// 不匹配 / guard 为假 / `distinct` 去重）时，仍用已累积状态判定（语义是「窗口
+/// 内所有谓词同时成立」，而不是「本事件同时喂满所有分支」）。返回首个满足分支
+/// 的 (索引, 度量)，供 `StepData`/yield 使用（区间场景各分支度量相同）。
 fn evaluate_and_step<E: FieldSource>(
     input: StepEvaluationInput<'_, E>,
     step_plan: &StepPlan,
@@ -159,52 +162,40 @@ fn evaluate_and_step<E: FieldSource>(
     let mut all_satisfied = true;
 
     for (branch_idx, branch) in step_plan.branches.iter().enumerate() {
-        // 本事件不喂这个分支：用已累积状态判定（不重算 guard）。
-        if branch.source != input.alias {
-            let bs = &step_state.branch_states[branch_idx];
-            if check_threshold(&branch.agg, bs) {
-                if first_satisfied.is_none() {
-                    first_satisfied = Some((branch_idx, compute_measure(&branch.agg.measure, bs)));
-                }
-            } else {
-                all_satisfied = false;
-            }
-            continue;
-        }
-
-        // Guard check
-        if let Some(guard) = &branch.guard {
-            let guard_ok = match input
-                .masks
-                .and_then(|m| m.event_value(input.step_index, branch_idx, input.row))
-            {
-                Some(ok) => ok,
-                None => matches!(
-                    eval_expr_ext(guard, input.event, input.windows, baselines),
-                    Some(Value::Bool(true))
-                ),
+        // 先尝试把本事件喂给这个分支（别名匹配 + guard 通过 + 未被 distinct 去重）。
+        if branch.source == input.alias {
+            let guard_ok = match &branch.guard {
+                None => true,
+                Some(guard) => match input
+                    .masks
+                    .and_then(|m| m.event_value(input.step_index, branch_idx, input.row))
+                {
+                    Some(ok) => ok,
+                    None => matches!(
+                        eval_expr_ext(guard, input.event, input.windows, baselines),
+                        Some(Value::Bool(true))
+                    ),
+                },
             };
-            if !guard_ok {
-                all_satisfied = false;
-                continue;
+            if guard_ok {
+                let field_value = extract_branch_field(input.event, &branch.field);
+                let bs = &mut step_state.branch_states[branch_idx];
+                if apply_transforms(&branch.agg.transforms, &field_value, bs) {
+                    threshold_checked_branches += 1;
+                    record_evidence_time(bs, input.event_time_nanos);
+                    update_measure(&branch.agg.measure, &field_value, bs);
+                    if input.collect_step_values
+                        && let Some(val) = &field_value
+                    {
+                        bs.push_collected(val.clone());
+                    }
+                }
+                // distinct 去重时本事件不累加，但下面的累积状态判定仍然适用。
             }
         }
 
-        let field_value = extract_branch_field(input.event, &branch.field);
-        let bs = &mut step_state.branch_states[branch_idx];
-        if !apply_transforms(&branch.agg.transforms, &field_value, bs) {
-            all_satisfied = false;
-            continue;
-        }
-        threshold_checked_branches += 1;
-        record_evidence_time(bs, input.event_time_nanos);
-        update_measure(&branch.agg.measure, &field_value, bs);
-        if input.collect_step_values
-            && let Some(val) = &field_value
-        {
-            bs.push_collected(val.clone());
-        }
-
+        // 无论本事件是否喂到，都用累积状态判定（未喂时就是上一次的累积值）。
+        let bs = &step_state.branch_states[branch_idx];
         let satisfied = check_threshold(&branch.agg, bs);
         let measure_val = if input.progress.is_some() || satisfied {
             compute_measure(&branch.agg.measure, bs)

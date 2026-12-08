@@ -4,6 +4,19 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.11.1] — 2026-12-08
+
+### Fixed
+
+- **`&&` step 的“未喂入分支”不应判失败**：`on event { a && b }` 求值时，若某个事件不喂某分支（别名不匹配 / `&&` guard 为假 / `distinct` 去重），现在用该分支**已有的累积状态**判定，而不是直接把整个 step 判为不满足。修掉了“重复样本让区间告警误判不命中”“不同 source 的 AND 分支互相干扰”两个问题。
+- **explain 把 `&&` step 渲染成 `||`**：现已按 `combine` 输出 `&&` / `||`。
+- **防御：close/resolve 求值读取缺失的分支状态不再 panic**（checker 已镜像分支数，此处仅对异常/外部构造的 plan 兜底）。
+
+### Added
+
+- **checker 警告：多分支显式 `resolve` 与触发用了相同的 `&&`/`||` 组合**。恢复条件是触发的补（`&&` 的补是 `||`），同组合很可能是忘了取补，给一条非阻塞 warning。
+- 补充测试：区间均值跨事件累积命中、`distinct` 去重不打断 AND、不同 source 的 AND 分支各自累积、AND 恢复条件正向路径、`||` 触发 + `hysteresis` 展开为 `&&` 补步、explain 的 `&&` 渲染、引擎层区间迟滞死区/恢复 e2e。
+
 ## [2.11.0] — 2026-12-08
 
 ### Added

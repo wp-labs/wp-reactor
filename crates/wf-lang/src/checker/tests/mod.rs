@@ -161,3 +161,19 @@ pub(super) fn assert_has_error(input: &str, schemas: &[WindowSchema], substring:
         errs
     );
 }
+
+/// Helper: assert that at least one warning message contains the given substring.
+pub(super) fn assert_has_warning(input: &str, schemas: &[WindowSchema], substring: &str) {
+    let file = parse_wfl(input).expect("parse should succeed");
+    let warnings: Vec<String> = check_wfl(&file, schemas)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        warnings.iter().any(|w| w.contains(substring)),
+        "expected a warning containing {:?}, got: {:?}",
+        substring,
+        warnings
+    );
+}

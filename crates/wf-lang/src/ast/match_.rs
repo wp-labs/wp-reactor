@@ -183,7 +183,6 @@ pub struct MatchStep {
 /// - `Or`（默认）：`a | count >= 1 || b | count >= 1` —— 任一分支满足即满足；
 /// - `And`：`m.cpu | avg >= 80 && m.cpu | avg < 90` —— **所有**分支同时满足
 ///   （区间/多谓词条件）。
-#[non_exhaustive]
 #[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[jumo(kind = "state", domain = "Lang", module = "Lang.LangMatch")]
 pub enum StepCombine {

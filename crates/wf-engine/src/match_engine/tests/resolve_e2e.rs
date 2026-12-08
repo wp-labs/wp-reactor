@@ -112,6 +112,23 @@ rule cpu_band {
 }
 "#;
 
+// 区间 + 引擎机械展开迟滞：恢复 = `avg < 80*0.9 || avg >= 90*1.1` = `avg < 72 || avg >= 99`。
+const SRC_INTERVAL_HYST: &str = r#"
+rule cpu_band_hyst {
+    events { e : metrics }
+    match<host:1m:fixed> {
+        on event { e.cpu | avg >= 80 && e.cpu | avg < 90; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(host, e.host)
+    yield alerts (
+        host    = e.host,
+        status  = @__wfu_status,
+        episode = @__wfu_episode_id,
+    )
+}
+"#;
+
 fn host_event() -> Event {
     Event {
         fields: [("host", Value::Str("h1".into()))]
@@ -331,6 +348,47 @@ fn firing_ctx(
         }
     }
     panic!("bucket {bucket} cpu={cpu} 未命中");
+}
+
+#[test]
+fn wfl_interval_hysteresis_deadband_then_resolve() {
+    // `hysteresis 10%` 把区间的恢复扩张成 `avg < 72 || avg >= 99`：
+    // 75 落在迟滞死区（不命中也不恢复），100 越过上界后才恢复。
+    let file = parse_wfl(SRC_INTERVAL_HYST).expect("parse");
+    let plans = compile_wfl(&file, &schemas()).expect("compile");
+    let plan = plans.into_iter().next().expect("one rule");
+    let exec = RuleExecutor::new(plan.clone());
+    let mut sm = CepStateMachine::new(
+        plan.name.clone(),
+        plan.match_plan.clone(),
+        Some("event_time".into()),
+    );
+
+    // 桶 0：cpu=85（区间内）→ 命中。
+    let firing = exec
+        .execute_match(&firing_ctx(&mut sm, 0, 85.0))
+        .expect("firing");
+    let firing_id = firing.lifecycle.episode_id.clone().expect("id");
+    let _ = close_bucket(&mut sm, 0);
+
+    // 桶 1：cpu=75 落在迟滞死区 [72, 99) → 不命中也不恢复。
+    let _ = sm.advance_at("e", &host_event_cpu(75.0), BUCKET + 1);
+    let outs = close_bucket(&mut sm, 1);
+    assert!(
+        outs.iter().all(|o| o.resolved.is_none()),
+        "迟滞死区不应恢复"
+    );
+    assert_eq!(sm.episode_count(), 1, "episode 保持打开");
+
+    // 桶 2：cpu=100 >= 99 → 越过迟滞上界，满 after 后恢复。
+    let _ = sm.advance_at("e", &host_event_cpu(100.0), 2 * BUCKET + 1);
+    let resolved = resolved_of(&exec, &close_bucket(&mut sm, 2));
+    assert_eq!(resolved.len(), 1, "越过迟滞上界后恢复");
+    assert_eq!(
+        resolved[0].lifecycle.episode_id.as_deref(),
+        Some(&*firing_id),
+        "resolved 与 firing 共用 episode id"
+    );
 }
 
 #[test]

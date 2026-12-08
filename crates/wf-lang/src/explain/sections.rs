@@ -1,4 +1,4 @@
-use crate::ast::{Expr, FieldRef};
+use crate::ast::{Expr, FieldRef, StepCombine};
 use crate::plan::{
     AggPlan, BindPlan, BranchPlan, ConvOpPlan, ConvPlan, JoinPlan, LimitsPlan, MatchPlan,
     SeqStepPlan, StepPlan, WindowSpec, YieldPlan,
@@ -76,11 +76,15 @@ pub(super) fn explain_match(mp: &MatchPlan) -> MatchExpl {
 }
 
 fn format_step(step: &StepPlan) -> String {
+    let sep = match step.combine {
+        StepCombine::And => " && ",
+        StepCombine::Or => " || ",
+    };
     step.branches
         .iter()
         .map(format_branch)
         .collect::<Vec<_>>()
-        .join(" || ")
+        .join(sep)
 }
 
 fn format_seq_step(step: &SeqStepPlan) -> String {

@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use crate::ast::{CmpOp, Expr, MatchClause, ResolveClock, WindowMode};
+use crate::ast::{CmpOp, Expr, MatchClause, ResolveClock, StepCombine, WindowMode};
 use crate::checker::scope::Scope;
 use crate::checker::{CheckError, Severity};
 
@@ -264,6 +264,24 @@ fn check_mirrors_event_steps(
                     ),
                 );
             }
+        }
+        // 多分支时提醒：恢复条件是触发的**补**（`&&` 的补是 `||`）。若两边组合
+        // 方式相同，很可能忘了取补，恢复判定会变成“与触发同真”而不是“触发不成立”。
+        if estep.branches.len() > 1 && rstep.combine == estep.combine {
+            warning(
+                errors,
+                rule_name,
+                format!(
+                    "`resolve` step {} uses the same `{}` combination as the `on event` step; \
+                     the recovery condition is the complement (the complement of `&&` is `||`) — \
+                     double-check that this is intended",
+                    step_idx + 1,
+                    match estep.combine {
+                        StepCombine::And => "&&",
+                        StepCombine::Or => "||",
+                    }
+                ),
+            );
         }
     }
 }

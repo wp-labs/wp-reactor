@@ -704,3 +704,28 @@ rule literal_threshold {
     yield security_alerts (sip = e.sip, fail_count = 1, message = "x")
 }
 "#;
+
+#[test]
+fn explain_renders_and_combined_step() {
+    // `&&`（区间/多谓词）在 explain 里必须渲染成 ` && `，不能一律按 ` || ` 拼接。
+    let input = r#"
+rule band_count {
+    events { e : auth_events }
+    match<sip:5m> {
+        on event { e | count >= 3 && e | count <= 10; }
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield security_alerts (sip = e.sip, fail_count = 1, message = "x")
+}
+"#;
+    let schemas = &[auth_events_window(), security_alerts_window()];
+    let file = parse_wfl(input).unwrap();
+    let plans = compile_wfl(&file, schemas).unwrap();
+    let explanations = explain_rules(&plans, schemas);
+    let step = &explanations[0].match_expl.event_steps[0];
+    assert!(step.contains(" && "), "expected ` && ` join, got {step:?}");
+    assert!(
+        !step.contains(" || "),
+        "must not render ` || ` for And step: {step:?}"
+    );
+}

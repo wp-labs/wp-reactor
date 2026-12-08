@@ -196,8 +196,15 @@ fn evaluate_close_step(
             continue;
         }
 
-        // Check accumulated threshold (no new accumulation)
-        let bs = &step_state.branch_states[branch_idx];
+        // Check accumulated threshold (no new accumulation). resolve 步骤在
+        // checker 下与事件步按位置镜像，但这里仍用 `get` 防御异常/外部构造的
+        // plan（缺 state 视为未满足，绝不 panic）。
+        let Some(bs) = step_state.branch_states.get(branch_idx) else {
+            if and_mode {
+                return None;
+            }
+            continue;
+        };
         if check_threshold(&branch.agg, bs) {
             if first_satisfied.is_none() {
                 first_satisfied = Some((branch_idx, compute_measure(&branch.agg.measure, bs)));
