@@ -130,6 +130,8 @@ daemon+replay 下验证，batch 路径没有覆盖。
 - `rounds` = 中间窗链路的**最长跳数 + 1**（`spawn.rs::intermediate_chain_rounds`，按
   `rule.yield_target → 消费该窗口的规则` 建边做最长路径；有回环时防御性截断）；
 - 参与者 = 所有 rule task + stats task；spawn 前 `add()` 登记、全部 spawn 完 `seal()`，
+  **conv stage 任务（sharded conv 的聚合片）不在参与者内**——它是 raw close 的汇聚端、
+  输出直接进 sink 或中间窗，batch 下的极端尾部延迟不在本屏障覆盖范围内（已知限制）。
   提前退出（通道关闭/异常）的任务 `leave()` 撤销名额，会合带 10s 兜底超时；
 - pull 任务用 `cancel_drain(&mut None, ..)`（每轮 `drain_round` = pull + flush_pipes），
   push 任务与 stats 任务用 `cancel_drain(&mut Some(rx), ..)`（每轮 `drain_push_channel`）；
