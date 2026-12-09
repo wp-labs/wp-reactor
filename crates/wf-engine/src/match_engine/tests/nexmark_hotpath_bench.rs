@@ -1196,6 +1196,7 @@ fn simple_matched(rule: &str, scope_key: Vec<Value>, event: &Event, ts: i64) -> 
         trigger_event: Some(TriggerEvent::from_event(Arc::new(event.clone()))),
         severity: None,
         prev_severity: None,
+        escalated: false,
     }
 }
 

@@ -701,6 +701,7 @@ fn execute_match_with_joins_asof_scaling() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     for fast in [true, false] {

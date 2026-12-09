@@ -57,6 +57,7 @@ fn join_snapshot_enriches_context() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec
@@ -124,6 +125,7 @@ fn join_entity_from_joined_field() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec
@@ -191,6 +193,7 @@ fn join_no_match_falls_through() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     // No join match — entity falls back to "sip" from keys
@@ -258,6 +261,7 @@ fn join_anti_excludes_matching_ip() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     // Anti join matched whitelist entry — event should be silently dropped
@@ -321,6 +325,7 @@ fn join_anti_allows_non_matching_ip() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     // Anti join found no match — event should proceed normally
@@ -473,6 +478,7 @@ fn join_asof_picks_latest_before_event_time() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec
@@ -555,6 +561,7 @@ fn join_asof_within_filters_old_rows() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec
@@ -616,6 +623,7 @@ fn join_asof_no_timestamp_support_skips() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     // Join produces no match, but alert still works with score=42

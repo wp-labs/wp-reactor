@@ -625,8 +625,8 @@ impl RuleExecutor {
         let lifecycle = match matched.episode_start_time_nanos {
             Some(start) => {
                 let severity = matched.severity.as_ref().map(|sev| {
-                    // 携带旧档 = 本次是在同一 episode 上的升级。
-                    let event = if matched.prev_severity.is_some() {
+                    // 显式升级标记：fire 行当时没有档位、之后首次进入档位也算升级。
+                    let event = if matched.escalated {
                         AlertEvent::Escalate
                     } else {
                         AlertEvent::Fire

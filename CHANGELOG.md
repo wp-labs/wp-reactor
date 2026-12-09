@@ -4,6 +4,23 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.13.1] — 2026-12-09
+
+### Fixed
+
+- **分档忽略无数据分支**：`severity` 引用的分支本次没有被喂入时（多分支 `||`），不再用
+  `Min/Max` 的 ±INF 哨兵或 `Avg/Count` 的 0 产出假档位；无数据一律跳过。
+- **fire 行没有档位时，首次进入档位也发升级**：触发线低于最低档阈值时，首条 firing
+  不带 `severity`；之后首次满足某档，现在会（在 `emit once` 下也）产出一条 `escalate`
+  （旧档缺失，不带 `__wfu_prev_severity`）。升级判定改用显式的 `escalated` 标记，
+  不再依赖“是否有旧档”。
+
+### Tests
+
+- 补充分档用例：忽略无数据分支、声明顺序不影响取最高全局级别、无档位 fire 后的首次
+  升级、解析 `==`/`!=` 与缺 `when` 报错。
+- 文档：`wfl-design.md` §12.13 补 RL12–RL15（分档语法/词表/只升不降/事件路径限制）。
+
 ## [2.13.0] — 2026-12-09
 
 ### Added

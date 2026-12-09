@@ -273,7 +273,17 @@ pub(super) fn severity_from_states(
         let Some(branch_state) = step_state.branch_states.get(tier.branch_index) else {
             continue;
         };
-        let value = step::compute_measure(&tier.measure, branch_state);
+        // 无数据的分支不能参与分档（Min/Max 的初始哨兵是 ±INF，Avg/Count 是 0，
+        // 直接比较会产出假档位）。标签正常情况下就在触发分支上，这里只是防御
+        // 多分支 `||` 规则里“标签分支本次没被喂”的情况。
+        let value = match tier.measure {
+            wf_lang::ast::Measure::Count if branch_state.count == 0 => continue,
+            wf_lang::ast::Measure::Avg if branch_state.avg_count == 0 => continue,
+            wf_lang::ast::Measure::Min if !branch_state.min.is_finite() => continue,
+            wf_lang::ast::Measure::Max if !branch_state.max.is_finite() => continue,
+            wf_lang::ast::Measure::Sum if branch_state.event_first_time_nanos.is_none() => continue,
+            _ => step::compute_measure(&tier.measure, branch_state),
+        };
         if numeric_cmp(tier.cmp, value, tier.threshold)
             && best
                 .as_ref()

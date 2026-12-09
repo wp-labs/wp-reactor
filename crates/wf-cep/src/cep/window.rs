@@ -105,6 +105,8 @@ enum EvictOutcome {
 struct FireInfo {
     severity: Option<super::SeverityReading>,
     prev_severity: Option<super::SeverityReading>,
+    /// 是否为升级事件（即使 `prev_severity` 缺失，如 fire 行本来没有档位）。
+    escalated: bool,
 }
 
 struct AdvanceView<'a> {
@@ -197,23 +199,38 @@ impl AdvanceView<'_> {
             return Some(FireInfo {
                 severity: current_severity,
                 prev_severity: None,
+                escalated: false,
             });
         }
         // 已存在 episode：比较档位（只升不降）。刷新出更高档 → 强制发射一次升级。
+        //
+        // `prev == None` 且 `firing_emitted` 已置位的含义：fire 行当时没有任何档位
+        // 满足（所以没带 severity），现在首次进入档位——同样是一次升级（旧档缺失）。
         let prev = self.episodes.get(scope).and_then(|ep| ep.severity.clone());
         if let Some(cur) = current_severity.as_ref()
             && prev.as_ref().is_none_or(|p| cur.level > p.level)
         {
+            let already_fired = self
+                .episodes
+                .get(scope)
+                .map(|ep| ep.firing_emitted)
+                .unwrap_or(false);
             if let Some(ep) = self.episodes.get_mut(scope) {
                 ep.severity = Some(cur.clone());
             }
-            if prev.is_some() {
+            if prev.is_some() || already_fired {
                 return Some(FireInfo {
                     severity: current_severity,
                     prev_severity: prev,
+                    escalated: true,
                 });
             }
         }
+        let latching_emit = |severity: Option<super::SeverityReading>| FireInfo {
+            severity,
+            prev_severity: None,
+            escalated: false,
+        };
         if resolve.emit == FiringEmit::Every {
             // 逐窗心跳也报 episode 的**最高档**（只升不降），避免消费侧看到伪降级。
             let latched = self
@@ -221,10 +238,7 @@ impl AdvanceView<'_> {
                 .get(scope)
                 .and_then(|ep| ep.severity.clone())
                 .or(current_severity);
-            return Some(FireInfo {
-                severity: latched,
-                prev_severity: None,
-            });
+            return Some(latching_emit(latched));
         }
         let allow = self
             .episodes
@@ -236,10 +250,7 @@ impl AdvanceView<'_> {
             .get(scope)
             .and_then(|ep| ep.severity.clone())
             .or(current_severity);
-        allow.then_some(FireInfo {
-            severity: latched,
-            prev_severity: None,
-        })
+        allow.then_some(latching_emit(latched))
     }
 
     /// 确认本次命中真的产出了 firing（被限速/上限抑制的不占用 `emit once` 额度）。
@@ -263,6 +274,7 @@ impl AdvanceView<'_> {
         trigger: Option<&TriggerEvent>,
         severity: Option<super::SeverityReading>,
         prev_severity: Option<super::SeverityReading>,
+        escalated: bool,
     ) -> MatchedContext {
         let plan = self.plan;
         let (evidence_first, evidence_last) =
@@ -293,6 +305,7 @@ impl AdvanceView<'_> {
                 .and_then(|_| self.episodes.get(skey).map(|ep| ep.starts_at)),
             severity,
             prev_severity,
+            escalated,
             // trigger_event 只在 score/entity/yield + join 左字段 + where
             // 引用非 key 字段时需要（编译器 compute_trigger_event_needed）。
             // 不需要时跳过 per-fire `event.to_event()` 全量 clone——
@@ -403,7 +416,8 @@ fn advance_any_mode<E: FieldSource>(
                 }
             }
         }
-        let ctx = view.matched_context(instance, skey, now_nanos, event, trigger, None, None);
+        let ctx =
+            view.matched_context(instance, skey, now_nanos, event, trigger, None, None, false);
         if plan.accu {
             // `on event<accu>` — keep accumulating across fires.
             instance.rearm(plan);
@@ -641,6 +655,7 @@ fn emit_phase<E: FieldSource>(
             trigger,
             fire.severity,
             fire.prev_severity,
+            fire.escalated,
         );
         if plan.accu {
             // `on event<accu>` — keep accumulating across fires.
@@ -667,7 +682,8 @@ fn emit_phase<E: FieldSource>(
             }
         }
         instance.event_emitted = true;
-        let ctx = view.matched_context(instance, skey, now_nanos, event, trigger, None, None);
+        let ctx =
+            view.matched_context(instance, skey, now_nanos, event, trigger, None, None, false);
         StepResult::Matched(ctx)
     } else {
         // AND mode: mark event_ok, keep accumulating

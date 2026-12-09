@@ -196,6 +196,11 @@ pub struct MatchedContext {
     /// 本次命中触发了**升级**（同一条 episode 上档位提高）时的旧档位。
     /// `Some` → 发射侧写 `__wfu_alert_event = "escalate"` 与 `__wfu_prev_severity`。
     pub prev_severity: Option<SeverityReading>,
+    /// 本次命中是否是升级事件。
+    ///
+    /// 不能仅用 `prev_severity.is_some()` 推断：首次命中时若没有任何档位满足，
+    /// fire 行不带 severity，之后首次进入档位也算一次“升级”（旧档缺失）。
+    pub escalated: bool,
     pub machine_id: String,
     /// The row that triggered this match (on-event fire). Owned trigger row
     /// (M3 §11.6): deferred-match fires carry a projected columnar snapshot

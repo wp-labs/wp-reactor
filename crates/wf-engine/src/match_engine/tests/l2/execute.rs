@@ -63,6 +63,7 @@ fn execute_match_without_joins_still_works() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     // Old API still works

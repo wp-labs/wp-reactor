@@ -155,6 +155,7 @@ fn execute_match_no_keys() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec.execute_match(&matched).unwrap();
@@ -208,6 +209,7 @@ fn execute_match_composite_keys() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec.execute_match(&matched).unwrap();

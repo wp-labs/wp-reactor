@@ -73,6 +73,7 @@ fn matched_with_values(values: Vec<Value>) -> MatchedContext {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     }
 }
 

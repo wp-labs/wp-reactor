@@ -128,6 +128,7 @@ fn summary_format() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec.execute_match(&matched).unwrap();
@@ -188,6 +189,7 @@ fn numeric_key_preserves_type_in_eval_context() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec.execute_match(&matched).unwrap();
@@ -242,6 +244,7 @@ fn label_cannot_overwrite_key_in_eval_context() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec.execute_match(&matched).unwrap();
@@ -293,6 +296,7 @@ fn wfx_id_hex_format() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec.execute_match(&matched).unwrap();

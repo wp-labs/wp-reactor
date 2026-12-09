@@ -202,6 +202,10 @@ fn wfl_resolve_end_to_end_emits_resolved_record() {
         "episode 起始时间必须随 resolved 输出: {json}"
     );
     assert!(
+        !json.contains("__wfu_severity"),
+        "未配置 severity 的规则不得输出分档字段: {json}"
+    );
+    assert!(
         json.contains("\"__wfu_episode_end_time\""),
         "episode 结束时间必须随 resolved 输出: {json}"
     );
@@ -490,6 +494,7 @@ fn non_lifecycle_record_keeps_legacy_shape() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
     let rec = exec.execute_match(&ctx).expect("record");
     assert!(!rec.lifecycle.has_episode());

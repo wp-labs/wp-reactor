@@ -708,6 +708,7 @@ fn execute_match_yield_can_use_bind_alias_aggregates() {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     };
 
     let alert = exec.execute_match(&matched).unwrap();

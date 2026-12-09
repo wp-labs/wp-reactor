@@ -1272,3 +1272,102 @@ fn severity_emit_every_reports_latched_level() {
     );
     assert!(c.prev_severity.is_none());
 }
+
+// ---------------------------------------------------------------------------
+// 值分档 review 补充：无数据分支 / 声明顺序无关 / 无档位 fire 后首次进入档位
+// ---------------------------------------------------------------------------
+
+fn tier(name: &str, level: u8, cmp: CmpOp, threshold: f64) -> wf_lang::plan::SeverityPlan {
+    wf_lang::plan::SeverityPlan {
+        name: name.into(),
+        level,
+        label: "cpu".into(),
+        step_index: 0,
+        branch_index: 0,
+        measure: Measure::Avg,
+        cmp,
+        threshold,
+    }
+}
+
+#[test]
+fn severity_ignores_labels_without_data() {
+    // 标签分支从未被喂入：Min 的哨兵是 +INF、Max 是 -INF，不能产出假档位。
+    let states = vec![crate::cep::StepState::new(1)];
+    let min_tier = wf_lang::plan::SeverityPlan {
+        measure: Measure::Min,
+        cmp: CmpOp::Ge,
+        threshold: 0.0,
+        ..tier("critical", 2, CmpOp::Ge, 0.0)
+    };
+    assert!(
+        crate::cep::severity_from_states(std::slice::from_ref(&min_tier), &states).is_none(),
+        "Min 无数据（+INF）不能命中 >= 0"
+    );
+    let max_tier = wf_lang::plan::SeverityPlan {
+        measure: Measure::Max,
+        cmp: CmpOp::Le,
+        threshold: 0.0,
+        ..tier("critical", 2, CmpOp::Le, 0.0)
+    };
+    assert!(
+        crate::cep::severity_from_states(&[max_tier], &states).is_none(),
+        "Max 无数据（-INF）不能命中 <= 0"
+    );
+    // 有档位但没有任何一步 / 分支索引越界 → 不 panic、不产档。
+    assert!(crate::cep::severity_from_states(&[tier("info", 0, CmpOp::Ge, 0.0)], &[]).is_none());
+}
+
+#[test]
+fn severity_picks_highest_global_level_not_declaration_order() {
+    // 故意把 critical 写在前面：级别由词表决定，取最高满足项（critical）。
+    let mut p = severity_plan(Duration::from_secs(120));
+    p.resolve.as_mut().unwrap().severities = vec![
+        tier("critical", 2, CmpOp::Ge, 90.0),
+        tier("warning", 1, CmpOp::Ge, 80.0),
+    ];
+    let mut sm = CepStateMachine::new("r".into(), p, None);
+    let hit = first_matched(&mut sm, "10.0.0.1", 0, 92.0).expect("fire");
+    assert_eq!(
+        hit.severity.as_ref().map(|s| (s.name.as_str(), s.level)),
+        Some(("critical", 2)),
+        "声明顺序不影响级别选择"
+    );
+}
+
+#[test]
+fn severity_escalates_when_fire_had_no_tier() {
+    // 触发线 80，档位从 90 起：fire 时 85 没有任何档位（severity=None）。
+    // 之后 92 首次进入 warning，即使 emit once 也必须发一条升级（旧档缺失）。
+    let mut p = severity_plan(Duration::from_secs(120));
+    p.resolve.as_mut().unwrap().severities = vec![
+        tier("warning", 1, CmpOp::Ge, 90.0),
+        tier("critical", 2, CmpOp::Ge, 95.0),
+    ];
+    let mut sm = CepStateMachine::new("r".into(), p, None);
+
+    let first = first_matched(&mut sm, "10.0.0.1", 0, 85.0).expect("fire");
+    assert!(first.severity.is_none(), "85 未进入任何档位");
+    assert!(!first.escalated);
+    let _ = close_bucket(&mut sm, 0);
+
+    let second = first_matched(&mut sm, "10.0.0.1", 1, 92.0).expect("escalation must emit");
+    assert_eq!(
+        second.severity.as_ref().map(|s| (s.name.as_str(), s.level)),
+        Some(("warning", 1))
+    );
+    assert!(second.prev_severity.is_none(), "fire 行本来没有档位");
+    assert!(second.escalated, "首次进入档位算一次升级");
+
+    let _ = close_bucket(&mut sm, 1);
+    let third = first_matched(&mut sm, "10.0.0.1", 2, 96.0).expect("critical escalation");
+    assert_eq!(
+        third.severity.as_ref().map(|s| s.name.as_str()),
+        Some("critical")
+    );
+    assert_eq!(
+        third.prev_severity.as_ref().map(|s| s.name.as_str()),
+        Some("warning")
+    );
+    assert!(third.escalated);
+}

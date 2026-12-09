@@ -37,5 +37,6 @@ pub fn default_matched_context() -> MatchedContext {
         trigger_event: None,
         severity: None,
         prev_severity: None,
+        escalated: false,
     }
 }

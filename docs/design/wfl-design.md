@@ -1688,6 +1688,10 @@ match<host:1m:fixed> {
 | RL9 | `resolved` 记录的 `score` 在 close 上下文求值（常量 `score(...)` 等价于 last_score；动态 score 见设计文档 D5a）；`ends_at` = 最后一次命中窗口末端，而非 resolved 发射时刻。 |
 | RL10 | 显式 `resolve { ... }` 必须与 `on event` **结构镜像**（步骤数/分支数相同，每分支 source/field/guard/transforms/measure 相同），仅 `cmp`/`threshold` 可不同——运行时直接把恢复条件作用在事件步累加器上。 |
 | RL11 | `resolve` 与 `conv`（sort/top/dedup）暂互斥：conv 会把恢复事件从命中列表里截断。 |
+| RL12 | `severity <name> when <label> <cmp> <number>` 仅允许与 `resolve` 同时出现；`<label>` 必须是 `on event` 分支标签；阈值必须是数值字面量。 |
+| RL13 | `<name>` 必须在产品词表内（`info < warning < critical`，全局级别 0/1/2）；未知名字编译错误，规则可只声明子集。 |
+| RL14 | 档位取「满足的**最高全局级别**」（与声明顺序无关）；档位只升不降，升级即使 `emit once` 也发 `escalate`。 |
+| RL15 | `severity` 目前仅支持事件路径规则（带 `on close` / `and close` 的规则编译错误）。 |
 
 > 内联测试 DSL：`expect { hit[i].status == "firing" / "resolved"; }`；`close_trigger = eos/flush` 时对 open episode 收尾 drain（真实运行时 flush 语义）。
 

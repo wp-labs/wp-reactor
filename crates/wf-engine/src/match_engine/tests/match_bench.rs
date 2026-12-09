@@ -156,6 +156,7 @@ fn matched_context(trigger: Arc<Event>) -> MatchedContext {
         trigger_event: Some(TriggerEvent::from_event(trigger)),
         severity: None,
         prev_severity: None,
+        escalated: false,
     }
 }
 

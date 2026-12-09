@@ -679,4 +679,26 @@ mod tests {
         // 空步骤块
         clause_err("match<a:1m:fixed> { on event { e | count >= 1; } resolve after 2m { } }");
     }
+
+    #[test]
+    fn severity_supports_eq_ne_and_requires_when() {
+        let mc = match_only(
+            "match<a:1m:fixed> { on event { s: e | avg >= 0; } \
+             resolve after 2m hysteresis 10% \
+             severity critical when s == 9 }",
+        );
+        assert_eq!(mc.severities[0].cmp, CmpOp::Eq);
+        let mc = match_only(
+            "match<a:1m:fixed> { on event { s: e | avg >= 0; } \
+             resolve after 2m hysteresis 10% \
+             severity critical when s != 9 }",
+        );
+        assert_eq!(mc.severities[0].cmp, CmpOp::Ne);
+
+        // 缺 `when` 是语法错误（不是静默忽略）。
+        clause_err(
+            "match<a:1m:fixed> { on event { s: e | avg >= 0; } \
+             resolve after 2m hysteresis 10% severity critical s >= 9 }",
+        );
+    }
 }
