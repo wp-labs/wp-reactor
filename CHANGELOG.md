@@ -4,6 +4,19 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.14.1] — 2026-12-09
+
+### Changed
+
+- **`wfl explain` 行为不变，补齐测试与注释**：新增 resolve / severity 渲染的精确 match block
+  断言、`info`（level 0）/ 小数阈值 / `==` 比较符用例，以及 `hysteresis + wall` 组合用例；
+  修正 explain 结构字段注释（`steps` 在 hysteresis 形态会填展开谓词、`severities` 是声明顺序）。
+
+### Docs
+
+- `docs/design/alert-lifecycle-design.md` 新增 §16.6：B9 firing / resolved 分流的 sink filter
+  方案（采用共享 `wp-condition` / `wp-sink-filter` crate），包含落点、测试计划、发布顺序与验收标准。
+
 ## [2.14.0] — 2026-12-09
 
 ### Added

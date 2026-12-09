@@ -905,3 +905,226 @@ escalate / resolve 三行都可求值（resolved 行由引擎把 episode 峰值�
 **与「按持续时长升级」的区别**：`escalate after 2h`（episode 年龄驱动）是另一条
 设计线（见 #140 的备选方案），不在值分档范围内；两者可以并存（时长升级做二次
 告警流），但不应混在同一个 PR。
+
+### 16.6 B9 — firing / resolved 分流：sink filter（决策：方案 A 共享 crate，未实施）
+
+> 决策日期：2026-12-09。状态：**方案已定，未实施**。
+
+**问题**：一条 rule 只有一个 `yield`（`RulePlan.yield_plan` 是单数），firing 与
+resolved 只能写进同一个输出窗 / 同一个 topic。下游要分开发恢复通知、或写入
+schema 不同的事实表 / 信号表，只能在消费侧按 `__wfu_status` / `__wfu_origin`
+再分流。
+
+B9 要的是**投递层**按记录分流，不是规则层多 yield。多 yield 会让同一个检测状态机
+产生多个输出身份，和 B12 的教训（一个逻辑告警不要拆成两条规则）冲突；正确分工是：
+规则产出唯一告警事件流，sink 负责按记录决定投递。
+
+**已验路径（warp-parse → wp-motor）**：warp-parse 已经跑通 sink filter，但执行点
+不在 connector 工厂，而在 wp-motor 的 `SinkDispatcher` / `SinkRuntime`：
+
+| 环节 | 位置 | 行为 |
+|---|---|---|
+| 配置 | `wp-config/src/sinks/types.rs::RouteSink` | `filter: Option<String>`（**文件路径**）、`filter_expect: bool`（默认 `true`） |
+| 加载 | `wp-config/src/structure/sink/instance.rs::read_filter_content` | 读 `filter` 指向的文件；不存在则静默不启用 |
+| 解析 | `wp-motor/src/runtime/sink/act_sink.rs` | `TCondParser::exp()` → `SinkRuntime.cond` |
+| 求值 | `wp-motor/src/sinks/routing/dispatcher/oml.rs::evaluate_sink_matches` | `cond.evaluate(record) == filter_expect` 才投递 |
+| 表达式 | `wp-config/src/cond/parse.rs::WarpConditionParser` | `$status == chars(resolved)`；支持 `&&` / `||` / 括号 / `isset` |
+
+`wp-connectors` 的工厂只接收 `ResolvedSinkSpec.filter`，**不执行**它。
+
+**决策（2026-12-09）：采用方案 A —— 抽出并发布共享轻量 crate**
+
+不采用另外两条路：
+
+- **方案 B（wp-reactor 直接 git 依赖 wp-motor 的 `wp-config`）**：会把 `wpl` /
+  `wp-oml` 整条解析链拖进 wp-reactor，依赖过重且跨仓版本强耦合。
+- **方案 C（在 wp-reactor 内复制一套 filter 实现）**：两份语法/求值实现会漂移，
+  同一份 filter 文件在 warp-parse 与 wfusion 上可能给出不同结果。
+
+方案 A 的目标是**一个语法、一份实现、两个产品共用**：
+
+```text
+wp-model-core
+    ▲
+wp-sink-filter ──▶ wp-condition ──▶ orion_exp / wp-primitives
+    ▲
+    ├── wp-motor（wp-config / sink runtime）
+    └── wp-reactor（wf-runtime / wf-engine）
+```
+
+#### 16.6.1 crate 设计
+
+**`wp-condition`（发布现有 crate）**
+
+- 通用的 `ConditionParser` / `Expression` 求值器，目前只在 wp-motor workspace 内
+  以 path 依赖存在（`crates/wp-condition`，未发布到 crates.io）。
+- 发布前需要：把 `version.workspace` / `edition.workspace` / `license.workspace`
+  改成显式值；确认 `orion_exp` 依赖（当前是 path）与 crates.io 0.1.2 的差异，
+  必要时先发布 `orion_exp`。
+
+**`wp-sink-filter`（新增小 crate）**
+
+承载原来在 `wp-config/src/cond/parse.rs` 里的 `FieldDataOperator`，以及 sink 场景
+的文件加载与 `DataRecord` 求值。建议对外 API：
+
+```rust
+use std::path::Path;
+use wp_model_core::model::DataRecord;
+
+/// 编译后的 sink 过滤条件。
+pub struct SinkFilter { /* Expression<DataField, RustSymbol> */ }
+
+impl SinkFilter {
+    /// 解析 filter 文件内容，例如 `$__wfu_status == chars(resolved)`。
+    pub fn parse(src: &str) -> Result<Self, FilterError>;
+
+    /// 从文件加载；不存在、为空、语法错误都返回错误（wfusion 侧启动即失败）。
+    pub fn load(path: &Path) -> Result<Self, FilterError>;
+
+    /// 对单条输出记录求值。缺失字段按「不匹配」处理；可用 `isset($field)` 显式判断。
+    pub fn matches(&self, record: &DataRecord) -> bool;
+
+    /// 按 `filter_expect` 决定是否投递：`matches == filter_expect`。
+    pub fn deliver(&self, record: &DataRecord, filter_expect: bool) -> bool {
+        self.matches(record) == filter_expect
+    }
+}
+```
+
+字段访问统一走 `DataRecord::field(name)`；`$__wfu_status` 这类**下划线开头**的
+字段名必须在共享 parser 的标识符规则内（现有 `take_var_name` 是否支持需先加一条
+单测确认；不支持就放宽并保留回归用例）。
+
+**字面量兼容性**：wp-motor 现有实现依赖 `wpl::parser::datatype::take_field`（支持
+`chars(...)` / `digit(...)` / `float(...)` / `bool(...)` 等）。共享 crate 不应为了
+这个把 `wpl` 拖进来，做法是：
+
+1. 盘点现有生产 filter 文件，列出实际用到的字面量形式；
+2. 在 `wp-sink-filter` 内实现这些形式的轻量 parser；
+3. 用 golden 用例保证与 wp-motor 现有 `WarpConditionParser` 逐条一致；
+4. 遇到未支持的形式，加载期报错并指明位置，不静默降级。
+
+#### 16.6.2 wp-reactor 落点
+
+| 层 | 文件 | 改动 |
+|---|---|---|
+| 配置结构 | `wf-config/src/sink/route.rs` | `RouteSink` 增加 `filter: Option<String>`、`filter_expect: bool`（默认 `true`） |
+| 配置解析 | `wf-config/src/sink/build.rs::resolve_route_sink` | 不再硬编码 `filter: None`；透传 `filter`，并把 `filter_expect` 带到运行时 |
+| 运行时构建 | `wf-runtime/src/sink_build.rs` | 启动期 `SinkFilter::load()` 编译；文件缺失/语法错误 = 启动失败 |
+| 记录投递 | `wf-engine/src/sink/runtime.rs::send_record(send_records)` | 在 `fields` 投影和 `wf_meta_disable` **之前**求值；不投递直接返回成功 |
+| 路由 | `wf-engine/src/sink/dispatch.rs` | 仍按窗名路由；filter 只在 `SinkRuntime` 求值一次，避免 dispatch/runtime 双重求值 |
+
+**求值顺序（重要）**：filter 在**原始输出记录**上求值（投影前），这样
+`__wfu_status` / `__wfu_origin` 以及被 `fields` 裁掉、被 `wf_meta_disable` 屏蔽的
+字段仍然可见。`send_column_batch` 会重建 `DataRecord` 后走 `send_records`，因此
+列式路径同样覆盖；`send_str`（原始字符串）无法做结构化过滤，明确不支持，配置了
+filter 的 raw sink 应在启动期拒绝。
+
+**缺失文件行为**：wfusion **启动即失败**（与 wp-motor 的静默禁用不同）。理由是
+filter 配错会导致告警/恢复投递到错误的 sink，属于静默错投；启动失败比线上少报
+/错报更安全。该差异写入配置文档。
+
+#### 16.6.3 配置与 B9 示例
+
+```toml
+# sink.d/business.d/alert_routing.toml
+[sink_group]
+name = "alert_routing"
+windows = ["lifecycle_alerts"]
+
+[[sink_group.sinks]]
+connect = "kafka_firing"          # 告警事实表
+filter = "filters/firing.cond"
+
+[[sink_group.sinks]]
+connect = "notify_recovery"       # 恢复通知
+filter = "filters/resolved.cond"
+
+# filter_expect = false 可反转：表达式为假时投递
+```
+
+```text
+# filters/firing.cond
+$__wfu_status == chars(firing)
+
+# filters/resolved.cond
+$__wfu_status == chars(resolved)
+```
+
+若共享 parser 暂不支持 `$__wfu_status` 的下划线开头标识符，则先用 yield 出来的
+普通字段（如 `$status`），并在 `wp-sink-filter` 里补上 `__wfu_` 标识符支持。
+
+#### 16.6.4 测试计划
+
+**共享 crate（`wp-condition` / `wp-sink-filter`）**
+
+- 解析/求值：`== != > >= < <=`、`&&` / `||`、括号、`isset`、缺失字段、类型不匹配；
+- 字面量：`chars` / `digit` / `float` / `bool`（按盘点结果补齐），golden 对比 wp-motor
+  现有 `WarpConditionParser`；
+- 标识符：`$status`、`$__wfu_status`、点号/下划线字段；
+- 文件加载：正常、空文件、缺失、语法错误（错误信息带路径与位置）。
+
+**wp-motor 回归**
+
+- 把 `wp-config` 的 `FieldDataOperator` 切到 `wp-sink-filter` 后，现有 dispatcher
+  filter 测试与生产 filter 文件全部保持结果一致；`TCondParser` 保留兼容别名。
+
+**wp-reactor 集成**
+
+- 配置反序列化：`filter` / `filter_expect` 默认值；
+- 两个 sink 的目标分流：firing 行只到 firing sink、resolved 行只到 recovery sink；
+- `filter_expect = false` 反向；
+- filter 在投影前求值：被 `fields` 裁掉的 `__wfu_*` 仍可用于判定；
+- 缺失文件 / 非法表达式 / raw sink 配 filter → 启动失败；
+- 列式 batch 路径与非 batch 路径结果一致。
+
+**跨产品一致性**
+
+- 维护一组 `filter + record → decision` 的 JSON 向量，wp-motor 与 wp-reactor 的 CI
+  都跑同一份，防止两边语法/求值漂移。
+
+**性能**
+
+- 启动期只编译一次；求值路径不分配、不克隆记录；
+- 微基准：单条件 / 多条件 / 缺失字段；目标是在典型告警速率下开销 < 1%。
+  若 `DataRecord::field` 是线性查找，考虑在首次求值后缓存字段索引。
+
+#### 16.6.5 发布顺序
+
+1. 预检：`orion_exp` 本地版本 vs crates.io 0.1.2；`wp-model-core` 版本对齐（两边
+   统一到同一 minor）。
+2. 发布 `wp-condition`（必要时先发布 `orion_exp`）。
+3. 发布 `wp-sink-filter`。
+4. wp-motor 切到已发布 crate，保持行为不变，出 tag。
+5. wp-reactor 实现配置 + 求值 + 测试，出组件 tag（`main`）。
+6. warp-fusion 同步 reactor tag，出 `alpha` tag；补示例与配置文档。
+7. 在 #140 评论实施结果与兼容性说明。
+
+#### 16.6.6 风险与待验证
+
+| 风险 | 处理 |
+|---|---|
+| `orion_exp` 本地版本与 crates.io 不一致 | 先 diff；必要时发布新版本，避免 `wp-condition` 依赖到错误版本 |
+| `wp-model-core` 两仓版本不一致 | 发布前对齐到同一 minor |
+| `wpl` 字面量形式覆盖不全 | 盘点生产 filter 文件，冻结兼容矩阵；未支持形式加载期报错 |
+| `$__wfu_status` 标识符不被接受 | 放宽共享 parser 的标识符规则并加回归用例 |
+| 缺失文件行为与 wp-motor 不一致 | 文档标注；wp-reactor fail-fast，后续可评估统一 |
+| filter 求值开销 | 启动期编译 + 字段索引缓存 + 微基准 |
+
+#### 16.6.7 验收标准
+
+- [ ] `wp-condition`、`wp-sink-filter` 发布并带文档/示例。
+- [ ] wp-motor 使用已发布 crate，现有 filter 测试与 golden 全部通过。
+- [ ] wp-reactor `RouteSink.filter` / `filter_expect` 可配置、可校验。
+- [ ] filter 在投影前对原始记录求值，行式与列式路径一致。
+- [ ] B9 示例（firing / resolved 两个 sink）端到端通过。
+- [ ] 缺失文件、非法表达式、raw sink 配 filter 均启动失败且有明确错误。
+- [ ] 跨产品 decision 向量在两边 CI 一致。
+- [ ] 配置参考与 #140 更新完成。
+
+#### 16.6.8 非目标
+
+- 不做 rule 级多 yield / `yield A on event, yield B on resolve`（保持一规则一事件流）；
+- 不做 group 级 filter（先只支持 sink 级，与 wp-motor 对齐）；
+- 不支持 `send_str` 原始字符串路径的 filter；
+- 不改变 firing/resolved 的规则契约、`episode_id` 或指纹语义。

@@ -57,7 +57,9 @@ pub struct MatchExpl {
     pub accu: bool,
     /// `resolve after ...` — alert lifecycle recovery; `None` when not configured.
     pub resolve: Option<ResolveExpl>,
-    /// `severity <name> when ...` tiers, low to high; empty when not configured.
+    /// `severity <name> when ...` tiers, in declaration order; empty when not
+    /// configured. `severity` requires `resolve`, so this is only non-empty when
+    /// `resolve` is `Some`.
     pub severities: Vec<SeverityExpl>,
 }
 
@@ -77,7 +79,11 @@ pub struct ResolveExpl {
     pub emit: String,
     /// `Some(10.0)` for `hysteresis 10%`; `None` for explicit steps.
     pub hysteresis_percent: Option<f64>,
-    /// Explicit recovery predicates (empty when no `{ ... }` block).
+    /// Compiled recovery predicates (empty when no `{ ... }` block).
+    ///
+    /// For the `hysteresis` sugar this holds the compiler-expanded predicate
+    /// while `hysteresis_percent` keeps the authored percentage; render
+    /// `hysteresis_percent` in that case and ignore `steps`.
     pub steps: Vec<String>,
 }
 

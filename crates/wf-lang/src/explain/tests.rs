@@ -829,14 +829,14 @@ rule cpu_severity {
     assert_eq!(resolve.hysteresis_percent, Some(10.0));
     // Sugar form: the compiler fills `steps`, but explain must prefer the
     // authored percentage and not dump the expanded predicates.
-    let output_no_steps = format!("{}", expl);
+    let output = format!("{}", expl);
     assert!(
-        !output_no_steps.contains("recovered when:"),
-        "hysteresis must render as a percentage, not expanded steps: {output_no_steps}"
+        !output.contains("recovered when:"),
+        "hysteresis must render as a percentage, not expanded steps: {output}"
     );
     assert!(
-        !output_no_steps.contains("72.0"),
-        "expanded hysteresis predicate leaked: {output_no_steps}"
+        !output.contains("72.0"),
+        "expanded hysteresis predicate leaked: {output}"
     );
 
     assert_eq!(expl.match_expl.severities.len(), 2);
@@ -865,6 +865,22 @@ rule cpu_severity {
     assert!(
         output.contains("critical (level 2) when cpu >= 90.0"),
         "{output}"
+    );
+    // Lock the whole match block: ordering (`resolve` before `severity`, both
+    // before `Score`), indentation, tier alignment and header text.
+    let expected_block = concat!(
+        "  Match <host> fixed 30s:\n",
+        "    on event:\n",
+        "      step 1: cpu: m.cpu | avg >= 80.0\n",
+        "    resolve: after 30s (event) emit once\n",
+        "      hysteresis 10%\n",
+        "    severity:\n",
+        "      warning  (level 1) when cpu >= 80.0\n",
+        "      critical (level 2) when cpu >= 90.0\n",
+    );
+    assert!(
+        output.contains(expected_block),
+        "match block mismatch; got:\n{output}"
     );
     // Severity lives under the match block, before Score.
     let severity_pos = output.find("severity:").unwrap();
@@ -966,4 +982,95 @@ rule plain {
     let output = format!("{}", expl);
     assert!(!output.contains("    resolve:"), "{output}");
     assert!(!output.contains("    severity:"), "{output}");
+}
+
+/// 档位覆盖 `info`（level 0）、小数 / 负数字面量、以及 `==` 比较符：
+/// 渲染必须原样携带比较符与数值，并按最长档位名对齐。
+#[test]
+fn explain_renders_severity_levels_and_numeric_thresholds() {
+    let input = r#"
+rule severity_numbers {
+    events { m : metrics_events }
+    match<host:1m:fixed> {
+        on event { cpu: m.cpu | avg >= 10; }
+        resolve after 1m { m.cpu | avg < 10; }
+        severity info     when cpu == 0.5
+        severity warning  when cpu >= 10.5
+        severity critical when cpu >= 90.5
+    } -> score(cpu)
+    entity(host, m.host)
+    yield severity_alerts (
+        host = m.host,
+        status = @__wfu_status,
+        severity = @__wfu_severity,
+        value = @__wfu_alert_value,
+    )
+}
+"#;
+    let schemas = &[metrics_events_window(), severity_alerts_window()];
+    let expl = explain_one(input, schemas);
+
+    let sev = &expl.match_expl.severities;
+    assert_eq!(sev.len(), 3);
+    assert_eq!(sev[0].name, "info");
+    assert_eq!(sev[0].level, 0);
+    assert_eq!(sev[0].cmp, "==");
+    assert_eq!(sev[0].threshold, "0.5");
+    assert_eq!(sev[1].name, "warning");
+    assert_eq!(sev[1].level, 1);
+    assert_eq!(sev[1].threshold, "10.5");
+    assert_eq!(sev[2].name, "critical");
+    assert_eq!(sev[2].level, 2);
+    assert_eq!(sev[2].threshold, "90.5");
+
+    let output = format!("{}", expl);
+    assert!(
+        output.contains("      info     (level 0) when cpu == 0.5"),
+        "{output}"
+    );
+    assert!(
+        output.contains("      warning  (level 1) when cpu >= 10.5"),
+        "{output}"
+    );
+    assert!(
+        output.contains("      critical (level 2) when cpu >= 90.5"),
+        "{output}"
+    );
+}
+
+/// `hysteresis` 与 `wall` 可叠加：explain 必须同时保留两者，且仍不展开
+/// 编译期生成的回落谓词。
+#[test]
+fn explain_renders_hysteresis_with_wall_clock() {
+    let input = r#"
+rule wall_hysteresis {
+    events { m : metrics_events }
+    match<host:1m:fixed> {
+        on event { cpu: m.cpu | avg >= 80; }
+        resolve after 2m hysteresis 10% wall
+        severity warning when cpu >= 80
+    } -> score(cpu)
+    entity(host, m.host)
+    yield severity_alerts (host = m.host, status = @__wfu_status, severity = @__wfu_severity, value = @__wfu_alert_value)
+}
+"#;
+    let schemas = &[metrics_events_window(), severity_alerts_window()];
+    let expl = explain_one(input, schemas);
+
+    let resolve = expl.match_expl.resolve.as_ref().expect("resolve");
+    assert_eq!(resolve.after, "2m");
+    assert_eq!(resolve.clock, "wall");
+    assert_eq!(resolve.emit, "once");
+    assert_eq!(resolve.hysteresis_percent, Some(10.0));
+    // The compiler fills `steps` for the sugar form; explain must hide them.
+    assert!(!resolve.steps.is_empty());
+
+    let output = format!("{}", expl);
+    assert!(
+        output.contains("resolve: after 2m (wall) emit once"),
+        "{output}"
+    );
+    assert!(output.contains("hysteresis 10%"), "{output}");
+    assert!(!output.contains("recovered when:"), "{output}");
+    assert!(output.contains("severity:"), "{output}");
 }
