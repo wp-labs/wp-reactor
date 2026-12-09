@@ -506,6 +506,7 @@ impl RuleExecutor {
                                     episode_start: None,
                                     episode_end: None,
                                     severity: None,
+                                    severity_level: None,
                                     prev_severity: None,
                                     alert_event: None,
                                     alert_value: None,
@@ -632,6 +633,7 @@ impl RuleExecutor {
                     };
                     AlertSeverity::new(
                         sev.name.as_str(),
+                        sev.level,
                         matched.prev_severity.as_ref().map(|p| p.name.as_str()),
                         event,
                         Some(sev.value),
@@ -671,6 +673,7 @@ impl RuleExecutor {
                 episode_start: lifecycle.episode_start.as_deref(),
                 episode_end: lifecycle.episode_end.as_deref(),
                 severity: lifecycle.severity.as_ref().map(|s| s.name.as_ref()),
+                severity_level: lifecycle.severity.as_ref().map(|s| s.level as i64),
                 prev_severity: lifecycle.severity.as_ref().and_then(|s| s.prev.as_deref()),
                 alert_event: lifecycle.severity.as_ref().map(|s| s.event.as_str()),
                 alert_value: lifecycle.severity.as_ref().and_then(|s| s.value),

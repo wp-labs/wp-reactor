@@ -27,8 +27,8 @@ use std::sync::Arc;
 use wf_lang::wfu_meta::{
     WFU_ALERT_EVENT, WFU_ALERT_VALUE, WFU_CLOSE_REASON, WFU_EMIT_TIME, WFU_ENTITY_ID,
     WFU_ENTITY_TYPE, WFU_EPISODE_END_TIME, WFU_EPISODE_ID, WFU_EPISODE_START_TIME, WFU_FIRED_AT,
-    WFU_ID, WFU_ORIGIN, WFU_PREV_SEVERITY, WFU_RULE_NAME, WFU_SCORE, WFU_SEVERITY, WFU_STATUS,
-    WFU_SUMMARY,
+    WFU_ID, WFU_ORIGIN, WFU_PREV_SEVERITY, WFU_RULE_NAME, WFU_SCORE, WFU_SEVERITY,
+    WFU_SEVERITY_LEVEL, WFU_STATUS, WFU_SUMMARY,
 };
 use wp_model_core::model::{DataRecord, DataType, Field, FieldStorage, Value as ModelValue};
 
@@ -123,6 +123,7 @@ pub(crate) struct LifecycleColumns {
     episode_end: Vec<Arc<str>>,
     /// 值分档列（仅配置 `severity` 的规则非空）。
     severity: Vec<Arc<str>>,
+    severity_level: Vec<Option<i64>>,
     prev_severity: Vec<Arc<str>>,
     alert_event: Vec<Arc<str>>,
     alert_value: Vec<Option<f64>>,
@@ -137,6 +138,7 @@ impl LifecycleColumns {
             self.episode_start.push(Arc::from(""));
             self.episode_end.push(Arc::from(""));
             self.severity.push(Arc::from(""));
+            self.severity_level.push(None);
             self.prev_severity.push(Arc::from(""));
             self.alert_event.push(Arc::from(""));
             self.alert_value.push(None);
@@ -173,6 +175,7 @@ impl LifecycleColumns {
         match &lifecycle.severity {
             Some(sev) => {
                 self.severity.push(Arc::clone(&sev.name));
+                self.severity_level.push(Some(sev.level as i64));
                 self.prev_severity
                     .push(sev.prev.clone().unwrap_or_else(|| Arc::from("")));
                 self.alert_event.push(Arc::from(sev.event.as_str()));
@@ -180,6 +183,7 @@ impl LifecycleColumns {
             }
             None => {
                 self.severity.push(Arc::from(""));
+                self.severity_level.push(None);
                 self.prev_severity.push(Arc::from(""));
                 self.alert_event.push(Arc::from(""));
                 self.alert_value.push(None);
@@ -351,6 +355,13 @@ impl AlertColumnBatch {
                     WFU_SEVERITY,
                     ModelValue::from(&**severity),
                 )));
+                if let Some(Some(level)) = lc.severity_level.get(row) {
+                    record.push(FieldStorage::from_owned(Field::new(
+                        DataType::Int,
+                        WFU_SEVERITY_LEVEL,
+                        ModelValue::from(*level),
+                    )));
+                }
                 if let Some(prev) = lc.prev_severity.get(row)
                     && !prev.is_empty()
                 {

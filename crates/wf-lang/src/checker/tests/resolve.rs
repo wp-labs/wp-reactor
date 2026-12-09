@@ -609,12 +609,58 @@ rule cpu_level {
         .severities;
     assert_eq!(sevs.len(), 2);
     assert_eq!(sevs[0].name, "warning");
+    assert_eq!(sevs[0].level, 1, "warning 是全局级别 1");
     assert_eq!(sevs[0].label, "cpu");
     assert_eq!(sevs[0].step_index, 0);
     assert_eq!(sevs[0].branch_index, 0);
     assert_eq!(sevs[0].measure, crate::ast::Measure::Avg);
     assert_eq!(sevs[1].name, "critical");
+    assert_eq!(sevs[1].level, 2, "critical 是全局级别 2");
     assert_eq!(sevs[1].threshold, 9.0);
+}
+
+#[test]
+fn severity_unknown_name_rejected() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { cpu: e.count | avg >= 8; }
+        resolve after 2m hysteresis 10%
+        severity urgent when cpu >= 9
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "unknown severity `urgent`");
+}
+
+#[test]
+fn severity_levels_are_global_not_declaration_order() {
+    // 只声明 critical（跳过 info/warning）：level 仍是 2，不是 0。
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { cpu: e.count | avg >= 8; }
+        resolve after 2m hysteresis 10%
+        severity critical when cpu >= 9
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+    let file = parse_wfl(input).expect("parse");
+    let plans = crate::compile_wfl(&file, &schemas()).expect("compile");
+    let sevs = &plans[0]
+        .match_plan
+        .resolve
+        .as_ref()
+        .expect("resolve")
+        .severities;
+    assert_eq!(sevs[0].level, 2);
 }
 
 #[test]

@@ -257,16 +257,16 @@ pub(super) fn touch_episode(
     true
 }
 
-/// 按 `severity` 档位从步骤累积器求当前档位（**最高满足档**）。
+/// 按 `severity` 档位从步骤累积器求当前档位（**满足的最高级别**）。
 ///
-/// 档位按声明顺序从低到高；多条同时满足时取最后一条（索引最大）。
+/// 级别由产品词表映射（`info < warning < critical`），与声明顺序无关。
 /// 未配置分档 / 标签未解析 / 索引越界 → `None`（不发假档位）。
 pub(super) fn severity_from_states(
     tiers: &[wf_lang::plan::SeverityPlan],
     states: &[StepState],
 ) -> Option<SeverityReading> {
     let mut best: Option<SeverityReading> = None;
-    for (idx, tier) in tiers.iter().enumerate() {
+    for tier in tiers {
         let Some(step_state) = states.get(tier.step_index) else {
             continue;
         };
@@ -274,9 +274,13 @@ pub(super) fn severity_from_states(
             continue;
         };
         let value = step::compute_measure(&tier.measure, branch_state);
-        if numeric_cmp(tier.cmp, value, tier.threshold) {
+        if numeric_cmp(tier.cmp, value, tier.threshold)
+            && best
+                .as_ref()
+                .is_none_or(|current| tier.level > current.level)
+        {
             best = Some(SeverityReading {
-                index: idx as u8,
+                level: tier.level,
                 name: tier.name.clone(),
                 value,
             });

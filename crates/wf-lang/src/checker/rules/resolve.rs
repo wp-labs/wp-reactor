@@ -293,9 +293,9 @@ fn check_mirrors_event_steps(
 /// - 只能是事件路径规则（带 `on close` / `and close` 的命中在 close 路径产出，
 ///   当前不上报升级）；
 /// - `label` 必须是 `on event` 分支标签（唯一，已由步骤校验保证）；
-/// - 档位名非空且互不重复；阈值有限。
+/// - 档位名必须在产品词表内（`info < warning < critical`），且互不重复；阈值有限。
 ///
-/// 档位按声明顺序**从低到高**；命中时取“最后一条满足”的档位（即最高档）。
+/// 档位的顺序由**全局词表**决定（不是声明顺序）；命中时取「满足的最高级别」。
 pub(crate) fn check_severities(
     match_clause: &MatchClause,
     rule_name: &str,
@@ -333,6 +333,16 @@ pub(crate) fn check_severities(
     for tier in tiers {
         if tier.name.is_empty() {
             error(errors, rule_name, "`severity` name must not be empty");
+        } else if crate::severity::severity_level(&tier.name).is_none() {
+            error(
+                errors,
+                rule_name,
+                format!(
+                    "unknown severity `{}`: allowed levels are {} (low → high)",
+                    tier.name,
+                    crate::severity::SEVERITY_SCALE.join(" < ")
+                ),
+            );
         }
         if !names_seen.insert(tier.name.as_str()) {
             error(

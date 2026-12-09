@@ -83,6 +83,7 @@ fn full_meta() -> YieldMeta<'static> {
         episode_start: None,
         episode_end: None,
         severity: None,
+        severity_level: None,
         prev_severity: None,
         alert_event: None,
         alert_value: None,

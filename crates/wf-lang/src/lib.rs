@@ -20,6 +20,7 @@ pub mod parse_utils;
 pub mod plan;
 pub mod preprocess;
 mod schema;
+pub mod severity;
 mod wfl_parser;
 mod wfs_parser;
 pub mod wfu_meta;

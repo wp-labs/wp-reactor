@@ -852,7 +852,8 @@ match<host:1m:fixed> {
 - `severity <name> when <label> <cmp> <number>`：
   - `<label>` 必须是 `on event` 分支标签，度量值取该分支聚合（`avg/sum/count/min/max`）；
   - 阈值是数值字面量（可负）；
-  - 命中时取「最后一条满足」的档位（**最高档**）。
+  - 档位名必须在**产品词表**内（当前 `info < warning < critical`，全局级别 0/1/2）；
+  - 命中时取「满足的**最高全局级别**」（与声明顺序无关；规则可只声明子集，级别仍按词表落值）。
 - 必须与 `resolve` 同时出现（分档是 episode 内的级别变化）。
 - 当前仅支持事件路径规则（`on close` / `and close` 的命中由 close 路径产出，
   升级判定尚未接入）。
@@ -871,13 +872,17 @@ match<host:1m:fixed> {
 
 | 字段 | 出现位置 | 含义 |
 |---|---|---|
-| `__wfu_severity` | fire / escalate / resolve | 当前档位名 |
+| `__wfu_severity` | fire / escalate / resolve | 当前档位名（`info` / `warning` / `critical`） |
+| `__wfu_severity_level` | fire / escalate / resolve | **全局级别**（`info=0 < warning=1 < critical=2`），跨规则可比 |
 | `__wfu_prev_severity` | 仅 escalate | 升级前的档位 |
 | `__wfu_alert_event` | fire / escalate / resolve | 生命周期事件类型 |
 | `__wfu_alert_value` | fire / escalate / resolve | **告警得分**（判定档位的度量值；resolved 为峰值） |
 
-`yield` 可引用 `@__wfu_severity` / `@__wfu_prev_severity` / `@__wfu_alert_event` /
-`@__wfu_alert_value`。
+`yield` 可引用 `@__wfu_severity` / `@__wfu_severity_level` / `@__wfu_prev_severity` /
+`@__wfu_alert_event` / `@__wfu_alert_value`。
+
+> 词表是**产品默认**（`wf-lang::severity::SEVERITY_SCALE`），不是引擎语义；引擎只承载
+> `(全局级别, 名字)`。换词表/改成 profile 配置只改这一处。
 
 **实现落点**：
 

@@ -42,8 +42,9 @@ pub struct CloseBlock {
 
 /// `severity <name> when <label> <cmp> <number>` — 值分档（告警升级）的一档。
 ///
-/// 分档按声明顺序**从低到高**书写：窗口命中时取「最后一条满足」的档位（即最高
-/// 档）。`label` 必须是某个 `on event` 分支的标签，度量值取自该分支的聚合结果
+/// 档位的**顺序**由产品词表决定（当前 `info < warning < critical`，全局级别
+/// 0/1/2），不是声明顺序；窗口命中时取「满足的最高级别」。`label` 必须是某个
+/// `on event` 分支的标签，度量值取自该分支的聚合结果
 /// （`avg` / `sum` / `count` / `min` / `max`）。
 ///
 /// 分档不进入告警指纹：升级是**同一条 episode** 上的 `severity` 字段变化，

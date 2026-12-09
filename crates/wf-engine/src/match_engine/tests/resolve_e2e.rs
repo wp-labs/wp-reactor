@@ -890,6 +890,10 @@ fn wfl_severity_firing_escalate_resolved_contract() {
         "{firing_json}"
     );
     assert!(
+        firing_json.contains("\"__wfu_severity_level\":1"),
+        "warning 的全局级别是 1: {firing_json}"
+    );
+    assert!(
         firing_json.contains("\"__wfu_alert_event\":\"fire\""),
         "{firing_json}"
     );
@@ -911,6 +915,10 @@ fn wfl_severity_firing_escalate_resolved_contract() {
     assert!(
         esc_json.contains("\"__wfu_severity\":\"critical\""),
         "{esc_json}"
+    );
+    assert!(
+        esc_json.contains("\"__wfu_severity_level\":2"),
+        "critical 的全局级别是 2: {esc_json}"
     );
     assert!(
         esc_json.contains("\"__wfu_prev_severity\":\"warning\""),
@@ -963,6 +971,10 @@ fn wfl_severity_firing_escalate_resolved_contract() {
     assert!(
         res_json.contains("\"__wfu_severity\":\"critical\""),
         "{res_json}"
+    );
+    assert!(
+        res_json.contains("\"__wfu_severity_level\":2"),
+        "resolved 带最高级别 2: {res_json}"
     );
     assert!(
         res_json.contains("\"__wfu_alert_event\":\"resolve\""),

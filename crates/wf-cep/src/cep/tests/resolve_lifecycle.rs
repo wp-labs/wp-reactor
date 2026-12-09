@@ -1133,6 +1133,7 @@ fn severity_plan(after: Duration) -> MatchPlan {
         severities: vec![
             wf_lang::plan::SeverityPlan {
                 name: "warning".into(),
+                level: 1,
                 label: "cpu".into(),
                 step_index: 0,
                 branch_index: 0,
@@ -1142,6 +1143,7 @@ fn severity_plan(after: Duration) -> MatchPlan {
             },
             wf_lang::plan::SeverityPlan {
                 name: "critical".into(),
+                level: 2,
                 label: "cpu".into(),
                 step_index: 0,
                 branch_index: 0,

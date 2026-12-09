@@ -301,6 +301,7 @@ impl RuleExecutor {
                 let severity = close.severity.as_ref().map(|sev| {
                     AlertSeverity::new(
                         sev.name.as_str(),
+                        sev.level,
                         None::<&str>,
                         AlertEvent::Resolve,
                         Some(sev.value),
@@ -351,6 +352,7 @@ impl RuleExecutor {
                 first_match_time_nanos: close.first_match_time_nanos,
                 time_format: Some(self.output_config().time_format.as_str()),
                 severity: lifecycle.severity.as_ref().map(|s| s.name.as_ref()),
+                severity_level: lifecycle.severity.as_ref().map(|s| s.level as i64),
                 prev_severity: lifecycle.severity.as_ref().and_then(|s| s.prev.as_deref()),
                 alert_event: lifecycle.severity.as_ref().map(|s| s.event.as_str()),
                 alert_value: lifecycle.severity.as_ref().and_then(|s| s.value),
@@ -799,6 +801,7 @@ impl RuleExecutor {
                                     episode_start: None,
                                     episode_end: None,
                                     severity: None,
+                                    severity_level: None,
                                     prev_severity: None,
                                     alert_event: None,
                                     alert_value: None,

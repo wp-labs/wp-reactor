@@ -202,7 +202,7 @@ impl AdvanceView<'_> {
         // 已存在 episode：比较档位（只升不降）。刷新出更高档 → 强制发射一次升级。
         let prev = self.episodes.get(scope).and_then(|ep| ep.severity.clone());
         if let Some(cur) = current_severity.as_ref()
-            && prev.as_ref().is_none_or(|p| cur.index > p.index)
+            && prev.as_ref().is_none_or(|p| cur.level > p.level)
         {
             if let Some(ep) = self.episodes.get_mut(scope) {
                 ep.severity = Some(cur.clone());

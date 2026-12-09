@@ -81,6 +81,7 @@ pub(super) struct YieldMeta<'a> {
     pub(super) episode_end: Option<&'a str>,
     /// 值分档元字段（仅配置 `severity` 的规则有值）。
     pub(super) severity: Option<&'a str>,
+    pub(super) severity_level: Option<i64>,
     pub(super) prev_severity: Option<&'a str>,
     pub(super) alert_event: Option<&'a str>,
     pub(super) alert_value: Option<f64>,
@@ -109,6 +110,7 @@ impl YieldMeta<'_> {
             }
             WfuMetaField::EpisodeEndTime => self.episode_end.map(|value| Value::Str(value.into())),
             WfuMetaField::Severity => self.severity.map(|value| Value::Str(value.into())),
+            WfuMetaField::SeverityLevel => self.severity_level.map(Value::Int),
             WfuMetaField::PrevSeverity => self.prev_severity.map(|value| Value::Str(value.into())),
             WfuMetaField::AlertEvent => self.alert_event.map(|value| Value::Str(value.into())),
             WfuMetaField::AlertValue => self.alert_value.map(Value::Float),

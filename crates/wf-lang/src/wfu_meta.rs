@@ -20,9 +20,11 @@ pub const WFU_EPISODE_ID: &str = "__wfu_episode_id";
 pub const WFU_EPISODE_START_TIME: &str = "__wfu_episode_start_time";
 /// episode 结束（最后一次命中窗口末端，ISO UTC）。
 pub const WFU_EPISODE_END_TIME: &str = "__wfu_episode_end_time";
-/// 当前档位名（值分档）：`"warning"` / `"critical"` ...。仅配置了
+/// 当前档位名（值分档）：`"info"` / `"warning"` / `"critical"`。仅配置了
 /// `severity` 的规则输出。
 pub const WFU_SEVERITY: &str = "__wfu_severity";
+/// 当前级别的**全局序数**（跨规则可比；`info=0 < warning=1 < critical=2`）。
+pub const WFU_SEVERITY_LEVEL: &str = "__wfu_severity_level";
 /// 升级前的档位名（仅 `__wfu_alert_event = "escalate"` 行携带）。
 pub const WFU_PREV_SEVERITY: &str = "__wfu_prev_severity";
 /// 生命周期事件类型：`"fire"` / `"escalate"` / `"resolve"`。
@@ -48,6 +50,7 @@ pub enum WfuMetaField {
     EpisodeStartTime,
     EpisodeEndTime,
     Severity,
+    SeverityLevel,
     PrevSeverity,
     AlertEvent,
     AlertValue,
@@ -69,6 +72,7 @@ pub const WFU_META_FIELDS: &[WfuMetaField] = &[
     WfuMetaField::EpisodeStartTime,
     WfuMetaField::EpisodeEndTime,
     WfuMetaField::Severity,
+    WfuMetaField::SeverityLevel,
     WfuMetaField::PrevSeverity,
     WfuMetaField::AlertEvent,
     WfuMetaField::AlertValue,
@@ -108,6 +112,7 @@ impl WfuMetaField {
             WFU_EPISODE_START_TIME => Some(Self::EpisodeStartTime),
             WFU_EPISODE_END_TIME => Some(Self::EpisodeEndTime),
             WFU_SEVERITY => Some(Self::Severity),
+            WFU_SEVERITY_LEVEL => Some(Self::SeverityLevel),
             WFU_PREV_SEVERITY => Some(Self::PrevSeverity),
             WFU_ALERT_EVENT => Some(Self::AlertEvent),
             WFU_ALERT_VALUE => Some(Self::AlertValue),
@@ -132,6 +137,7 @@ impl WfuMetaField {
             Self::EpisodeStartTime => WFU_EPISODE_START_TIME,
             Self::EpisodeEndTime => WFU_EPISODE_END_TIME,
             Self::Severity => WFU_SEVERITY,
+            Self::SeverityLevel => WFU_SEVERITY_LEVEL,
             Self::PrevSeverity => WFU_PREV_SEVERITY,
             Self::AlertEvent => WFU_ALERT_EVENT,
             Self::AlertValue => WFU_ALERT_VALUE,
@@ -141,6 +147,7 @@ impl WfuMetaField {
     pub fn base_type(self) -> BaseType {
         match self {
             Self::Score | Self::AlertValue => BaseType::Float,
+            Self::SeverityLevel => BaseType::Digit,
             Self::Id
             | Self::RuleName
             | Self::EntityType

@@ -270,12 +270,12 @@ pub struct EpisodeResolution {
 
 /// 一个值档的当前读数（值分档 / 告警升级）。
 ///
-/// `index` 是 `severity` 声明顺序（0 = 最低档），仅用于比较；`name` 是写进
-/// 契约的档位名；`value` 是判定该档的度量值（“告警得分”）。
+/// `level` 是**全局级别**（按产品词表映射，跨规则可比），仅用于比较；`name` 是
+/// 写进契约的档位名；`value` 是判定该档的度量值（“告警得分”）。
 #[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
 #[jumo(kind = "struct", domain = "Engine", module = "Engine.MatchEngine")]
 pub struct SeverityReading {
-    pub index: u8,
+    pub level: u8,
     pub name: String,
     pub value: f64,
 }

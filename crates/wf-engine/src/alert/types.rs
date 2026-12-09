@@ -25,8 +25,8 @@ pub use wf_lang::wfu_meta::WFU_PREFIX;
 pub(crate) use wf_lang::wfu_meta::{
     WFU_ALERT_EVENT, WFU_ALERT_VALUE, WFU_CLOSE_REASON, WFU_EMIT_TIME, WFU_ENTITY_ID,
     WFU_ENTITY_TYPE, WFU_EPISODE_END_TIME, WFU_EPISODE_ID, WFU_EPISODE_START_TIME, WFU_FIRED_AT,
-    WFU_ID, WFU_ORIGIN, WFU_PREV_SEVERITY, WFU_RULE_NAME, WFU_SCORE, WFU_SEVERITY, WFU_STATUS,
-    WFU_SUMMARY,
+    WFU_ID, WFU_ORIGIN, WFU_PREV_SEVERITY, WFU_RULE_NAME, WFU_SCORE, WFU_SEVERITY,
+    WFU_SEVERITY_LEVEL, WFU_STATUS, WFU_SUMMARY,
 };
 
 /// 告警生命周期状态。`Firing` 是缺省（未启用 `resolve` 的规则恒为 `Firing`）。
@@ -74,8 +74,10 @@ pub struct AlertLifecycle {
 #[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq, Serialize)]
 #[jumo(kind = "struct", domain = "Engine", module = "Engine.AlertOutput")]
 pub struct AlertSeverity {
-    /// 档位名（`warning` / `critical` ...）。
+    /// 档位名（`info` / `warning` / `critical`）。
     pub name: Arc<str>,
+    /// 全局级别（`info=0 < warning=1 < critical=2`），跨规则可比。
+    pub level: u8,
     /// 升级前的档位名（仅 `escalate`）。
     pub prev: Option<Arc<str>>,
     /// 生命周期事件类型。
@@ -112,12 +114,14 @@ impl AlertEvent {
 impl AlertSeverity {
     pub fn new(
         name: impl Into<Arc<str>>,
+        level: u8,
         prev: Option<impl Into<Arc<str>>>,
         event: AlertEvent,
         value: Option<f64>,
     ) -> Self {
         Self {
             name: name.into(),
+            level,
             prev: prev.map(Into::into),
             event,
             value,
@@ -428,6 +432,11 @@ impl OutputRecord {
                 DataType::Chars,
                 WFU_SEVERITY,
                 ModelValue::from(&*sev.name),
+            )));
+            record.push(FieldStorage::from_owned(Field::new(
+                DataType::Int,
+                WFU_SEVERITY_LEVEL,
+                ModelValue::from(sev.level as i64),
             )));
             if let Some(prev) = &sev.prev {
                 record.push(FieldStorage::from_owned(Field::new(

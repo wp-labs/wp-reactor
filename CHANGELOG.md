@@ -4,6 +4,21 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.13.0] — 2026-12-09
+
+### Added
+
+- **值分档新增全局级别 `__wfu_severity_level`**（`info=0 < warning=1 < critical=2`）：
+  档位名现在映射到**产品词表**的全局序数，跨规则可比（排序、`critical inhibits warning`、
+  按实体取最高级）。规则可只声明子集（如只用 `warning`/`critical`），级别仍按词表落值。
+  词表在 `wf-lang::severity::SEVERITY_SCALE`，是产品默认、不进入引擎语义。
+- `yield` 可引用 `@__wfu_severity_level`。
+
+### Changed
+
+- **档位选择改为「满足的最高全局级别」**（之前是声明顺序的最后一条）；建议按级别从低到高书写。
+- **未知档位名报错**（如 `severity urgent`）：词表为 `info < warning < critical`。
+
 ## [2.12.2] — 2026-12-09
 
 ### Fixed

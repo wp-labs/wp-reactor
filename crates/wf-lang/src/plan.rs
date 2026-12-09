@@ -248,8 +248,10 @@ pub struct ResolvePlan {
 #[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
 #[jumo(kind = "struct", domain = "Lang", module = "Lang.LangCompile")]
 pub struct SeverityPlan {
-    /// 档位名（`warning` / `critical` ...）。
+    /// 档位名（`info` / `warning` / `critical` ...）。
     pub name: String,
+    /// 全局级别（ordinal）：按产品词表映射，跨规则可比。
+    pub level: u8,
     /// 原始标签（explain / 诊断用）。
     pub label: String,
     /// 标签所属的 `on event` 步骤索引。

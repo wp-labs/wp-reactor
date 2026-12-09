@@ -317,6 +317,7 @@ fn compile_severities(
                 found.unwrap_or((usize::MAX, usize::MAX, crate::ast::Measure::Count));
             crate::plan::SeverityPlan {
                 name: t.name.clone(),
+                level: crate::severity::severity_level(&t.name).unwrap_or(0),
                 label: t.label.clone(),
                 step_index,
                 branch_index,
