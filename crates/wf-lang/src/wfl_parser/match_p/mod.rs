@@ -58,6 +58,7 @@ fn build_match_clause(
         on_event: body.on_event,
         on_close: body.on_close,
         resolve: body.resolve,
+        severities: body.severities,
         match_mode: body.match_mode,
         seq: body.seq,
         accu,

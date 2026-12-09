@@ -51,6 +51,7 @@ fn conv_close(label: &str, measure: f64, scope: Vec<Value>) -> CloseOutput {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     }
 }
 

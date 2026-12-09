@@ -64,6 +64,7 @@ fn execute_close_yield_can_reference_score() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -156,6 +157,7 @@ fn execute_close_yield_can_reference_time_system_vars() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -223,6 +225,7 @@ fn execute_close_yield_can_reference_first_match_time() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -318,6 +321,7 @@ fn execute_close_yield_can_use_count_label_inside_if_and_concat() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -430,6 +434,7 @@ fn execute_close_yield_can_use_avg_on_field() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -566,6 +571,7 @@ fn execute_close_yield_can_use_bind_alias_aggregates() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -700,6 +706,8 @@ fn execute_match_yield_can_use_bind_alias_aggregates() {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     let alert = exec.execute_match(&matched).unwrap();
@@ -807,6 +815,7 @@ fn execute_close_yield_can_use_fmt_with_count() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();

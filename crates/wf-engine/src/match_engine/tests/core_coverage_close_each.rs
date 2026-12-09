@@ -38,6 +38,7 @@ fn sample_close(close_mode: CloseMode, event_ok: bool, close_ok: bool) -> CloseO
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     }
 }
 

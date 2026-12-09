@@ -828,3 +828,73 @@ match<host:1m:fixed> {
 - 区间恢复也可以用**事件级守卫**绕过（`events { m : feed && m.cpu < 95 }`），但那是**事件级
   预过滤**：高值样本被挡在窗口外会让均值失真（幸存者偏差），恢复也会跟着偏——`&&` step 是
   正确的窗口内谓词，优先用它。
+
+### 16.5 B12 — 值分档（severity，✅ 已实施 2.12.0）
+
+**问题**：同一条规则、同一个窗口的指标值落在不同区间时，希望给出不同级别
+（`warning` / `critical`），且**升级不换告警身份**（不新增 `rule_id` / 指纹 / episode）。
+
+**结论**：分档是 **episode 的级别状态**，不是一类新的检测事件。写法是在原规则上
+加 `severity`，引擎在同一 `episode_id` 上输出 `fire` / `escalate` / `resolve`。
+
+**语法**（`match` 块内、`resolve` 之后，可多条，按声明顺序从低到高）：
+
+```wfl
+match<host:1m:fixed> {
+    on event { cpu: m.cpu | avg >= 80; }
+    resolve after 5m hysteresis 10%
+    severity warning  when cpu >= 80
+    severity critical when cpu >= 90
+    emit once
+} -> score(80.0)
+```
+
+- `severity <name> when <label> <cmp> <number>`：
+  - `<label>` 必须是 `on event` 分支标签，度量值取该分支聚合（`avg/sum/count/min/max`）；
+  - 阈值是数值字面量（可负）；
+  - 命中时取「最后一条满足」的档位（**最高档**）。
+- 必须与 `resolve` 同时出现（分档是 episode 内的级别变化）。
+- 当前仅支持事件路径规则（`on close` / `and close` 的命中由 close 路径产出，
+  升级判定尚未接入）。
+
+**语义**：
+
+1. 每个命中窗口从对应分支的累积器算当前档位（`compute_measure` 同源）；
+2. episode 记录**达到过的最高档**；本次命中刷新出更高档时，即使 `emit once`
+   也产出一条升级记录（`__wfu_alert_event = "escalate"`）；
+3. 档位**只升不降**（安全优先）；回落不降档，直到 resolved；
+4. resolved 记录带 episode 的最高档；
+5. 分档**不进入指纹**：`firing` / `escalate` / `resolved` 共用同一个 `__wfu_episode_id`。
+
+**契约扩展**（仅配置了 `severity` 的规则输出；未配置的规则逐字节不变）：
+
+| 字段 | 出现位置 | 含义 |
+|---|---|---|
+| `__wfu_severity` | fire / escalate / resolve | 当前档位名 |
+| `__wfu_prev_severity` | 仅 escalate | 升级前的档位 |
+| `__wfu_alert_event` | fire / escalate / resolve | 生命周期事件类型 |
+| `__wfu_alert_value` | fire / escalate / resolve | **告警得分**（判定档位的度量值；resolved 为峰值） |
+
+`yield` 可引用 `@__wfu_severity` / `@__wfu_prev_severity` / `@__wfu_alert_event` /
+`@__wfu_alert_value`。
+
+**实现落点**：
+
+| 层 | 文件 | 改动 |
+|---|---|---|
+| AST | `wf-lang/src/ast/match_.rs` | `SeverityTier`；`MatchClause.severities` |
+| Parser | `wf-lang/src/wfl_parser/match_p/steps.rs` | `severity <name> when ...`（可负阈值） |
+| Plan | `wf-lang/src/plan.rs` | `ResolvePlan.severities`；`SeverityPlan`（标签→步骤/分支/度量） |
+| Compiler | `wf-lang/src/compiler/match_build.rs` | `compile_severities` |
+| Checker | `wf-lang/src/checker/rules/resolve.rs` | `check_severities`（需 resolve / 标签存在 / 名称唯一 / 不支持 close 路径） |
+| CEP | `wf-cep/src/cep/{mod,window,types,expiry}.rs` | 档位求值、episode 最高档、升级发射、resolved 带档 |
+| Engine | `wf-engine/src/alert/{types,column_batch}.rs`、`executor/{match_exec,close_exec}.rs` | 契约字段（行式 + 列式） |
+| 元字段 | `wf-lang/src/wfu_meta.rs` | `__wfu_severity` 等四个 `WfuMetaField` |
+
+**注意**：`severity` 的度量值来自**命中窗口的聚合**。`score(...)` 是独立表达式，
+在 resolved 行上没有窗口累积器；需要“告警得分”时用 `__wfu_alert_value`（或
+`@__wfu_alert_value`），不要把 `score(label)` 当成分档值来源（resolved 行会取不到）。
+
+**与「按持续时长升级」的区别**：`escalate after 2h`（episode 年龄驱动）是另一条
+设计线（见 #140 的备选方案），不在值分档范围内；两者可以并存（时长升级做二次
+告警流），但不应混在同一个 PR。

@@ -4,6 +4,31 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.12.0] — 2026-12-09
+
+### Added
+
+- **WFL 值分档 `severity`：同一条告警按指标值分级，升级不换身份**。在 `match` 块内、`resolve` 之后按从低到高声明档位：
+  ```wfl
+  match<host:1m:fixed> {
+      on event { cpu: m.cpu | avg >= 80; }
+      resolve after 5m hysteresis 10%
+      severity warning  when cpu >= 80
+      severity critical when cpu >= 90
+      emit once
+  } -> score(80.0)
+  ```
+  - `<label>` 必须是 `on event` 分支标签，度量值取该分支聚合（`avg/sum/count/min/max`）；阈值是数值字面量（可负）。
+  - 命中时取「最后一条满足」的档位（最高档）；档位**只升不降**，升级即使 `emit once` 也会发一条 `escalate`。
+  - 分档需配合 `resolve`；当前仅支持事件路径规则（不支持 `on close` / `and close`）。
+- **告警生命周期契约新增 4 个字段**（仅配置 `severity` 的规则输出；未配置的规则逐字节不变）：
+  - `__wfu_severity`：当前档位名；
+  - `__wfu_prev_severity`：升级前档位（仅 `escalate` 行）；
+  - `__wfu_alert_event`：`fire` / `escalate` / `resolve`；
+  - `__wfu_alert_value`：**告警得分**（判定档位的度量值；resolved 为 episode 峰值）。
+- `yield` 可引用 `@__wfu_severity` / `@__wfu_prev_severity` / `@__wfu_alert_event` / `@__wfu_alert_value`。
+- 分档**不进入指纹**：firing / escalate / resolved 共用同一个 `__wfu_episode_id`。
+
 ## [2.11.1] — 2026-12-08
 
 ### Fixed

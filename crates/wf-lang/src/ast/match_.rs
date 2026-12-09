@@ -40,6 +40,29 @@ pub struct CloseBlock {
     pub steps: Vec<MatchStep>,
 }
 
+/// `severity <name> when <label> <cmp> <number>` — 值分档（告警升级）的一档。
+///
+/// 分档按声明顺序**从低到高**书写：窗口命中时取「最后一条满足」的档位（即最高
+/// 档）。`label` 必须是某个 `on event` 分支的标签，度量值取自该分支的聚合结果
+/// （`avg` / `sum` / `count` / `min` / `max`）。
+///
+/// 分档不进入告警指纹：升级是**同一条 episode** 上的 `severity` 字段变化，
+/// 配合 `resolve` 生命周期输出 `__wfu_severity` / `__wfu_alert_event`。
+/// 见 `docs/design/alert-lifecycle-design.md` §16.5。
+#[non_exhaustive]
+#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
+#[jumo(kind = "struct", domain = "Lang", module = "Lang.LangMatch")]
+pub struct SeverityTier {
+    /// 档位名（如 `warning` / `critical`）。
+    pub name: String,
+    /// 度量来源标签（`on event` 分支标签）。
+    pub label: String,
+    /// 与度量值比较的操作符。
+    pub cmp: CmpOp,
+    /// 阈值（数值字面量）。
+    pub threshold: f64,
+}
+
 /// `resolve after <dur> [hysteresis <pct>% | { <steps> }]` — 告警恢复条件。
 ///
 /// 恢复是 episode 的生命周期状态，不是新的检测事件：引擎在同一条告警身份上
@@ -117,6 +140,8 @@ pub struct MatchClause {
     pub on_close: Option<CloseBlock>,
     /// `resolve after ...` — 告警恢复条件（生命周期）；`None` = 旧行为。
     pub resolve: Option<ResolveClause>,
+    /// `severity <name> when ...` — 值分档（从低到高）；需要 `resolve`。
+    pub severities: Vec<SeverityTier>,
     /// Ordering mode of the `on event` block. Default: `Seq`.
     pub match_mode: MatchMode,
     /// Ordered-sequence constraints (`on event seq { ... }`): `within` / `not` /
@@ -139,6 +164,7 @@ impl MatchClause {
             on_event: Vec::new(),
             on_close: None,
             resolve: None,
+            severities: Vec::new(),
             match_mode: MatchMode::Seq,
             seq: None,
             accu: false,

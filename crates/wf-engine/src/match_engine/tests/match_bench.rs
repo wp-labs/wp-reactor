@@ -154,6 +154,8 @@ fn matched_context(trigger: Arc<Event>) -> MatchedContext {
         window_end_time_nanos: NOW + 600_000_000_000,
         machine_id: String::new(),
         trigger_event: Some(TriggerEvent::from_event(trigger)),
+        severity: None,
+        prev_severity: None,
     }
 }
 

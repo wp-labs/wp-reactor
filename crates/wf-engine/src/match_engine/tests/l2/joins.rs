@@ -55,6 +55,8 @@ fn join_snapshot_enriches_context() {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     let alert = exec
@@ -120,6 +122,8 @@ fn join_entity_from_joined_field() {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     let alert = exec
@@ -185,6 +189,8 @@ fn join_no_match_falls_through() {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     // No join match — entity falls back to "sip" from keys
@@ -250,6 +256,8 @@ fn join_anti_excludes_matching_ip() {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     // Anti join matched whitelist entry — event should be silently dropped
@@ -311,6 +319,8 @@ fn join_anti_allows_non_matching_ip() {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     // Anti join found no match — event should proceed normally
@@ -383,6 +393,7 @@ fn join_close_with_joins() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close_with_joins(&close, &wl).unwrap().unwrap();
@@ -460,6 +471,8 @@ fn join_asof_picks_latest_before_event_time() {
         window_end_time_nanos: event_time,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     let alert = exec
@@ -540,6 +553,8 @@ fn join_asof_within_filters_old_rows() {
         window_end_time_nanos: event_time,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     let alert = exec
@@ -599,6 +614,8 @@ fn join_asof_no_timestamp_support_skips() {
         window_end_time_nanos: 1_000_000_000,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     // Join produces no match, but alert still works with score=42
@@ -689,6 +706,7 @@ fn join_asof_close_uses_last_event_nanos() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close_with_joins(&close, &wl).unwrap().unwrap();
@@ -798,6 +816,7 @@ fn join_interval_inner_close_miss_suppresses() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let result = exec.execute_close_with_joins(&close, &wl).unwrap();
@@ -869,6 +888,7 @@ fn join_interval_inner_close_hit_outputs() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close_with_joins(&close, &wl).unwrap().unwrap();
@@ -939,6 +959,7 @@ fn join_plain_inner_close_miss_suppresses() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let result = exec.execute_close_with_joins(&close, &wl).unwrap();

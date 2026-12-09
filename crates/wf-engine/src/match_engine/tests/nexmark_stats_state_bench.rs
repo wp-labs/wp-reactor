@@ -248,6 +248,7 @@ fn q19_close_entry(
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     }
 }
 

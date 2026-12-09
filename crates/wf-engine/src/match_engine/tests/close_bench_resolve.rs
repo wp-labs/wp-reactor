@@ -60,6 +60,7 @@ fn plan(with_resolve: bool, after: Duration) -> MatchPlan {
             }],
             emit: wf_lang::ast::FiringEmit::Once,
             clock: Default::default(),
+            severities: Vec::new(),
         }),
         tracked_bind_aliases: HashSet::new(),
         tracked_bind_fields: HashMap::new(),

@@ -627,6 +627,7 @@ fn close_is_qualified_and_rate_limit_close_qualifying_modes() {
             row_fields: None,
             row_field_names: None,
             resolved: None,
+            severity: None,
         };
     // And mode: needs both event_ok and close_ok.
     assert!(close_is_qualified(&mk(true, true, CloseMode::And, vec![])));
@@ -698,6 +699,7 @@ fn apply_conv_filtered_separates_qualifying_and_appends_rest() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
     // Two qualifying outputs (sorted desc by scope key string) + one non-qualifying.
     let outputs = vec![
@@ -778,6 +780,7 @@ fn conv_apply_sorts_mixed_types_and_dedups_none() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
     let keys = vec![simple_key("k")];
     let plan = ConvPlan {

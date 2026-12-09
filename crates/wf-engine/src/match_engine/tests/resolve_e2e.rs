@@ -488,6 +488,8 @@ fn non_lifecycle_record_keeps_legacy_shape() {
         episode_start_time_nanos: None,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
     let rec = exec.execute_match(&ctx).expect("record");
     assert!(!rec.lifecycle.has_episode());
@@ -816,4 +818,147 @@ fn wfl_resolve_multiple_episodes_get_distinct_ids() {
         Some("1970-01-01T00:04:00.000Z")
     );
     assert_eq!(sm.episode_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 值分档（severity）：firing / escalate / resolved 契约字段 + 同一 episode 身份
+// ---------------------------------------------------------------------------
+
+const SRC_SEVERITY: &str = r#"
+rule cpu_sev {
+    events { e : metrics }
+    match<host:1m:fixed> {
+        on event { cpu: e.cpu | avg >= 80; }
+        resolve after 2m { e.cpu | avg < 80; }
+        severity warning  when cpu >= 80
+        severity critical when cpu >= 90
+    } -> score(80.0)
+    entity(host, e.host)
+    yield alerts (
+        host   = e.host,
+        status = @__wfu_status,
+    )
+}
+"#;
+
+fn record_json(rec: &OutputRecord) -> String {
+    let mut builder = AlertColumnBuilder::new_with_lifecycle(Arc::from("alerts"));
+    builder.append_record(rec).expect("append");
+    let batch = builder.finish();
+    let row = batch.iter_data_records().next().unwrap().unwrap();
+    let json = data_record_to_json_string(&row).unwrap();
+    // 行式与列式必须逐字段一致。
+    let row_json = data_record_to_json_string(&rec.to_data_record().unwrap()).unwrap();
+    assert_eq!(json, row_json, "行式/列式契约字段必须一致");
+    json
+}
+
+fn feed_matched(
+    sm: &mut CepStateMachine,
+    cpu: f64,
+    bucket: i64,
+) -> Vec<crate::match_engine::cep::MatchedContext> {
+    let mut out = Vec::new();
+    for i in 1..=3 {
+        if let crate::match_engine::cep::StepResult::Matched(ctx) =
+            sm.advance_at("e", &host_event_cpu(cpu), bucket * BUCKET + i)
+        {
+            out.push(ctx);
+        }
+    }
+    out
+}
+
+#[test]
+fn wfl_severity_firing_escalate_resolved_contract() {
+    let file = parse_wfl(SRC_SEVERITY).expect("parse");
+    let plans = compile_wfl(&file, &schemas()).expect("compile");
+    let plan = plans.into_iter().next().expect("one rule");
+    let exec = RuleExecutor::new(plan.clone());
+    let mut sm = CepStateMachine::new(
+        plan.name.clone(),
+        plan.match_plan.clone(),
+        Some("event_time".into()),
+    );
+
+    // 桶 0：avg=85 → warning 首次 firing。
+    let firing = feed_matched(&mut sm, 85.0, 0);
+    assert_eq!(firing.len(), 1, "首桶一条 firing");
+    let firing_json = record_json(&exec.execute_match(&firing[0]).unwrap());
+    assert!(
+        firing_json.contains("\"__wfu_severity\":\"warning\""),
+        "{firing_json}"
+    );
+    assert!(
+        firing_json.contains("\"__wfu_alert_event\":\"fire\""),
+        "{firing_json}"
+    );
+    assert!(
+        firing_json.contains("\"__wfu_alert_value\":85"),
+        "{firing_json}"
+    );
+    assert!(
+        !firing_json.contains("__wfu_prev_severity"),
+        "{firing_json}"
+    );
+    let episode = firing[0].episode_start_time_nanos.expect("firing 带身份");
+    let _ = sm.scan_expired_at_skip_non_alerting_unbounded(BUCKET + 1);
+
+    // 桶 1：avg=95 → critical 升级（emit once 下仍发射），同一 episode。
+    let escalations = feed_matched(&mut sm, 95.0, 1);
+    assert_eq!(escalations.len(), 1, "升级必须发射");
+    let esc_json = record_json(&exec.execute_match(&escalations[0]).unwrap());
+    assert!(
+        esc_json.contains("\"__wfu_severity\":\"critical\""),
+        "{esc_json}"
+    );
+    assert!(
+        esc_json.contains("\"__wfu_prev_severity\":\"warning\""),
+        "{esc_json}"
+    );
+    assert!(
+        esc_json.contains("\"__wfu_alert_event\":\"escalate\""),
+        "{esc_json}"
+    );
+    assert!(esc_json.contains("\"__wfu_alert_value\":95"), "{esc_json}");
+    assert_eq!(escalations[0].episode_start_time_nanos, Some(episode));
+    // 同一 episode_id
+    let ep_id = |json: &str| {
+        let key = "\"__wfu_episode_id\":\"";
+        let start = json.find(key).unwrap() + key.len();
+        json[start..start + 16].to_string()
+    };
+    assert_eq!(ep_id(&firing_json), ep_id(&esc_json), "升级不换 episode_id");
+
+    // 持续回落 → resolved 带最高档 critical。
+    let mut resolved = None;
+    for bucket in 1..8 {
+        for out in sm.scan_expired_at_skip_non_alerting_unbounded((bucket + 1) * BUCKET + 1) {
+            if out.resolved.is_some() {
+                resolved = Some(out);
+            }
+        }
+        if resolved.is_some() {
+            break;
+        }
+        let _ = feed_matched(&mut sm, 70.0, bucket + 1);
+    }
+    let rec = exec
+        .execute_close(&resolved.expect("should resolve"))
+        .unwrap()
+        .expect("resolved record");
+    let res_json = record_json(&rec);
+    assert!(
+        res_json.contains("\"__wfu_status\":\"resolved\""),
+        "{res_json}"
+    );
+    assert!(
+        res_json.contains("\"__wfu_severity\":\"critical\""),
+        "{res_json}"
+    );
+    assert!(
+        res_json.contains("\"__wfu_alert_event\":\"resolve\""),
+        "{res_json}"
+    );
+    assert_eq!(ep_id(&res_json), ep_id(&firing_json), "resolved 同身份");
 }

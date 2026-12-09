@@ -699,6 +699,8 @@ fn execute_match_with_joins_asof_scaling() {
         window_end_time_nanos: bid_ts + 600_000_000_000,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     for fast in [true, false] {

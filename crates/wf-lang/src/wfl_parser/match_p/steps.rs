@@ -21,6 +21,8 @@ pub(super) struct MatchBody {
     pub on_event: Vec<MatchStep>,
     pub on_close: Option<CloseBlock>,
     pub resolve: Option<ResolveClause>,
+    /// `severity <name> when <label> <cmp> <number>`（从低到高）。
+    pub severities: Vec<SeverityTier>,
     pub seq: Option<SeqClause>,
     pub match_mode: MatchMode,
 }
@@ -43,6 +45,7 @@ pub(super) fn parse_on_event_body(input: &mut &str) -> ModalResult<MatchBody> {
             on_event: Vec::new(),
             on_close: None,
             resolve: None,
+            severities: Vec::new(),
             seq: Some(seq),
             match_mode: MatchMode::Seq,
         })
@@ -53,6 +56,7 @@ pub(super) fn parse_on_event_body(input: &mut &str) -> ModalResult<MatchBody> {
             on_event: steps,
             on_close: None,
             resolve: None,
+            severities: Vec::new(),
             seq: None,
             match_mode: MatchMode::Any,
         })
@@ -84,6 +88,16 @@ fn parse_ordered_block(input: &mut &str) -> ModalResult<MatchBody> {
     ws_skip.parse_next(input)?;
     let mut resolve = opt(resolve_block).parse_next(input)?;
     ws_skip.parse_next(input)?;
+    // `severity <name> when ...`（可多条，从低到高）——值分档。
+    let mut severities = Vec::new();
+    loop {
+        ws_skip.parse_next(input)?;
+        match opt(severity_clause).parse_next(input)? {
+            Some(tier) => severities.push(tier),
+            None => break,
+        }
+    }
+    ws_skip.parse_next(input)?;
     // `emit once | emit every`：只能与 `resolve` 同现（生命周期概念）。
     if let Some(emit) = opt(emit_clause).parse_next(input)? {
         match resolve.as_mut() {
@@ -99,9 +113,62 @@ fn parse_ordered_block(input: &mut &str) -> ModalResult<MatchBody> {
         on_event,
         on_close,
         resolve,
+        severities,
         seq: None,
         match_mode: MatchMode::Seq,
     })
+}
+
+/// `severity <name> when <label> <cmp> <number>` —— 值分档的一档（从低到高）。
+///
+/// `label` 引用 `on event` 分支标签，阈值只接受数值字面量（可负）。
+fn severity_clause(input: &mut &str) -> ModalResult<SeverityTier> {
+    kw("severity").parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    let name = cut_err(ident)
+        .context(StrContext::Expected(StrContextValue::Description(
+            "severity name after `severity` (e.g. `warning`)",
+        )))
+        .parse_next(input)?
+        .to_string();
+    ws_skip.parse_next(input)?;
+    cut_err(kw("when"))
+        .context(StrContext::Expected(StrContextValue::Description(
+            "`when` after `severity <name>`",
+        )))
+        .parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    let label = cut_err(ident)
+        .context(StrContext::Expected(StrContextValue::Description(
+            "measure label after `when` (an `on event` branch label)",
+        )))
+        .parse_next(input)?
+        .to_string();
+    ws_skip.parse_next(input)?;
+    let cmp = cut_err(super::branch::cmp_op_step)
+        .context(StrContext::Expected(StrContextValue::Description(
+            "comparison operator after the severity label",
+        )))
+        .parse_next(input)?;
+    ws_skip.parse_next(input)?;
+    let threshold = cut_err(signed_number)
+        .context(StrContext::Expected(StrContextValue::Description(
+            "numeric threshold after the comparison",
+        )))
+        .parse_next(input)?;
+    Ok(SeverityTier {
+        name,
+        label,
+        cmp,
+        threshold,
+    })
+}
+
+/// 可带负号的数值字面量（`-5` / `90` / `0.5`）。
+fn signed_number(input: &mut &str) -> ModalResult<f64> {
+    let neg = opt(literal("-")).parse_next(input)?.is_some();
+    let n = number_literal.parse_next(input)?;
+    Ok(if neg { -n } else { n })
 }
 
 /// `emit once | emit every` —— episode 内 firing 的发射策略。
@@ -565,6 +632,36 @@ mod tests {
     fn resolve_absent_is_none() {
         let mc = match_only("match<a:1m:fixed> { on event { e | count >= 1; } }");
         assert!(mc.resolve.is_none(), "旧语法零影响");
+        assert!(mc.severities.is_empty(), "无 severity 时为空");
+    }
+
+    #[test]
+    fn severity_tiers_parse_in_order() {
+        let mc = match_only(
+            "match<a:1m:fixed> { on event { cpu: e | avg >= 80; } \
+             resolve after 2m hysteresis 10% \
+             severity warning when cpu >= 80 \
+             severity critical when cpu >= 90 }",
+        );
+        assert_eq!(mc.severities.len(), 2);
+        assert_eq!(mc.severities[0].name, "warning");
+        assert_eq!(mc.severities[0].label, "cpu");
+        assert_eq!(mc.severities[0].cmp, CmpOp::Ge);
+        assert_eq!(mc.severities[0].threshold, 80.0);
+        assert_eq!(mc.severities[1].name, "critical");
+        assert_eq!(mc.severities[1].threshold, 90.0);
+        assert!(mc.resolve.is_some());
+    }
+
+    #[test]
+    fn severity_accepts_negative_threshold() {
+        let mc = match_only(
+            "match<a:1m:fixed> { on event { t: e | avg >= 0; } \
+             resolve after 2m hysteresis 10% \
+             severity cold when t < -5 }",
+        );
+        assert_eq!(mc.severities[0].threshold, -5.0);
+        assert_eq!(mc.severities[0].cmp, CmpOp::Lt);
     }
 
     #[test]

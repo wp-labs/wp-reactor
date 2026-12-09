@@ -577,3 +577,115 @@ rule cpu_level {
 "#;
     assert_no_errors(input, &schemas());
 }
+
+// ---------------------------------------------------------------------------
+// 值分档（severity）：requires resolve / 标签存在 / 名称唯一 / 不支持 close 路径
+// ---------------------------------------------------------------------------
+
+#[test]
+fn severity_tiers_ok_and_compile_to_label_indices() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { cpu: e.count | avg >= 8; }
+        resolve after 2m hysteresis 10%
+        severity warning when cpu >= 8
+        severity critical when cpu >= 9
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &schemas());
+
+    let file = parse_wfl(input).expect("parse");
+    let plans = crate::compile_wfl(&file, &schemas()).expect("compile");
+    let sevs = &plans[0]
+        .match_plan
+        .resolve
+        .as_ref()
+        .expect("resolve")
+        .severities;
+    assert_eq!(sevs.len(), 2);
+    assert_eq!(sevs[0].name, "warning");
+    assert_eq!(sevs[0].label, "cpu");
+    assert_eq!(sevs[0].step_index, 0);
+    assert_eq!(sevs[0].branch_index, 0);
+    assert_eq!(sevs[0].measure, crate::ast::Measure::Avg);
+    assert_eq!(sevs[1].name, "critical");
+    assert_eq!(sevs[1].threshold, 9.0);
+}
+
+#[test]
+fn severity_requires_resolve_clause() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { cpu: e.count | avg >= 8; }
+        severity critical when cpu >= 9
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(
+        input,
+        &schemas(),
+        "`severity` requires a `resolve after ...` clause",
+    );
+}
+
+#[test]
+fn severity_label_must_be_an_event_branch_label() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { e.count | avg >= 8; }
+        resolve after 2m hysteresis 10%
+        severity critical when missing >= 9
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "is not a labeled `on event` branch");
+}
+
+#[test]
+fn severity_duplicate_name_rejected() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { cpu: e.count | avg >= 8; }
+        resolve after 2m hysteresis 10%
+        severity warning when cpu >= 8
+        severity warning when cpu >= 9
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "duplicate severity name `warning`");
+}
+
+#[test]
+fn severity_rejected_on_close_path() {
+    let input = r#"
+rule cpu_level {
+    events { e : auth_events }
+    match<sip:1m:fixed> {
+        on event { cpu: e.count | avg >= 8; }
+        and close { e | count >= 1; }
+        resolve after 2m hysteresis 10%
+        severity critical when cpu >= 9
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(input, &schemas(), "not supported together with `on close`");
+}

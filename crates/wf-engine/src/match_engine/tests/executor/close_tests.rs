@@ -57,6 +57,7 @@ fn execute_close_both_ok() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -107,6 +108,7 @@ fn execute_close_close_not_ok() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let result = exec.execute_close(&close).unwrap();
@@ -154,6 +156,7 @@ fn execute_close_event_not_ok() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let result = exec.execute_close(&close).unwrap();
@@ -213,6 +216,7 @@ fn execute_close_score_can_use_count_alias() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -317,6 +321,7 @@ fn execute_close_yield_nested_path_via_bind_data() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -398,6 +403,7 @@ fn execute_close_yield_nested_path_missing_bind_omits() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec.execute_close(&close).unwrap().unwrap();
@@ -514,6 +520,7 @@ fn q12_like_close() -> CloseOutput {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     }
 }
 

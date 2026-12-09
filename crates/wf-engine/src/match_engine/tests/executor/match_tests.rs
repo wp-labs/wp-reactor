@@ -153,6 +153,8 @@ fn execute_match_no_keys() {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     let alert = exec.execute_match(&matched).unwrap();
@@ -204,6 +206,8 @@ fn execute_match_composite_keys() {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     let alert = exec.execute_match(&matched).unwrap();

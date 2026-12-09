@@ -994,6 +994,7 @@ fn execute_close_missing_optional_float_field_is_omitted_not_fatal() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
 
     let alert = exec

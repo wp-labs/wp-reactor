@@ -25,9 +25,10 @@ use smol_str::SmolStr;
 use std::sync::Arc;
 
 use wf_lang::wfu_meta::{
-    WFU_CLOSE_REASON, WFU_EMIT_TIME, WFU_ENTITY_ID, WFU_ENTITY_TYPE, WFU_EPISODE_END_TIME,
-    WFU_EPISODE_ID, WFU_EPISODE_START_TIME, WFU_FIRED_AT, WFU_ID, WFU_ORIGIN, WFU_RULE_NAME,
-    WFU_SCORE, WFU_STATUS, WFU_SUMMARY,
+    WFU_ALERT_EVENT, WFU_ALERT_VALUE, WFU_CLOSE_REASON, WFU_EMIT_TIME, WFU_ENTITY_ID,
+    WFU_ENTITY_TYPE, WFU_EPISODE_END_TIME, WFU_EPISODE_ID, WFU_EPISODE_START_TIME, WFU_FIRED_AT,
+    WFU_ID, WFU_ORIGIN, WFU_PREV_SEVERITY, WFU_RULE_NAME, WFU_SCORE, WFU_SEVERITY, WFU_STATUS,
+    WFU_SUMMARY,
 };
 use wp_model_core::model::{DataRecord, DataType, Field, FieldStorage, Value as ModelValue};
 
@@ -120,6 +121,11 @@ pub(crate) struct LifecycleColumns {
     episode_id: Vec<SmolStr>,
     episode_start: Vec<Arc<str>>,
     episode_end: Vec<Arc<str>>,
+    /// 值分档列（仅配置 `severity` 的规则非空）。
+    severity: Vec<Arc<str>>,
+    prev_severity: Vec<Arc<str>>,
+    alert_event: Vec<Arc<str>>,
+    alert_value: Vec<Option<f64>>,
 }
 
 impl LifecycleColumns {
@@ -130,6 +136,10 @@ impl LifecycleColumns {
             self.episode_id.push(SmolStr::default());
             self.episode_start.push(Arc::from(""));
             self.episode_end.push(Arc::from(""));
+            self.severity.push(Arc::from(""));
+            self.prev_severity.push(Arc::from(""));
+            self.alert_event.push(Arc::from(""));
+            self.alert_value.push(None);
         }
     }
 
@@ -160,6 +170,21 @@ impl LifecycleColumns {
                 .clone()
                 .unwrap_or_else(|| Arc::from("")),
         );
+        match &lifecycle.severity {
+            Some(sev) => {
+                self.severity.push(Arc::clone(&sev.name));
+                self.prev_severity
+                    .push(sev.prev.clone().unwrap_or_else(|| Arc::from("")));
+                self.alert_event.push(Arc::from(sev.event.as_str()));
+                self.alert_value.push(sev.value);
+            }
+            None => {
+                self.severity.push(Arc::from(""));
+                self.prev_severity.push(Arc::from(""));
+                self.alert_event.push(Arc::from(""));
+                self.alert_value.push(None);
+            }
+        }
     }
 }
 
@@ -312,6 +337,43 @@ impl AlertColumnBatch {
                         DataType::Chars,
                         WFU_EPISODE_END_TIME,
                         ModelValue::from(&**end),
+                    )));
+                }
+            }
+            // 值分档：与 `to_data_record` 同序（只凭 severity 非空判定，与 episode
+            // 身份独立——分档行必然也有 identity，但这里不依赖它）。
+            if let Some(lc) = &self.lifecycle
+                && let Some(severity) = lc.severity.get(row)
+                && !severity.is_empty()
+            {
+                record.push(FieldStorage::from_owned(Field::new(
+                    DataType::Chars,
+                    WFU_SEVERITY,
+                    ModelValue::from(&**severity),
+                )));
+                if let Some(prev) = lc.prev_severity.get(row)
+                    && !prev.is_empty()
+                {
+                    record.push(FieldStorage::from_owned(Field::new(
+                        DataType::Chars,
+                        WFU_PREV_SEVERITY,
+                        ModelValue::from(&**prev),
+                    )));
+                }
+                if let Some(event) = lc.alert_event.get(row)
+                    && !event.is_empty()
+                {
+                    record.push(FieldStorage::from_owned(Field::new(
+                        DataType::Chars,
+                        WFU_ALERT_EVENT,
+                        ModelValue::from(&**event),
+                    )));
+                }
+                if let Some(Some(value)) = lc.alert_value.get(row) {
+                    record.push(FieldStorage::from_owned(Field::new(
+                        DataType::Float,
+                        WFU_ALERT_VALUE,
+                        ModelValue::from(*value),
                     )));
                 }
             }

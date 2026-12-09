@@ -32,6 +32,8 @@ fn matched_context(scope_key: Value, step: StepData) -> MatchedContext {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     }
 }
 
@@ -253,6 +255,8 @@ fn ctx_free_match_output_matches_full_ctx_bytes() {
         window_end_time_nanos: NOW,
         machine_id: String::new(),
         trigger_event: Some(TriggerEvent::from_event(Arc::new(trigger.clone()))),
+        severity: None,
+        prev_severity: None,
     };
 
     // Full 路径：手动构造窄化 ctx（键字段 + trigger_event 字段——同
@@ -405,6 +409,8 @@ fn columnar_match_output_matches_row_path() {
             ("price", num(300.0)),
             ("bidder", num(5.0)),
         ])))),
+        severity: None,
+        prev_severity: None,
     };
     let m1 = mk(1001.0, 20.0);
     let m2 = mk(1002.0, 21.0);
@@ -537,6 +543,8 @@ fn columnar_match_general_fmt_matches_row_path() {
                 },
             ),
         ])))),
+        severity: None,
+        prev_severity: None,
     };
     let m1 = mk(1001.0, 20.0, Some(300.0));
     let m2 = mk(1002.0, 21.0, None); // price 缺失 → fmt 空串（解释 None→""）
@@ -644,6 +652,8 @@ fn columnar_match_general_materialize_fail_falls_back_matches_row_path() {
             ("auction", num(auction)),
             ("price", price),
         ])))),
+        severity: None,
+        prev_severity: None,
     };
     // price 跨行类型不一致（Number vs Str）→ 物化失败 → 整批回退逐行。
     let m1 = mk(1001.0, 20.0, num(300.0));

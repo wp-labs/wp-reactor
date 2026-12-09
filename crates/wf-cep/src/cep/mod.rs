@@ -21,8 +21,8 @@ mod window;
 pub use limits::SharedLimits;
 pub use types::{
     AsofLookup, BindData, CloseOutput, CloseReason, EpisodeResolution, Event, FieldSource, JoinKey,
-    MACHINE_ID, MatchedContext, StepData, StepOutcome, StepProgress, StepResult, Value,
-    WindowLookup,
+    MACHINE_ID, MatchedContext, SeverityReading, StepData, StepOutcome, StepProgress, StepResult,
+    Value, WindowLookup,
 };
 pub use types::{EngineHashMap, EngineHashSet};
 
@@ -171,7 +171,7 @@ fn plan_memory_grows_per_event(plan: &MatchPlan) -> bool {
 /// 只记录恢复判定必需的状态；`episode_id`（内容哈希）与 `last_score` 由发射侧
 /// （wf-engine）按 `(rule, scope_key, starts_at)` 生成/回填，避免 wf-cep
 /// 反向依赖告警输出格式。见 `docs/design/alert-lifecycle-design.md` §7.1。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Episode {
     /// 首命中窗口起点（桶对齐）。
     starts_at: i64,
@@ -186,6 +186,9 @@ pub(super) struct Episode {
     /// 本 episode 是否已发过 firing 记录（`emit once` 的去重账）。
     /// 只在实际发射后置位（被限速/上限抑制的命中不占用这个额度）。
     firing_emitted: bool,
+    /// 本 episode **达到过的最高档**（值分档，M12）：旧档与它比较决定是否升级。
+    /// 升级不改变 episode 身份，也不降档（安全优先）。
+    severity: Option<SeverityReading>,
     /// 命中的实例所属 machine（墙钟恢复时没有实例可借，回填到输出）。
     machine_id: SmolStr,
 }
@@ -247,10 +250,39 @@ pub(super) fn touch_episode(
             false_since: None,
             false_since_wall: None,
             firing_emitted: false,
+            severity: None,
             machine_id: SmolStr::new(machine_id),
         },
     );
     true
+}
+
+/// 按 `severity` 档位从步骤累积器求当前档位（**最高满足档**）。
+///
+/// 档位按声明顺序从低到高；多条同时满足时取最后一条（索引最大）。
+/// 未配置分档 / 标签未解析 / 索引越界 → `None`（不发假档位）。
+pub(super) fn severity_from_states(
+    tiers: &[wf_lang::plan::SeverityPlan],
+    states: &[StepState],
+) -> Option<SeverityReading> {
+    let mut best: Option<SeverityReading> = None;
+    for (idx, tier) in tiers.iter().enumerate() {
+        let Some(step_state) = states.get(tier.step_index) else {
+            continue;
+        };
+        let Some(branch_state) = step_state.branch_states.get(tier.branch_index) else {
+            continue;
+        };
+        let value = step::compute_measure(&tier.measure, branch_state);
+        if numeric_cmp(tier.cmp, value, tier.threshold) {
+            best = Some(SeverityReading {
+                index: idx as u8,
+                name: tier.name.clone(),
+                value,
+            });
+        }
+    }
+    best
 }
 
 impl CepStateMachine {
@@ -590,8 +622,12 @@ impl CepStateMachine {
             let Some(ep) = self.episodes.get(&scope) else {
                 continue;
             };
-            let (starts_at, ends_at, machine_id) =
-                (ep.starts_at, ep.last_firing_at, ep.machine_id.clone());
+            let (starts_at, ends_at, machine_id, severity) = (
+                ep.starts_at,
+                ep.last_firing_at,
+                ep.machine_id.clone(),
+                ep.severity.clone(),
+            );
             if self.close_episode(&scope, starts_at, ends_at).is_none() {
                 continue;
             }
@@ -621,6 +657,7 @@ impl CepStateMachine {
                 resolved: Some(EpisodeResolution { starts_at, ends_at }),
                 // resolved 事件的身份由 `resolved` 携带，不再重复标 firing。
                 episode_start: None,
+                severity,
             });
         }
         out

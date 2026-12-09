@@ -234,6 +234,32 @@ pub struct ResolvePlan {
     pub emit: FiringEmit,
     /// `after` 的时钟：`Event`（默认）/ `Wall`。见设计文档 §16.2。
     pub clock: ResolveClock,
+    /// `severity <name> when <label> <cmp> <n>`：值分档（从低到高）。
+    ///
+    /// 分档是 episode 内**同一条告警**的级别变化（不进入指纹）；
+    /// 详见 §16.5 与 `SeverityPlan`。
+    pub severities: Vec<SeverityPlan>,
+}
+
+/// 编译后的一个值档：标签已解析到 `on event` 的具体步骤/分支。
+///
+/// 运行时按 `step_index` / `branch_index` 直接读累积器的当前度量
+/// （`compute_measure` 同源），因此不需要再拿标签去扫描步骤。
+#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
+#[jumo(kind = "struct", domain = "Lang", module = "Lang.LangCompile")]
+pub struct SeverityPlan {
+    /// 档位名（`warning` / `critical` ...）。
+    pub name: String,
+    /// 原始标签（explain / 诊断用）。
+    pub label: String,
+    /// 标签所属的 `on event` 步骤索引。
+    pub step_index: usize,
+    /// 标签所属的分支索引。
+    pub branch_index: usize,
+    /// 该分支的度量类型（`avg` / `sum` / ...），运行时用 `compute_measure` 求值。
+    pub measure: Measure,
+    pub cmp: CmpOp,
+    pub threshold: f64,
 }
 
 // ---------------------------------------------------------------------------

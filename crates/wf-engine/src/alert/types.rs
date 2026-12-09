@@ -23,9 +23,10 @@ pub use wf_lang::wfu_meta::WFU_PREFIX;
 // 其余 WFU_* 为 crate 内契约（本文件构造元数据列 + alert 测试导入）；
 // 对外仅经 alert/mod.rs 的 `pub use types::{AlertOrigin, OutputRecord, WFU_PREFIX, ...}` 收敛。
 pub(crate) use wf_lang::wfu_meta::{
-    WFU_CLOSE_REASON, WFU_EMIT_TIME, WFU_ENTITY_ID, WFU_ENTITY_TYPE, WFU_EPISODE_END_TIME,
-    WFU_EPISODE_ID, WFU_EPISODE_START_TIME, WFU_FIRED_AT, WFU_ID, WFU_ORIGIN, WFU_RULE_NAME,
-    WFU_SCORE, WFU_STATUS, WFU_SUMMARY,
+    WFU_ALERT_EVENT, WFU_ALERT_VALUE, WFU_CLOSE_REASON, WFU_EMIT_TIME, WFU_ENTITY_ID,
+    WFU_ENTITY_TYPE, WFU_EPISODE_END_TIME, WFU_EPISODE_ID, WFU_EPISODE_START_TIME, WFU_FIRED_AT,
+    WFU_ID, WFU_ORIGIN, WFU_PREV_SEVERITY, WFU_RULE_NAME, WFU_SCORE, WFU_SEVERITY, WFU_STATUS,
+    WFU_SUMMARY,
 };
 
 /// 告警生命周期状态。`Firing` 是缺省（未启用 `resolve` 的规则恒为 `Firing`）。
@@ -65,6 +66,63 @@ pub struct AlertLifecycle {
     pub episode_start: Option<Arc<str>>,
     /// ISO UTC：最后一次命中窗口末端（不是 resolved 发射时刻）。
     pub episode_end: Option<Arc<str>>,
+    /// 值分档（`severity`）；`None` = 未配置分档（该规则输出与引入前一致）。
+    pub severity: Option<AlertSeverity>,
+}
+
+/// 一个告警记录的值分档信息。
+#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq, Serialize)]
+#[jumo(kind = "struct", domain = "Engine", module = "Engine.AlertOutput")]
+pub struct AlertSeverity {
+    /// 档位名（`warning` / `critical` ...）。
+    pub name: Arc<str>,
+    /// 升级前的档位名（仅 `escalate`）。
+    pub prev: Option<Arc<str>>,
+    /// 生命周期事件类型。
+    pub event: AlertEvent,
+    /// “告警得分” —— 判定本档的度量值。
+    pub value: Option<f64>,
+}
+
+/// 单条告警记录在生命周期中的事件类型。
+#[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[jumo(kind = "state", domain = "Engine", module = "Engine.AlertOutput")]
+pub enum AlertEvent {
+    /// 首次 firing。
+    #[default]
+    Fire,
+    /// 同一 episode 上档位提高。
+    Escalate,
+    /// episode 结束。
+    Resolve,
+}
+
+impl AlertEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlertEvent::Fire => "fire",
+            AlertEvent::Escalate => "escalate",
+            AlertEvent::Resolve => "resolve",
+        }
+    }
+}
+
+/// `AlertSeverity` 的构造辅助：从 CEP 的档位读数转为契约结构。
+impl AlertSeverity {
+    pub fn new(
+        name: impl Into<Arc<str>>,
+        prev: Option<impl Into<Arc<str>>>,
+        event: AlertEvent,
+        value: Option<f64>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            prev: prev.map(Into::into),
+            event,
+            value,
+        }
+    }
 }
 
 impl AlertLifecycle {
@@ -75,6 +133,7 @@ impl AlertLifecycle {
             episode_id: Some(episode_id),
             episode_start: Some(episode_start),
             episode_end: None,
+            severity: None,
         }
     }
 
@@ -85,7 +144,14 @@ impl AlertLifecycle {
             episode_id: Some(episode_id),
             episode_start: Some(episode_start),
             episode_end: Some(episode_end),
+            severity: None,
         }
+    }
+
+    /// 附加值分档（链式；`None` 表示未配置分档）。
+    pub fn with_severity(mut self, severity: Option<AlertSeverity>) -> Self {
+        self.severity = severity;
+        self
     }
 
     /// 是否携带 episode 身份（= 该规则启用了 `resolve`）。
@@ -93,6 +159,11 @@ impl AlertLifecycle {
     /// 契约字段的写入以它为门：未启用生命周期的记录保持旧形状。
     pub fn has_episode(&self) -> bool {
         self.episode_id.is_some()
+    }
+
+    /// 是否携带值分档（= 该规则配置了 `severity`）。
+    pub fn has_severity(&self) -> bool {
+        self.severity.is_some()
     }
 }
 
@@ -346,6 +417,35 @@ impl OutputRecord {
                     DataType::Chars,
                     WFU_EPISODE_END_TIME,
                     ModelValue::from(&**end),
+                )));
+            }
+        }
+
+        // 值分档（仅配置了 `severity` 的规则）：与列式路径同序
+        // severity / prev_severity / alert_event / alert_value。
+        if let Some(sev) = &self.lifecycle.severity {
+            record.push(FieldStorage::from_owned(Field::new(
+                DataType::Chars,
+                WFU_SEVERITY,
+                ModelValue::from(&*sev.name),
+            )));
+            if let Some(prev) = &sev.prev {
+                record.push(FieldStorage::from_owned(Field::new(
+                    DataType::Chars,
+                    WFU_PREV_SEVERITY,
+                    ModelValue::from(&**prev),
+                )));
+            }
+            record.push(FieldStorage::from_owned(Field::new(
+                DataType::Chars,
+                WFU_ALERT_EVENT,
+                ModelValue::from(sev.event.as_str()),
+            )));
+            if let Some(value) = sev.value {
+                record.push(FieldStorage::from_owned(Field::new(
+                    DataType::Float,
+                    WFU_ALERT_VALUE,
+                    ModelValue::from(value),
                 )));
             }
         }

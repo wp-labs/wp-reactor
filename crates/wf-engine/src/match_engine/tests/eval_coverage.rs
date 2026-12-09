@@ -71,6 +71,8 @@ fn matched_with_values(values: Vec<Value>) -> MatchedContext {
         window_end_time_nanos: 1_700_000_000_000_000_000,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     }
 }
 

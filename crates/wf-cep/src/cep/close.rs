@@ -279,6 +279,7 @@ pub(super) fn evaluate_close(
         first_match_time_nanos,
         resolved: None,
         episode_start: None,
+        severity: None,
     }
 }
 

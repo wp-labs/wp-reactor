@@ -72,6 +72,7 @@ fn close_output(
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     }
 }
 

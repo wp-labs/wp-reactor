@@ -177,6 +177,7 @@ fn synthetic_close(rule_name: &str, values: &[f64], labels: &[String]) -> CloseO
         window_start_time_nanos: 0,
         window_end_time_nanos: 1_800_000_000_000,
         resolved: None,
+        severity: None,
     }
 }
 

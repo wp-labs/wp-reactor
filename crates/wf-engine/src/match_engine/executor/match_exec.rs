@@ -3,7 +3,10 @@ use std::sync::Arc;
 use smol_str::SmolStr;
 use wf_lang::ast::{Expr, FieldRef};
 
-use crate::alert::{AlertColumnBuilder, AlertLifecycle, AlertOrigin, EachRowCells, OutputRecord};
+use crate::alert::{
+    AlertColumnBuilder, AlertEvent, AlertLifecycle, AlertOrigin, AlertSeverity, EachRowCells,
+    OutputRecord,
+};
 use crate::error::CoreResult;
 use crate::match_engine::cep::{
     Event, FieldSource, MatchedContext, Value, WindowLookup, eval_field_value, field_ref_name,
@@ -502,6 +505,10 @@ impl RuleExecutor {
                                     episode_id: None,
                                     episode_start: None,
                                     episode_end: None,
+                                    severity: None,
+                                    prev_severity: None,
+                                    alert_event: None,
+                                    alert_value: None,
                                 };
                                 with_yield_eval_scope(|| {
                                     eval_yield_expr_with_meta(&field.value, ctx, yield_meta)
@@ -615,10 +622,27 @@ impl RuleExecutor {
         // 本记录是 episode 的首条 firing（`emit once`）或重复 firing（`emit every`）。
         // 身份用 episode 起点（不是本窗口起点），保证与后终的 resolved 同一个 id。
         let lifecycle = match matched.episode_start_time_nanos {
-            Some(start) => AlertLifecycle::firing(
-                Arc::from(build_episode_id(&self.plan.name, &matched.scope_key, start)),
-                Arc::from(format_nanos_utc(start)),
-            ),
+            Some(start) => {
+                let severity = matched.severity.as_ref().map(|sev| {
+                    // 携带旧档 = 本次是在同一 episode 上的升级。
+                    let event = if matched.prev_severity.is_some() {
+                        AlertEvent::Escalate
+                    } else {
+                        AlertEvent::Fire
+                    };
+                    AlertSeverity::new(
+                        sev.name.as_str(),
+                        matched.prev_severity.as_ref().map(|p| p.name.as_str()),
+                        event,
+                        Some(sev.value),
+                    )
+                });
+                AlertLifecycle::firing(
+                    Arc::from(build_episode_id(&self.plan.name, &matched.scope_key, start)),
+                    Arc::from(format_nanos_utc(start)),
+                )
+                .with_severity(severity)
+            }
             None => AlertLifecycle::default(),
         };
         let yield_fields = with_yield_eval_scope(|| -> CoreResult<Vec<(Arc<str>, Value)>> {
@@ -646,6 +670,10 @@ impl RuleExecutor {
                 episode_id: lifecycle.episode_id.as_deref(),
                 episode_start: lifecycle.episode_start.as_deref(),
                 episode_end: lifecycle.episode_end.as_deref(),
+                severity: lifecycle.severity.as_ref().map(|s| s.name.as_ref()),
+                prev_severity: lifecycle.severity.as_ref().and_then(|s| s.prev.as_deref()),
+                alert_event: lifecycle.severity.as_ref().map(|s| s.event.as_str()),
+                alert_value: lifecycle.severity.as_ref().and_then(|s| s.value),
             };
             // 预分配：yield 字段数静态已知——`Vec::from_iter` 对 filter_map
             // 迭代器无法预知长度，每事件渐进扩容（nexmark_hotpath 采样热点

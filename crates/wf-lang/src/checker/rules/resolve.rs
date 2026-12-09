@@ -286,6 +286,85 @@ fn check_mirrors_event_steps(
     }
 }
 
+/// `severity <name> when <label> <cmp> <n>` 校验（值分档）。
+///
+/// 约束：
+/// - 必须伴随 `resolve`（分档是 episode 内的级别变化，不是新告警）；
+/// - 只能是事件路径规则（带 `on close` / `and close` 的命中在 close 路径产出，
+///   当前不上报升级）；
+/// - `label` 必须是 `on event` 分支标签（唯一，已由步骤校验保证）；
+/// - 档位名非空且互不重复；阈值有限。
+///
+/// 档位按声明顺序**从低到高**；命中时取“最后一条满足”的档位（即最高档）。
+pub(crate) fn check_severities(
+    match_clause: &MatchClause,
+    rule_name: &str,
+    errors: &mut Vec<CheckError>,
+) {
+    let tiers = &match_clause.severities;
+    if tiers.is_empty() {
+        return;
+    }
+    if match_clause.resolve.is_none() {
+        error(
+            errors,
+            rule_name,
+            "`severity` requires a `resolve after ...` clause: value tiers are lifecycle \
+             states of the same alert, not new detections",
+        );
+    }
+    if match_clause.on_close.is_some() {
+        error(
+            errors,
+            rule_name,
+            "`severity` is not supported together with `on close` / `and close`: those rules \
+             emit from the close path, where per-episode tier transitions are not tracked yet",
+        );
+    }
+
+    let event_labels: HashSet<&str> = match_clause
+        .on_event
+        .iter()
+        .flat_map(|s| s.branches.iter())
+        .filter_map(|b| b.label.as_deref())
+        .collect();
+
+    let mut names_seen: HashSet<&str> = HashSet::new();
+    for tier in tiers {
+        if tier.name.is_empty() {
+            error(errors, rule_name, "`severity` name must not be empty");
+        }
+        if !names_seen.insert(tier.name.as_str()) {
+            error(
+                errors,
+                rule_name,
+                format!("duplicate severity name `{}`", tier.name),
+            );
+        }
+        if !event_labels.contains(tier.label.as_str()) {
+            error(
+                errors,
+                rule_name,
+                format!(
+                    "`severity` label `{}` is not a labeled `on event` branch; add a label \
+                     (`cpu: m.cpu | avg >= 80;`) and reference it",
+                    tier.label
+                ),
+            );
+        }
+        if !tier.threshold.is_finite() {
+            error(
+                errors,
+                rule_name,
+                format!(
+                    "`severity` threshold for `{}` must be a finite number",
+                    tier.name
+                ),
+            );
+        }
+    }
+}
+
 fn error(errors: &mut Vec<CheckError>, rule_name: &str, message: impl Into<String>) {
     errors.push(CheckError {
         severity: Severity::Error,

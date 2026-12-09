@@ -1145,6 +1145,7 @@ fn close_output(rule: &str, scope_key: Vec<Value>, label: &str, measure: f64) ->
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     }
 }
 
@@ -1193,6 +1194,8 @@ fn simple_matched(rule: &str, scope_key: Vec<Value>, event: &Event, ts: i64) -> 
         window_end_time_nanos: 0,
         machine_id: "".into(),
         trigger_event: Some(TriggerEvent::from_event(Arc::new(event.clone()))),
+        severity: None,
+        prev_severity: None,
     }
 }
 

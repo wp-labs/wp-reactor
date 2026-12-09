@@ -612,6 +612,7 @@ fn check_stage(
         rule_name,
         errors,
     );
+    resolve::check_severities(match_clause, rule_name, errors);
 
     // `on event<accu>` — within-window accumulation: scoped to a single `on event`
     // step with no close block and no seq chain (multi-step accumulation and

@@ -190,6 +190,12 @@ pub struct MatchedContext {
     /// `resolve`，发射侧据此写 `__wfu_status` / `__wfu_episode_id` /
     /// `__wfu_episode_start_time`；`None` = 未启用生命周期（字段全部缺省）。
     pub episode_start_time_nanos: Option<i64>,
+    /// 值分档：本次命中的当前档位。`None` = 未配置 `severity`（或分档标签无值）。
+    /// 发射侧据此写 `__wfu_severity` / `__wfu_alert_value` / `__wfu_alert_event`。
+    pub severity: Option<SeverityReading>,
+    /// 本次命中触发了**升级**（同一条 episode 上档位提高）时的旧档位。
+    /// `Some` → 发射侧写 `__wfu_alert_event = "escalate"` 与 `__wfu_prev_severity`。
+    pub prev_severity: Option<SeverityReading>,
     pub machine_id: String,
     /// The row that triggered this match (on-event fire). Owned trigger row
     /// (M3 §11.6): deferred-match fires carry a projected columnar snapshot
@@ -262,6 +268,18 @@ pub struct EpisodeResolution {
     pub ends_at: i64,
 }
 
+/// 一个值档的当前读数（值分档 / 告警升级）。
+///
+/// `index` 是 `severity` 声明顺序（0 = 最低档），仅用于比较；`name` 是写进
+/// 契约的档位名；`value` 是判定该档的度量值（“告警得分”）。
+#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
+#[jumo(kind = "struct", domain = "Engine", module = "Engine.MatchEngine")]
+pub struct SeverityReading {
+    pub index: u8,
+    pub name: String,
+    pub value: f64,
+}
+
 /// Output produced when an instance is closed (by timeout, flush, or eos).
 #[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq)]
 #[jumo(kind = "struct", domain = "Engine", module = "Engine.MatchEngine")]
@@ -323,6 +341,9 @@ pub struct CloseOutput {
     /// resolved 无法配对（§16.1）。close-less 规则的 firing 走事件路径，这里恒为
     /// `None`。
     pub episode_start: Option<i64>,
+    /// resolved 记录应携带的档位（episode 内**达到过的最高档**，值分档）。
+    /// `None` = 规则未配置 `severity`（或从未命中过任何档）。
+    pub severity: Option<SeverityReading>,
 }
 
 // ---------------------------------------------------------------------------

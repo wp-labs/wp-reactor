@@ -1280,6 +1280,7 @@ fn build_stats_close_output(
         window_end_time_nanos: window_end,
         first_match_time_nanos: None,
         resolved: None,
+        severity: None,
     }
 }
 

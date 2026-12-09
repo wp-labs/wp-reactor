@@ -183,6 +183,12 @@ impl CepStateMachine {
                 );
                 // 限定性必须在限速**之前**判定（`rate_limit_close` 会改写 close_ok）。
                 let qualified = close_is_qualified(&output) || fired;
+                // resolved 记录携带 episode 达到过的最高档（值分档）。必须在
+                // `update_episode_on_close` 移表前取。
+                let episode_severity = self
+                    .episodes
+                    .get(&key.scope_key)
+                    .and_then(|ep| ep.severity.clone());
                 let resolved = self.update_episode_on_close(
                     &key.scope_key,
                     window_start,
@@ -201,6 +207,9 @@ impl CepStateMachine {
                     output.episode_start = self.episodes.get(&key.scope_key).map(|ep| ep.starts_at);
                 }
                 output.resolved = resolved;
+                if output.resolved.is_some() {
+                    output.severity = episode_severity;
+                }
                 self.rate_limit_close(&mut output, current_expire);
                 results.push(output);
             }
@@ -379,6 +388,10 @@ impl CepStateMachine {
                     self.processing_wall_nanos,
                 );
                 let qualified = close_is_qualified(&output) || fired;
+                let episode_severity = self
+                    .episodes
+                    .get(&key.scope_key)
+                    .and_then(|ep| ep.severity.clone());
                 let resolved = self.update_episode_on_close(
                     &key.scope_key,
                     window_start,
@@ -391,6 +404,9 @@ impl CepStateMachine {
                     output.episode_start = self.episodes.get(&key.scope_key).map(|ep| ep.starts_at);
                 }
                 output.resolved = resolved;
+                if output.resolved.is_some() {
+                    output.severity = episode_severity;
+                }
                 self.rate_limit_close(&mut output, wm);
                 results.push(output);
             }

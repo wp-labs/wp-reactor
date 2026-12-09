@@ -325,6 +325,7 @@ async fn conv_stage_emits_sealed_close_to_sink() {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     };
     conv_tx
         .send(crate::engine_task::ConvCloseBatch {
@@ -449,6 +450,7 @@ fn conv_stage_test_close() -> wf_engine::match_engine::CloseOutput {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     }
 }
 

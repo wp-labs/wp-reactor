@@ -97,6 +97,16 @@ enum EvictOutcome {
 /// `instance`（`&mut machine.instances[k]`）在推进期一直存活，机器侧其余字段与它
 /// 不重叠，故可单独借出并随 [`Instance`] 一起传给各阶段 helper：发射限速/闭锁、
 /// 计划与规则名、expiry 簿记各一组。
+/// `note_firing` 的发射决策：本次命中携带的档位信息。
+///
+/// 普通 firing：`prev_severity = None`；升级（同 episode 上提高档位）：
+/// `prev_severity = Some(旧档)`，发射侧据此写 `__wfu_alert_event = "escalate"`。
+#[derive(Debug, Default)]
+struct FireInfo {
+    severity: Option<super::SeverityReading>,
+    prev_severity: Option<super::SeverityReading>,
+}
+
 struct AdvanceView<'a> {
     limits: Option<&'a LimitsPlan>,
     shared: &'a Option<std::sync::Arc<SharedLimits>>,
@@ -148,21 +158,25 @@ impl AdvanceView<'_> {
         );
     }
 
-    /// 事件路径命中：建立/刷新 episode，返回本次是否应发射 firing 记录。
+    /// 事件路径命中：建立/刷新 episode，返回本次应发射的上下文（`None` = 不发射）。
     ///
     /// episode 在**首个命中桶**就开场（阶段 A），因此“新开场”就等于“本 episode
     /// 还没发过 firing”——这是 `emit once` 去重的依据。被 `max_instances` 拒收时
-    /// 没有表项，此处返回 `true`（告警宁多报也不漏，恢复由消费侧 watchdog 兜底）。
+    /// 没有表项，此处返回 `Some`（告警宁多报也不漏，恢复由消费侧 watchdog 兜底）。
+    ///
+    /// 值分档（`severity`）：本 episode 记录**达到过的最高档**；本次命中若能刷新
+    /// 更高档，则即使 `emit once` 也产出一次发射（升级事件，同一条 episode）。
     fn note_firing(
         &mut self,
         scope: &ScopeKey,
         window_start: i64,
         window_end: i64,
         machine_id: &str,
-    ) -> bool {
+        current_severity: Option<super::SeverityReading>,
+    ) -> Option<FireInfo> {
         let Some(resolve) = self.plan.resolve.as_ref() else {
             // 未启用生命周期：逐窗发射，与引入 `resolve` 前完全一致。
-            return true;
+            return Some(FireInfo::default());
         };
         let max_instances = self.limits.and_then(|l| l.max_instances);
         let is_new = super::touch_episode(
@@ -176,13 +190,45 @@ impl AdvanceView<'_> {
             machine_id,
             true,
         );
-        if resolve.emit == FiringEmit::Every || is_new {
-            return true;
+        if is_new {
+            if let Some(ep) = self.episodes.get_mut(scope) {
+                ep.severity = current_severity.clone();
+            }
+            return Some(FireInfo {
+                severity: current_severity,
+                prev_severity: None,
+            });
         }
-        self.episodes
+        // 已存在 episode：比较档位（只升不降）。刷新出更高档 → 强制发射一次升级。
+        let prev = self.episodes.get(scope).and_then(|ep| ep.severity.clone());
+        if let Some(cur) = current_severity.as_ref()
+            && prev.as_ref().is_none_or(|p| cur.index > p.index)
+        {
+            if let Some(ep) = self.episodes.get_mut(scope) {
+                ep.severity = Some(cur.clone());
+            }
+            if prev.is_some() {
+                return Some(FireInfo {
+                    severity: current_severity,
+                    prev_severity: prev,
+                });
+            }
+        }
+        if resolve.emit == FiringEmit::Every {
+            return Some(FireInfo {
+                severity: current_severity,
+                prev_severity: None,
+            });
+        }
+        let allow = self
+            .episodes
             .get(scope)
             .map(|ep| !ep.firing_emitted)
-            .unwrap_or(true)
+            .unwrap_or(true);
+        allow.then_some(FireInfo {
+            severity: current_severity,
+            prev_severity: None,
+        })
     }
 
     /// 确认本次命中真的产出了 firing（被限速/上限抑制的不占用 `emit once` 额度）。
@@ -196,6 +242,7 @@ impl AdvanceView<'_> {
     ///
     /// `trigger_event` 只在 `plan.trigger_event_needed` 时物化（Q5/Q7/Q12/Q13 每
     /// 事件命中 fire 的热路径，2026-08 起免全量 `to_event()` clone）。
+    #[allow(clippy::too_many_arguments)] // 视图/实例/键/时间/事件/触发/档位上下文 7 组参数
     fn matched_context<E: FieldSource>(
         &self,
         instance: &mut Instance,
@@ -203,6 +250,8 @@ impl AdvanceView<'_> {
         now_nanos: i64,
         event: &E,
         trigger: Option<&TriggerEvent>,
+        severity: Option<super::SeverityReading>,
+        prev_severity: Option<super::SeverityReading>,
     ) -> MatchedContext {
         let plan = self.plan;
         let (evidence_first, evidence_last) =
@@ -231,6 +280,8 @@ impl AdvanceView<'_> {
                 .resolve
                 .as_ref()
                 .and_then(|_| self.episodes.get(skey).map(|ep| ep.starts_at)),
+            severity,
+            prev_severity,
             // trigger_event 只在 score/entity/yield + join 左字段 + where
             // 引用非 key 字段时需要（编译器 compute_trigger_event_needed）。
             // 不需要时跳过 per-fire `event.to_event()` 全量 clone——
@@ -341,7 +392,7 @@ fn advance_any_mode<E: FieldSource>(
                 }
             }
         }
-        let ctx = view.matched_context(instance, skey, now_nanos, event, trigger);
+        let ctx = view.matched_context(instance, skey, now_nanos, event, trigger, None, None);
         if plan.accu {
             // `on event<accu>` — keep accumulating across fires.
             instance.rearm(plan);
@@ -525,11 +576,17 @@ fn emit_phase<E: FieldSource>(
         // 生命周期（B2）：episode 在首个命中桶就开场（firing 记录据此带 episode 身份），
         // 并判定本次是否应发射——`emit once` 下同一 episode 只发一条。
         // 先于限速判定：限速只影响“发不发”，不影响“条件是否成立”/episode 刷新。
-        let allow_emit = view.note_firing(
+        // 值分档：从累积器算当前档位；升级（更高档）会强制发射一次。
+        let current_severity = plan
+            .resolve
+            .as_ref()
+            .and_then(|r| super::severity_from_states(&r.severities, &instance.step_states));
+        let emit_info = view.note_firing(
             skey,
             window_start.unwrap_or(now_nanos),
             now_nanos,
             &instance.machine_id,
+            current_severity,
         );
         // Rate limiting check before emitting
         if let Some(on_exceed) = view.throttle_exceeded(now_nanos) {
@@ -553,7 +610,7 @@ fn emit_phase<E: FieldSource>(
                 }
             }
         }
-        if !allow_emit {
+        if emit_info.is_none() {
             // `emit once`：本 episode 已发过 firing（或同一窗口内重复命中）——
             // 只刷新生命周期与实例状态，不重复产出记录（避免消费侧重复通知）。
             let reset_at = window_start.unwrap_or(now_nanos);
@@ -561,10 +618,19 @@ fn emit_phase<E: FieldSource>(
             view.push_expiry(instance_key, reset_at);
             return StepResult::Accumulate;
         }
+        let fire = emit_info.unwrap_or_default();
         view.mark_firing_emitted(skey);
         // No close steps → M14 backward compat: Matched + reset, or
         // `on event<accu>` rearm (keep accumulating across fires).
-        let ctx = view.matched_context(instance, skey, now_nanos, event, trigger);
+        let ctx = view.matched_context(
+            instance,
+            skey,
+            now_nanos,
+            event,
+            trigger,
+            fire.severity,
+            fire.prev_severity,
+        );
         if plan.accu {
             // `on event<accu>` — keep accumulating across fires.
             instance.rearm(plan);
@@ -590,7 +656,7 @@ fn emit_phase<E: FieldSource>(
             }
         }
         instance.event_emitted = true;
-        let ctx = view.matched_context(instance, skey, now_nanos, event, trigger);
+        let ctx = view.matched_context(instance, skey, now_nanos, event, trigger, None, None);
         StepResult::Matched(ctx)
     } else {
         // AND mode: mark event_ok, keep accumulating

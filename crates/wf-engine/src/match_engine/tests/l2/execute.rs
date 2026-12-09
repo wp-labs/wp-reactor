@@ -61,6 +61,8 @@ fn execute_match_without_joins_still_works() {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     };
 
     // Old API still works

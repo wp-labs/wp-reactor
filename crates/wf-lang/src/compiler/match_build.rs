@@ -84,10 +84,15 @@ pub(super) fn compile_match(
             .collect()
     };
 
-    let resolve = mc
-        .resolve
-        .as_ref()
-        .map(|r| compile_resolve(r, &event_steps, inject_implicit_stage_labels, lets));
+    let resolve = mc.resolve.as_ref().map(|r| {
+        compile_resolve(
+            r,
+            &mc.severities,
+            &event_steps,
+            inject_implicit_stage_labels,
+            lets,
+        )
+    });
 
     MatchPlan {
         keys,
@@ -268,6 +273,7 @@ fn compile_branch(
 /// `resolve after ...` → [`ResolvePlan`]。`hysteresis` 形态在此展开为显式步骤。
 fn compile_resolve(
     r: &crate::ast::ResolveClause,
+    tiers: &[crate::ast::SeverityTier],
     event_steps: &[StepPlan],
     inject_implicit_stage_labels: bool,
     lets: &[crate::ast::LetDecl],
@@ -286,7 +292,40 @@ fn compile_resolve(
         steps,
         emit: r.emit,
         clock: r.clock,
+        severities: compile_severities(tiers, event_steps),
     }
+}
+
+/// 把 `severity <name> when <label> ...` 解析到具体的 `on event` 步骤/分支。
+///
+/// checker 保证标签存在且唯一；这里对未命中标签做防御（`step_index = MAX`），
+/// 运行时遇到越界索引一律视为“无分档”，不会 panic。
+fn compile_severities(
+    tiers: &[crate::ast::SeverityTier],
+    event_steps: &[StepPlan],
+) -> Vec<crate::plan::SeverityPlan> {
+    tiers
+        .iter()
+        .map(|t| {
+            let found = event_steps.iter().enumerate().find_map(|(si, step)| {
+                step.branches
+                    .iter()
+                    .position(|b| b.label.as_deref() == Some(t.label.as_str()))
+                    .map(|bi| (si, bi, step.branches[bi].agg.measure))
+            });
+            let (step_index, branch_index, measure) =
+                found.unwrap_or((usize::MAX, usize::MAX, crate::ast::Measure::Count));
+            crate::plan::SeverityPlan {
+                name: t.name.clone(),
+                label: t.label.clone(),
+                step_index,
+                branch_index,
+                measure,
+                cmp: t.cmp,
+                threshold: t.threshold,
+            }
+        })
+        .collect()
 }
 
 /// `hysteresis <pct>%` 展开：镜像唯一 fire 步骤并翻转比较符 / 缩放阈值。

@@ -20,6 +20,15 @@ pub const WFU_EPISODE_ID: &str = "__wfu_episode_id";
 pub const WFU_EPISODE_START_TIME: &str = "__wfu_episode_start_time";
 /// episode 结束（最后一次命中窗口末端，ISO UTC）。
 pub const WFU_EPISODE_END_TIME: &str = "__wfu_episode_end_time";
+/// 当前档位名（值分档）：`"warning"` / `"critical"` ...。仅配置了
+/// `severity` 的规则输出。
+pub const WFU_SEVERITY: &str = "__wfu_severity";
+/// 升级前的档位名（仅 `__wfu_alert_event = "escalate"` 行携带）。
+pub const WFU_PREV_SEVERITY: &str = "__wfu_prev_severity";
+/// 生命周期事件类型：`"fire"` / `"escalate"` / `"resolve"`。
+pub const WFU_ALERT_EVENT: &str = "__wfu_alert_event";
+/// “告警得分”——判定当前档位的度量值（如窗口均值）。
+pub const WFU_ALERT_VALUE: &str = "__wfu_alert_value";
 
 #[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[jumo(kind = "state", domain = "Lang", module = "Lang.LangExpr")]
@@ -38,6 +47,10 @@ pub enum WfuMetaField {
     EpisodeId,
     EpisodeStartTime,
     EpisodeEndTime,
+    Severity,
+    PrevSeverity,
+    AlertEvent,
+    AlertValue,
 }
 
 pub const WFU_META_FIELDS: &[WfuMetaField] = &[
@@ -55,6 +68,10 @@ pub const WFU_META_FIELDS: &[WfuMetaField] = &[
     WfuMetaField::EpisodeId,
     WfuMetaField::EpisodeStartTime,
     WfuMetaField::EpisodeEndTime,
+    WfuMetaField::Severity,
+    WfuMetaField::PrevSeverity,
+    WfuMetaField::AlertEvent,
+    WfuMetaField::AlertValue,
 ];
 
 #[derive(::jumo_derive::Jumo, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,6 +107,10 @@ impl WfuMetaField {
             WFU_EPISODE_ID => Some(Self::EpisodeId),
             WFU_EPISODE_START_TIME => Some(Self::EpisodeStartTime),
             WFU_EPISODE_END_TIME => Some(Self::EpisodeEndTime),
+            WFU_SEVERITY => Some(Self::Severity),
+            WFU_PREV_SEVERITY => Some(Self::PrevSeverity),
+            WFU_ALERT_EVENT => Some(Self::AlertEvent),
+            WFU_ALERT_VALUE => Some(Self::AlertValue),
             _ => None,
         }
     }
@@ -110,12 +131,16 @@ impl WfuMetaField {
             Self::EpisodeId => WFU_EPISODE_ID,
             Self::EpisodeStartTime => WFU_EPISODE_START_TIME,
             Self::EpisodeEndTime => WFU_EPISODE_END_TIME,
+            Self::Severity => WFU_SEVERITY,
+            Self::PrevSeverity => WFU_PREV_SEVERITY,
+            Self::AlertEvent => WFU_ALERT_EVENT,
+            Self::AlertValue => WFU_ALERT_VALUE,
         }
     }
 
     pub fn base_type(self) -> BaseType {
         match self {
-            Self::Score => BaseType::Float,
+            Self::Score | Self::AlertValue => BaseType::Float,
             Self::Id
             | Self::RuleName
             | Self::EntityType
@@ -128,7 +153,10 @@ impl WfuMetaField {
             | Self::Status
             | Self::EpisodeId
             | Self::EpisodeStartTime
-            | Self::EpisodeEndTime => BaseType::Chars,
+            | Self::EpisodeEndTime
+            | Self::Severity
+            | Self::PrevSeverity
+            | Self::AlertEvent => BaseType::Chars,
         }
     }
 

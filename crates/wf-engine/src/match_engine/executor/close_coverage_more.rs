@@ -149,6 +149,7 @@ fn close_output(event_step_data: Vec<StepData>, close_step_data: Vec<StepData>) 
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     }
 }
 
@@ -345,6 +346,7 @@ fn resolved_close_emits_lifecycle_contract() {
         steps: vec![],
         emit: wf_lang::ast::FiringEmit::Once,
         clock: Default::default(),
+        severities: Vec::new(),
     });
     let exec = RuleExecutor::new(plan);
     assert!(exec.lifecycle_enabled());

@@ -288,6 +288,7 @@ fn make_close(scope: Vec<Value>, m: f64) -> CloseOutput {
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     }
 }
 

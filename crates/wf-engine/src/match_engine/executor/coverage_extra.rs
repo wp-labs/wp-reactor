@@ -206,6 +206,8 @@ fn default_matched_context() -> MatchedContext {
         window_end_time_nanos: 0,
         machine_id: String::new(),
         trigger_event: None,
+        severity: None,
+        prev_severity: None,
     }
 }
 
@@ -257,6 +259,7 @@ fn close_output(
         row_fields: None,
         row_field_names: None,
         resolved: None,
+        severity: None,
     }
 }
 

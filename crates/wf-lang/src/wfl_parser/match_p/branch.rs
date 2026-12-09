@@ -221,7 +221,7 @@ fn measure(input: &mut &str) -> ModalResult<Measure> {
     .parse_next(input)
 }
 
-fn cmp_op_step(input: &mut &str) -> ModalResult<CmpOp> {
+pub(super) fn cmp_op_step(input: &mut &str) -> ModalResult<CmpOp> {
     alt((
         literal("==").value(CmpOp::Eq),
         literal("!=").value(CmpOp::Ne),

@@ -3,7 +3,9 @@ use std::sync::Arc;
 use smol_str::SmolStr;
 use wf_lang::ast::{CloseMode, Expr, FieldRef};
 
-use crate::alert::{AlertColumnBuilder, AlertLifecycle, AlertOrigin, OutputRecord};
+use crate::alert::{
+    AlertColumnBuilder, AlertEvent, AlertLifecycle, AlertOrigin, AlertSeverity, OutputRecord,
+};
 use crate::error::CoreResult;
 use crate::match_engine::cep::{
     CloseOutput, CloseReason, Event, StepData, Value, WindowLookup, eval_field_value,
@@ -261,15 +263,26 @@ impl RuleExecutor {
         // 3) 无生命周期（未声明 `resolve`，或事件路径已带上身份）。
         // 先算出再喂给 yield_meta，使 yield 表达式能引用 `@__wfu_status` 等。
         let lifecycle = match close.resolved {
-            Some(res) => AlertLifecycle::resolved(
-                Arc::from(build_episode_id(
-                    &self.plan.name,
-                    &close.scope_key,
-                    res.starts_at,
-                )),
-                Arc::from(format_nanos_utc(res.starts_at)),
-                Arc::from(format_nanos_utc(res.ends_at)),
-            ),
+            Some(res) => {
+                let severity = close.severity.as_ref().map(|sev| {
+                    AlertSeverity::new(
+                        sev.name.as_str(),
+                        None::<&str>,
+                        AlertEvent::Resolve,
+                        Some(sev.value),
+                    )
+                });
+                AlertLifecycle::resolved(
+                    Arc::from(build_episode_id(
+                        &self.plan.name,
+                        &close.scope_key,
+                        res.starts_at,
+                    )),
+                    Arc::from(format_nanos_utc(res.starts_at)),
+                    Arc::from(format_nanos_utc(res.ends_at)),
+                )
+                .with_severity(severity)
+            }
             None => match close.episode_start {
                 Some(start) => AlertLifecycle::firing(
                     Arc::from(build_episode_id(&self.plan.name, &close.scope_key, start)),
@@ -303,6 +316,10 @@ impl RuleExecutor {
                 emit_time_nanos: Some(emit_time_nanos),
                 first_match_time_nanos: close.first_match_time_nanos,
                 time_format: Some(self.output_config().time_format.as_str()),
+                severity: lifecycle.severity.as_ref().map(|s| s.name.as_ref()),
+                prev_severity: lifecycle.severity.as_ref().and_then(|s| s.prev.as_deref()),
+                alert_event: lifecycle.severity.as_ref().map(|s| s.event.as_str()),
+                alert_value: lifecycle.severity.as_ref().and_then(|s| s.value),
             };
             // 预分配：yield 字段数静态已知——`Vec::from_iter` 对 filter_map
             // 迭代器无法预知长度，每次渐进扩容（match/close 输出热路径，
@@ -747,6 +764,10 @@ impl RuleExecutor {
                                     episode_id: None,
                                     episode_start: None,
                                     episode_end: None,
+                                    severity: None,
+                                    prev_severity: None,
+                                    alert_event: None,
+                                    alert_value: None,
                                 };
                                 with_yield_eval_scope(|| {
                                     eval_yield_expr_with_meta(general, ctx, yield_meta)

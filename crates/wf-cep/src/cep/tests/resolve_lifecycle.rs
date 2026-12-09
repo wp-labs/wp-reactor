@@ -61,6 +61,7 @@ fn plan(fire: f64, after: Duration, recover: f64) -> MatchPlan {
             steps: vec![step(branch("e", Measure::Count, CmpOp::Le, recover))],
             emit: FiringEmit::Once,
             clock: Default::default(),
+            severities: Vec::new(),
         }),
         tracked_bind_aliases: Default::default(),
         tracked_bind_fields: Default::default(),
@@ -850,6 +851,7 @@ fn conv_does_not_swallow_resolved_outputs() {
             starts_at: 0,
             ends_at: NS,
         }),
+        severity: None,
     };
 
     let conv = ConvPlan {
@@ -912,6 +914,7 @@ fn interval_plan(after: Duration) -> MatchPlan {
         }],
         emit: FiringEmit::Once,
         clock: Default::default(),
+        severities: Vec::new(),
     });
     plan
 }
@@ -1090,6 +1093,7 @@ fn resolve_and_step_requires_all_predicates_to_hold() {
         }],
         emit: FiringEmit::Once,
         clock: Default::default(),
+        severities: Vec::new(),
     });
     let mut sm = CepStateMachine::new("r".into(), plan, None);
 
@@ -1109,4 +1113,126 @@ fn resolve_and_step_requires_all_predicates_to_hold() {
         .filter_map(|o| o.resolved)
         .collect();
     assert_eq!(resolved.len(), 1, "AND 恢复条件两谓词同时成立才恢复");
+}
+
+// ---------------------------------------------------------------------------
+// 值分档（severity）：升级不换身份，档位只升不降，resolved 带最高档
+// ---------------------------------------------------------------------------
+
+fn severity_plan(after: Duration) -> MatchPlan {
+    let mut fire = cpu_branch(CmpOp::Ge, 80.0);
+    fire.label = Some("cpu".into());
+    let mut p = plan(3.0, after, 1.0);
+    p.event_steps = vec![step(fire)];
+    p.resolve = Some(ResolvePlan {
+        after,
+        hysteresis_percent: None,
+        steps: vec![step(cpu_branch(CmpOp::Lt, 80.0))],
+        emit: FiringEmit::Once,
+        clock: Default::default(),
+        severities: vec![
+            wf_lang::plan::SeverityPlan {
+                name: "warning".into(),
+                label: "cpu".into(),
+                step_index: 0,
+                branch_index: 0,
+                measure: Measure::Avg,
+                cmp: CmpOp::Ge,
+                threshold: 80.0,
+            },
+            wf_lang::plan::SeverityPlan {
+                name: "critical".into(),
+                label: "cpu".into(),
+                step_index: 0,
+                branch_index: 0,
+                measure: Measure::Avg,
+                cmp: CmpOp::Ge,
+                threshold: 90.0,
+            },
+        ],
+    });
+    p
+}
+
+/// 在第 `bucket` 个桶注入一条事件，返回首次命中。
+fn first_matched(
+    sm: &mut CepStateMachine,
+    sip: &str,
+    bucket: u64,
+    cpu: f64,
+) -> Option<crate::cep::MatchedContext> {
+    for i in 1..=4 {
+        if let StepResult::Matched(ctx) =
+            sm.advance_at("e", &ev_cpu(sip, cpu), bucket_ts(bucket, i))
+        {
+            return Some(ctx);
+        }
+    }
+    None
+}
+
+#[test]
+fn severity_escalates_on_same_episode_and_never_downgrades() {
+    let mut sm = CepStateMachine::new("r".into(), severity_plan(Duration::from_secs(120)), None);
+
+    // 桶 0：avg=85 → warning（首条 firing）。
+    let first = first_matched(&mut sm, "10.0.0.1", 0, 85.0).expect("should fire");
+    let ep = first.episode_start_time_nanos.expect("lifecycle");
+    assert_eq!(
+        first.severity.as_ref().map(|s| s.name.as_str()),
+        Some("warning")
+    );
+    assert!(first.prev_severity.is_none());
+    let _ = close_bucket(&mut sm, 0);
+
+    // 桶 1：avg=95 → critical 升级（emit once 下仍要发一条升级事件）。
+    let second = first_matched(&mut sm, "10.0.0.1", 1, 95.0).expect("escalation must emit");
+    assert_eq!(
+        second.severity.as_ref().map(|s| s.name.as_str()),
+        Some("critical")
+    );
+    assert_eq!(
+        second.prev_severity.as_ref().map(|s| s.name.as_str()),
+        Some("warning"),
+        "升级事件必须带旧档"
+    );
+    assert_eq!(second.episode_start_time_nanos, Some(ep), "升级不换身份");
+    let _ = close_bucket(&mut sm, 1);
+
+    // 桶 2：avg=85 → 降回 warning，但档位只升不降：不再发射（emit once）、也不降档。
+    assert!(
+        first_matched(&mut sm, "10.0.0.1", 2, 85.0).is_none(),
+        "降档不应产生新记录"
+    );
+    let _ = close_bucket(&mut sm, 2);
+}
+
+#[test]
+fn resolved_record_carries_highest_severity() {
+    let mut sm = CepStateMachine::new("r".into(), severity_plan(Duration::from_secs(120)), None);
+
+    let _ = first_matched(&mut sm, "10.0.0.1", 0, 85.0).expect("fire warning");
+    let _ = close_bucket(&mut sm, 0);
+    let _ = first_matched(&mut sm, "10.0.0.1", 1, 95.0).expect("escalate critical");
+
+    let mut resolved = None;
+    for bucket in 1..8 {
+        for out in close_bucket(&mut sm, bucket) {
+            if out.resolved.is_some() {
+                resolved = Some(out);
+            }
+        }
+        if resolved.is_some() {
+            break;
+        }
+        // 持续回落：后续桶 avg 70 < 80。
+        let _ = first_matched(&mut sm, "10.0.0.1", bucket + 1, 70.0);
+    }
+
+    let out = resolved.expect("should resolve after sustained recovery");
+    assert_eq!(
+        out.severity.as_ref().map(|s| s.name.as_str()),
+        Some("critical"),
+        "resolved 带 episode 达到过的最高档"
+    );
 }
