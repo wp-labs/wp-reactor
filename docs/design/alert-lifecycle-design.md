@@ -862,7 +862,8 @@ match<host:1m:fixed> {
 1. 每个命中窗口从对应分支的累积器算当前档位（`compute_measure` 同源）；
 2. episode 记录**达到过的最高档**；本次命中刷新出更高档时，即使 `emit once`
    也产出一条升级记录（`__wfu_alert_event = "escalate"`）；
-3. 档位**只升不降**（安全优先）；回落不降档，直到 resolved；
+3. 档位**只升不降**（安全优先）；回落不降档，直到 resolved；`emit every` 的逐窗心跳
+   也报 episode 的最高档（避免消费侧看到伪降级）；
 4. resolved 记录带 episode 的最高档；
 5. 分档**不进入指纹**：`firing` / `escalate` / `resolved` 共用同一个 `__wfu_episode_id`。
 

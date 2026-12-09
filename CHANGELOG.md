@@ -4,6 +4,14 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.12.1] — 2026-12-09
+
+### Fixed
+
+- **`emit every` 的逐窗心跳报 episode 最高档**：值分档规则使用 `emit every` 时，后续窗口
+  即使指标回落到更低档位，`__wfu_severity` 也保持 episode 达到过的最高档（与 `emit once`
+  的“只升不降”一致），避免消费侧把心跳误读成降级。
+
 ## [2.12.0] — 2026-12-09
 
 ### Added

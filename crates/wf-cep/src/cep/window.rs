@@ -215,8 +215,14 @@ impl AdvanceView<'_> {
             }
         }
         if resolve.emit == FiringEmit::Every {
+            // 逐窗心跳也报 episode 的**最高档**（只升不降），避免消费侧看到伪降级。
+            let latched = self
+                .episodes
+                .get(scope)
+                .and_then(|ep| ep.severity.clone())
+                .or(current_severity);
             return Some(FireInfo {
-                severity: current_severity,
+                severity: latched,
                 prev_severity: None,
             });
         }
@@ -225,8 +231,13 @@ impl AdvanceView<'_> {
             .get(scope)
             .map(|ep| !ep.firing_emitted)
             .unwrap_or(true);
+        let latched = self
+            .episodes
+            .get(scope)
+            .and_then(|ep| ep.severity.clone())
+            .or(current_severity);
         allow.then_some(FireInfo {
-            severity: current_severity,
+            severity: latched,
             prev_severity: None,
         })
     }

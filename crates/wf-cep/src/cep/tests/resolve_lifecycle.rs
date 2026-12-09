@@ -1236,3 +1236,37 @@ fn resolved_record_carries_highest_severity() {
         "resolved 带 episode 达到过的最高档"
     );
 }
+
+#[test]
+fn severity_emit_every_reports_latched_level() {
+    // `emit every` 的逐窗心跳也报 episode 的最高档，避免消费侧看到伪降级。
+    let mut p = severity_plan(Duration::from_secs(120));
+    p.resolve.as_mut().unwrap().emit = FiringEmit::Every;
+    let mut sm = CepStateMachine::new("r".into(), p, None);
+
+    let a = first_matched(&mut sm, "10.0.0.1", 0, 85.0).expect("warning fire");
+    assert_eq!(
+        a.severity.as_ref().map(|s| s.name.as_str()),
+        Some("warning")
+    );
+    let _ = close_bucket(&mut sm, 0);
+
+    let b = first_matched(&mut sm, "10.0.0.1", 1, 95.0).expect("critical fire");
+    assert_eq!(
+        b.severity.as_ref().map(|s| s.name.as_str()),
+        Some("critical")
+    );
+    assert_eq!(
+        b.prev_severity.as_ref().map(|s| s.name.as_str()),
+        Some("warning")
+    );
+    let _ = close_bucket(&mut sm, 1);
+
+    // 值回落到 warning 区间：心跳仍报 critical（latch），不产生“降级”记录。
+    let c = first_matched(&mut sm, "10.0.0.1", 2, 85.0).expect("heartbeat");
+    assert_eq!(
+        c.severity.as_ref().map(|s| s.name.as_str()),
+        Some("critical")
+    );
+    assert!(c.prev_severity.is_none());
+}
