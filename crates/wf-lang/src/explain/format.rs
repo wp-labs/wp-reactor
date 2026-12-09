@@ -9,13 +9,7 @@ use crate::schema::{BaseType, FieldType};
 
 pub fn format_expr(expr: &Expr) -> String {
     match expr {
-        Expr::Number(n) => {
-            if n.fract() == 0.0 {
-                format!("{:.1}", n)
-            } else {
-                format!("{}", n)
-            }
-        }
+        Expr::Number(n) => format_number(*n),
         Expr::StringLit(s) => format!("\"{}\"", s),
         Expr::Bool(b) => format!("{}", b),
         Expr::SystemVar(var) => format_system_var(*var).to_string(),
@@ -107,6 +101,16 @@ pub fn format_expr(expr: &Expr) -> String {
             }
             format!("case {} {{ {} }}", format_expr(expr), body.join(", "))
         }
+    }
+}
+
+/// Render a numeric literal the same way `format_expr` does: integers keep a
+/// trailing `.0`, non-integers are printed as-is.
+pub(super) fn format_number(n: f64) -> String {
+    if n.fract() == 0.0 {
+        format!("{:.1}", n)
+    } else {
+        format!("{}", n)
     }
 }
 

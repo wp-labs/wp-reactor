@@ -729,3 +729,241 @@ rule band_count {
         "must not render ` || ` for And step: {step:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// resolve / severity lifecycle rendering
+// ---------------------------------------------------------------------------
+
+fn metrics_events_window() -> WindowSchema {
+    WindowSchema {
+        name: "metrics_events".to_string(),
+        streams: vec!["metrics_stream".to_string()],
+        time_field: Some("event_time".to_string()),
+        over: Duration::from_secs(300),
+        fields: vec![
+            FieldDef {
+                name: "host".to_string(),
+                field_type: bt(BaseType::Chars),
+            },
+            FieldDef {
+                name: "cpu".to_string(),
+                field_type: bt(BaseType::Digit),
+            },
+            FieldDef {
+                name: "event_time".to_string(),
+                field_type: bt(BaseType::Time),
+            },
+        ],
+    }
+}
+
+fn severity_alerts_window() -> WindowSchema {
+    WindowSchema {
+        name: "severity_alerts".to_string(),
+        streams: vec![],
+        time_field: None,
+        over: Duration::ZERO,
+        fields: vec![
+            FieldDef {
+                name: "host".to_string(),
+                field_type: bt(BaseType::Chars),
+            },
+            FieldDef {
+                name: "status".to_string(),
+                field_type: bt(BaseType::Chars),
+            },
+            FieldDef {
+                name: "severity".to_string(),
+                field_type: bt(BaseType::Chars),
+            },
+            FieldDef {
+                name: "value".to_string(),
+                field_type: bt(BaseType::Float),
+            },
+        ],
+    }
+}
+
+fn explain_one(input: &str, schemas: &[WindowSchema]) -> super::RuleExplanation {
+    let file = parse_wfl(input).expect("parse");
+    let plans = compile_wfl(&file, schemas).expect("compile");
+    let mut explanations = explain_rules(&plans, schemas);
+    assert_eq!(explanations.len(), 1);
+    explanations.remove(0)
+}
+
+/// `hysteresis` 是糖，编译期会展开成步骤；explain 必须展示作者写的百分比，
+/// 同时把 severity 档位（名称 / 全局级别 / 绑定标签 / 比较 / 阈值）一并列出。
+#[test]
+fn explain_renders_resolve_hysteresis_and_severity_tiers() {
+    let input = r#"
+rule cpu_severity {
+    events { m : metrics_events }
+    match<host:30s:fixed> {
+        on event { cpu: m.cpu | avg >= 80; }
+        resolve after 30s hysteresis 10%
+        severity warning  when cpu >= 80
+        severity critical when cpu >= 90
+        emit once
+    } -> score(cpu)
+    entity(host, m.host)
+    yield severity_alerts (
+        host = m.host,
+        status = @__wfu_status,
+        severity = @__wfu_severity,
+        value = @__wfu_alert_value,
+    )
+}
+"#;
+    let schemas = &[metrics_events_window(), severity_alerts_window()];
+    let expl = explain_one(input, schemas);
+
+    let resolve = expl
+        .match_expl
+        .resolve
+        .as_ref()
+        .expect("resolve must be explained");
+    assert_eq!(resolve.after, "30s");
+    assert_eq!(resolve.clock, "event");
+    assert_eq!(resolve.emit, "once");
+    assert_eq!(resolve.hysteresis_percent, Some(10.0));
+    // Sugar form: the compiler fills `steps`, but explain must prefer the
+    // authored percentage and not dump the expanded predicates.
+    let output_no_steps = format!("{}", expl);
+    assert!(
+        !output_no_steps.contains("recovered when:"),
+        "hysteresis must render as a percentage, not expanded steps: {output_no_steps}"
+    );
+    assert!(
+        !output_no_steps.contains("72.0"),
+        "expanded hysteresis predicate leaked: {output_no_steps}"
+    );
+
+    assert_eq!(expl.match_expl.severities.len(), 2);
+    let warn = &expl.match_expl.severities[0];
+    assert_eq!(warn.name, "warning");
+    assert_eq!(warn.level, 1);
+    assert_eq!(warn.label, "cpu");
+    assert_eq!(warn.cmp, ">=");
+    assert_eq!(warn.threshold, "80.0");
+    let crit = &expl.match_expl.severities[1];
+    assert_eq!(crit.name, "critical");
+    assert_eq!(crit.level, 2);
+    assert_eq!(crit.threshold, "90.0");
+
+    let output = format!("{}", expl);
+    assert!(
+        output.contains("resolve: after 30s (event) emit once"),
+        "{output}"
+    );
+    assert!(output.contains("hysteresis 10%"), "{output}");
+    assert!(output.contains("severity:"), "{output}");
+    assert!(
+        output.contains("warning  (level 1) when cpu >= 80.0"),
+        "{output}"
+    );
+    assert!(
+        output.contains("critical (level 2) when cpu >= 90.0"),
+        "{output}"
+    );
+    // Severity lives under the match block, before Score.
+    let severity_pos = output.find("severity:").unwrap();
+    let score_pos = output.find("  Score:").unwrap();
+    assert!(severity_pos < score_pos, "{output}");
+}
+
+/// 显式 `resolve { ... }`：渲染恢复谓词（而不是迟滞百分比）。
+#[test]
+fn explain_renders_explicit_resolve_steps() {
+    let input = r#"
+rule explicit_recovery {
+    events { m : metrics_events }
+    match<host:1m:fixed> {
+        on event { m.cpu | avg >= 80; }
+        resolve after 90s { m.cpu | avg < 80; }
+        emit every
+    } -> score(70.0)
+    entity(host, m.host)
+    yield severity_alerts (host = m.host, status = @__wfu_status, severity = "x", value = 0.0)
+}
+"#;
+    let schemas = &[metrics_events_window(), severity_alerts_window()];
+    let expl = explain_one(input, schemas);
+
+    let resolve = expl
+        .match_expl
+        .resolve
+        .as_ref()
+        .expect("resolve must be explained");
+    assert_eq!(resolve.after, "90s");
+    assert_eq!(resolve.emit, "every");
+    assert_eq!(resolve.hysteresis_percent, None);
+    assert_eq!(resolve.steps.len(), 1);
+    assert!(resolve.steps[0].contains("< 80.0"), "{:?}", resolve.steps);
+    assert!(expl.match_expl.severities.is_empty());
+
+    let output = format!("{}", expl);
+    assert!(
+        output.contains("resolve: after 90s (event) emit every"),
+        "{output}"
+    );
+    assert!(output.contains("recovered when:"), "{output}");
+    assert!(output.contains("step 1:"), "{output}");
+    assert!(!output.contains("hysteresis"), "{output}");
+    assert!(!output.contains("severity:"), "{output}");
+}
+
+/// `wall` 时钟必须在 explain 中可见（它改变了恢复的可重放性）。
+#[test]
+fn explain_renders_wall_clock() {
+    let input = r#"
+rule wall_recovery {
+    events { m : metrics_events }
+    match<host:1m:fixed> {
+        on event { m.cpu | avg >= 80; }
+        resolve after 2m { m.cpu | avg < 80; } wall
+    } -> score(70.0)
+    entity(host, m.host)
+    yield severity_alerts (host = m.host, status = @__wfu_status, severity = "x", value = 0.0)
+}
+"#;
+    let schemas = &[metrics_events_window(), severity_alerts_window()];
+    let expl = explain_one(input, schemas);
+
+    let resolve = expl.match_expl.resolve.as_ref().expect("resolve");
+    assert_eq!(resolve.after, "2m");
+    assert_eq!(resolve.clock, "wall");
+    assert_eq!(resolve.emit, "once");
+    assert_eq!(resolve.hysteresis_percent, None);
+    assert_eq!(resolve.steps.len(), 1);
+
+    let output = format!("{}", expl);
+    assert!(
+        output.contains("resolve: after 2m (wall) emit once"),
+        "{output}"
+    );
+}
+
+/// 未声明 `resolve` / `severity` 的规则：字段为空，且 Display 输出零变化。
+#[test]
+fn explain_omits_resolve_and_severity_when_absent() {
+    let input = r#"
+rule plain {
+    events { fail : auth_events && action == "failed" }
+    match<sip:5m> {
+        on event { fail | count >= 3; }
+    } -> score(50.0)
+    entity(ip, fail.sip)
+    yield security_alerts (sip = fail.sip, fail_count = 1, message = "x")
+}
+"#;
+    let schemas = &[auth_events_window(), security_alerts_window()];
+    let expl = explain_one(input, schemas);
+
+    assert!(expl.match_expl.resolve.is_none());
+    assert!(expl.match_expl.severities.is_empty());
+
+    let output = format!("{}", expl);
+    assert!(!output.contains("    resolve:"), "{output}");
+    assert!(!output.contains("    severity:"), "{output}");
+}

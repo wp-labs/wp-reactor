@@ -55,6 +55,43 @@ pub struct MatchExpl {
     pub seq: Option<Vec<String>>,
     /// `on event<accu>` — within-window accumulation.
     pub accu: bool,
+    /// `resolve after ...` — alert lifecycle recovery; `None` when not configured.
+    pub resolve: Option<ResolveExpl>,
+    /// `severity <name> when ...` tiers, low to high; empty when not configured.
+    pub severities: Vec<SeverityExpl>,
+}
+
+/// Human-readable view of the compiled `resolve` clause.
+///
+/// `hysteresis` is sugar that the compiler expands into explicit `steps`; the
+/// original percentage is kept so explain shows the authored form instead of
+/// the expanded predicates.
+#[derive(Debug, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Lang", module = "Lang.LangExplain")]
+pub struct ResolveExpl {
+    /// Recovery delay, e.g. `30s`.
+    pub after: String,
+    /// `event` (default) or `wall`.
+    pub clock: String,
+    /// `once` (default) or `every`.
+    pub emit: String,
+    /// `Some(10.0)` for `hysteresis 10%`; `None` for explicit steps.
+    pub hysteresis_percent: Option<f64>,
+    /// Explicit recovery predicates (empty when no `{ ... }` block).
+    pub steps: Vec<String>,
+}
+
+/// Human-readable view of one `severity <name> when <label> <cmp> <n>` tier.
+#[derive(Debug, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Lang", module = "Lang.LangExplain")]
+pub struct SeverityExpl {
+    pub name: String,
+    /// Global ordinal from the product vocabulary (`info` = 0, `warning` = 1, ...).
+    pub level: u8,
+    /// Branch label the tier is bound to.
+    pub label: String,
+    pub cmp: String,
+    pub threshold: String,
 }
 
 /// Build explanations for a set of compiled rules.

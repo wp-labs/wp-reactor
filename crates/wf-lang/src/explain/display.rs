@@ -56,6 +56,43 @@ impl fmt::Display for RuleExplanation {
                 writeln!(f, "      step {}: {}", i + 1, step)?;
             }
         }
+        if let Some(ref resolve) = self.match_expl.resolve {
+            writeln!(
+                f,
+                "    resolve: after {} ({}) emit {}",
+                resolve.after, resolve.clock, resolve.emit
+            )?;
+            if let Some(pct) = resolve.hysteresis_percent {
+                writeln!(f, "      hysteresis {}%", pct)?;
+            } else if !resolve.steps.is_empty() {
+                writeln!(f, "      recovered when:")?;
+                for (i, step) in resolve.steps.iter().enumerate() {
+                    writeln!(f, "        step {}: {}", i + 1, step)?;
+                }
+            }
+        }
+        if !self.match_expl.severities.is_empty() {
+            let width = self
+                .match_expl
+                .severities
+                .iter()
+                .map(|s| s.name.len())
+                .max()
+                .unwrap_or(0);
+            writeln!(f, "    severity:")?;
+            for sev in &self.match_expl.severities {
+                writeln!(
+                    f,
+                    "      {:width$} (level {}) when {} {} {}",
+                    sev.name,
+                    sev.level,
+                    sev.label,
+                    sev.cmp,
+                    sev.threshold,
+                    width = width
+                )?;
+            }
+        }
 
         // Score
         writeln!(f, "  Score: {}", self.score)?;

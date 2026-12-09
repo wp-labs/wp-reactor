@@ -1,4 +1,4 @@
-use crate::ast::{Expr, FieldRef, StepCombine};
+use crate::ast::{Expr, FieldRef, FiringEmit, ResolveClock, StepCombine};
 use crate::plan::{
     AggPlan, BindPlan, BranchPlan, ConvOpPlan, ConvPlan, JoinPlan, LimitsPlan, MatchPlan,
     SeqStepPlan, StepPlan, WindowSpec, YieldPlan,
@@ -7,9 +7,9 @@ use crate::schema::WindowSchema;
 
 use super::format::{
     format_cmp, format_duration, format_expr, format_field_ref, format_field_selector,
-    format_measure, format_transform,
+    format_measure, format_number, format_transform,
 };
-use super::{BindingExpl, MatchExpl};
+use super::{BindingExpl, MatchExpl, ResolveExpl, SeverityExpl};
 
 // ---------------------------------------------------------------------------
 // Bindings
@@ -64,6 +64,38 @@ pub(super) fn explain_match(mp: &MatchPlan) -> MatchExpl {
         .as_ref()
         .map(|seq_plan| seq_plan.steps.iter().map(format_seq_step).collect());
 
+    let resolve = mp.resolve.as_ref().map(|rp| ResolveExpl {
+        after: format_duration(&rp.after),
+        clock: match rp.clock {
+            ResolveClock::Event => "event",
+            ResolveClock::Wall => "wall",
+        }
+        .to_string(),
+        emit: match rp.emit {
+            FiringEmit::Once => "once",
+            FiringEmit::Every => "every",
+        }
+        .to_string(),
+        hysteresis_percent: rp.hysteresis_percent,
+        steps: rp.steps.iter().map(format_step).collect(),
+    });
+    let severities = mp
+        .resolve
+        .as_ref()
+        .map(|rp| {
+            rp.severities
+                .iter()
+                .map(|s| SeverityExpl {
+                    name: s.name.clone(),
+                    level: s.level,
+                    label: s.label.clone(),
+                    cmp: format_cmp(s.cmp).to_string(),
+                    threshold: format_number(s.threshold),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     MatchExpl {
         keys,
         window_spec,
@@ -72,6 +104,8 @@ pub(super) fn explain_match(mp: &MatchPlan) -> MatchExpl {
         close_mode,
         seq,
         accu: mp.accu,
+        resolve,
+        severities,
     }
 }
 

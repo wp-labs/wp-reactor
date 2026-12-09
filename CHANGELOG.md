@@ -4,6 +4,15 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.14.0] — 2026-12-09
+
+### Added
+
+- **`wfl explain` 渲染告警生命周期**：现在会显示 `resolve`（`after`、时钟
+  `event | wall`、`emit once | every`，以及 `hysteresis` 百分比或显式恢复条件）与
+  `severity` 分档（档位名、全局级别、绑定标签、比较与阈值）。未声明
+  `resolve` / `severity` 的规则输出保持不变；彩色与非彩色（管道）两条输出路径均已覆盖。
+
 ## [2.13.1] — 2026-12-09
 
 ### Fixed
