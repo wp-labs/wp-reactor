@@ -144,6 +144,8 @@ impl RuleExecutor {
             close_row_fields(close),
         );
         let mut ctx = annotate_close_step_stages(ctx, close.event_step_data.len());
+        // resolved 行：把 episode 峰值度量注入档位标签，使 `score(<label>)` 可求值。
+        self.inject_resolved_severity_measure(close, &mut ctx);
         // let 派生字段（2026-08-31，issue #79）：close 上下文求值注入——
         // 引用窗口聚合字段（close_ctx_fields/close_row_fields）的 let 有值；
         // 引用事件字段的求值为 None → 不注入（close 无触发事件）。与
@@ -182,6 +184,8 @@ impl RuleExecutor {
             close_row_fields(close),
         );
         ctx = annotate_close_step_stages(ctx, close.event_step_data.len());
+        // resolved 行：把 episode 峰值度量注入档位标签，使 `score(<label>)` 可求值。
+        self.inject_resolved_severity_measure(close, &mut ctx);
         // let 派生字段（2026-08-31，issue #79）：join 之前求值注入（对齐
         // on-each/match——let 不引用 join 富化字段）。
         if !self.plan.lets.is_empty() {
@@ -213,6 +217,36 @@ impl RuleExecutor {
         }
         prof.fold();
         result
+    }
+
+    /// resolved 行的 score 上下文：把 episode 的峰值度量注入档位标签。
+    ///
+    /// 背景：resolved 是窗口收口事件，触发步的累积器已 reset（`on event` 分支
+    /// 标签不在 ctx 里），动态 `score(<label>)` 会求值成非数值而丢掉恢复记录。
+    /// 分档记录在 episode 上保留了峰值读数，这里把它注回标签，使 recovered 的
+    /// `score(<label>)` 与 `__wfu_alert_value` 同值（不影响非分档规则）。
+    fn inject_resolved_severity_measure(&self, close: &CloseOutput, ctx: &mut Event) {
+        if close.resolved.is_none() {
+            return;
+        }
+        let Some(severity) = close.severity.as_ref() else {
+            return;
+        };
+        let Some(resolve) = self.plan.match_plan.resolve.as_ref() else {
+            return;
+        };
+        let label = resolve
+            .severities
+            .iter()
+            .find(|tier| tier.name == severity.name)
+            .or_else(|| resolve.severities.first())
+            .map(|tier| tier.label.as_str());
+        if let Some(label) = label
+            && !ctx.fields.contains_key(label)
+        {
+            ctx.fields
+                .insert(label.into(), Value::Float(severity.value));
+        }
     }
 
     /// Internal: build the OutputRecord from an already-constructed eval context.

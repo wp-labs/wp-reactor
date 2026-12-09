@@ -4,6 +4,16 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.12.2] — 2026-12-09
+
+### Fixed
+
+- **resolved 行上的 `score(<label>)` 不再丢记录**：resolved 是收口事件，触发步累积器已
+  reset，动态 score 原先会求值成非数值并丢弃恢复记录。现在引擎把 episode 的峰值度量
+  注入档位标签，`score(<label>)` 在 `fire` / `escalate` / `resolve` 三行都可求值
+  （resolved = episode 峰值，与 `__wfu_alert_value` 同值）。`__wfu_score` 仍 clamp 到
+  `[0,100]`——要原始度量值用 `__wfu_alert_value`。
+
 ## [2.12.1] — 2026-12-09
 
 ### Fixed

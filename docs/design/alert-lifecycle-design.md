@@ -892,9 +892,10 @@ match<host:1m:fixed> {
 | Engine | `wf-engine/src/alert/{types,column_batch}.rs`、`executor/{match_exec,close_exec}.rs` | 契约字段（行式 + 列式） |
 | 元字段 | `wf-lang/src/wfu_meta.rs` | `__wfu_severity` 等四个 `WfuMetaField` |
 
-**注意**：`severity` 的度量值来自**命中窗口的聚合**。`score(...)` 是独立表达式，
-在 resolved 行上没有窗口累积器；需要“告警得分”时用 `__wfu_alert_value`（或
-`@__wfu_alert_value`），不要把 `score(label)` 当成分档值来源（resolved 行会取不到）。
+**注意**：`severity` 的度量值来自**命中窗口的聚合**。`score(<label>)` 在 fire /
+escalate / resolve 三行都可求值（resolved 行由引擎把 episode 峰值注入回档位标签，
+与 `__wfu_alert_value` 同值）；但 `__wfu_score` 会 clamp 到 `[0,100]`——需要原始
+度量值时请用 `__wfu_alert_value`（或 `@__wfu_alert_value`）。
 
 **与「按持续时长升级」的区别**：`escalate after 2h`（episode 年龄驱动）是另一条
 设计线（见 #140 的备选方案），不在值分档范围内；两者可以并存（时长升级做二次

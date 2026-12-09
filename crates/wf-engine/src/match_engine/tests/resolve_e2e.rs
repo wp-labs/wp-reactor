@@ -832,7 +832,7 @@ rule cpu_sev {
         resolve after 2m { e.cpu | avg < 80; }
         severity warning  when cpu >= 80
         severity critical when cpu >= 90
-    } -> score(80.0)
+    } -> score(cpu)
     entity(host, e.host)
     yield alerts (
         host   = e.host,
@@ -921,6 +921,14 @@ fn wfl_severity_firing_escalate_resolved_contract() {
         "{esc_json}"
     );
     assert!(esc_json.contains("\"__wfu_alert_value\":95"), "{esc_json}");
+    assert!(
+        esc_json.contains("\"__wfu_score\":95"),
+        "escalate 的 score 取窗口均值: {esc_json}"
+    );
+    assert!(
+        firing_json.contains("\"__wfu_score\":85"),
+        "firing 的 score 取窗口均值: {firing_json}"
+    );
     assert_eq!(escalations[0].episode_start_time_nanos, Some(episode));
     // 同一 episode_id
     let ep_id = |json: &str| {
@@ -959,6 +967,10 @@ fn wfl_severity_firing_escalate_resolved_contract() {
     assert!(
         res_json.contains("\"__wfu_alert_event\":\"resolve\""),
         "{res_json}"
+    );
+    assert!(
+        res_json.contains("\"__wfu_score\":95"),
+        "resolved 的 score 注入 episode 峰值: {res_json}"
     );
     assert_eq!(ep_id(&res_json), ep_id(&firing_json), "resolved 同身份");
 }
