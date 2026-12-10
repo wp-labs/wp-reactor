@@ -693,6 +693,12 @@ fn big_bid_batch(schema: &SchemaRef, rows: u64, ts: i64) -> RecordBatch {
 /// 对照 chunk=1_000_000（不分块）跑同数据——分块不得丢行/重复/乱序。
 #[tokio::test]
 async fn stats_task_columnar_close_chunked_matches_full() {
+    // 输出链消融（`perf_cut_alert`）是进程级全局，同模块的 cut 测试会把它翻开；
+    // 不在同一把锁下跑的话本用例的列式 close 会被消融 → 输出 0/4 行而非 12
+    // （`cargo test --all` 并行时偶发；`--test-threads=1` 下不显）。
+    let _g = crate::perf_diag::PERF_CUT_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let detail = Expr::FuncCall {
         qualifier: None,
         name: "fmt".into(),
@@ -720,8 +726,10 @@ async fn stats_task_columnar_close_chunked_matches_full() {
         let keys = keys.clone();
         let measures = measures.clone();
         async move {
-            crate::engine_task::stats_task::set_emit_chunk_for_test(chunk);
             let (mut task, mut alert_rx) = make_ranked_task(keys, measures, detail);
+            // 每任务覆盖：不动进程级全局，并行跑别的 stats 测试时不会把它们
+            // 一起切成这个块大小。
+            task.set_emit_chunk_override(chunk);
             let rows: Vec<(i64, i64, i64)> = (0..6)
                 .flat_map(|a| vec![(a * 100 + 10, 1, a), (a * 100 + 20, 2, a)])
                 .collect();
@@ -749,9 +757,7 @@ async fn stats_task_columnar_close_chunked_matches_full() {
     };
 
     let chunked = run(2).await; // 12 条 > chunk 2 → 6 次分块 flush
-    crate::engine_task::stats_task::set_emit_chunk_for_test(1_000_000);
     let full = run(1_000_000).await; // 一次性（原实现路径）
-    crate::engine_task::stats_task::set_emit_chunk_for_test(1_000_000); // 恢复全局
 
     assert_eq!(
         chunked.len(),

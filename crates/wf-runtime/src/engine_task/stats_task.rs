@@ -41,7 +41,9 @@ use super::{register_notifications, wait_any};
 /// builder/列式 closes 累计达该条数即投递并重建。100 万条/批——投递仍批量
 /// （非逐条, 不引入 §9.9 前的逐桶 await 回压）, 但单次构建峰值从全窗口
 /// （q19 30M ≈ 7.94M 条 / q18 100M ≈ 29.35M 条）降到阈值量级。
-/// `AtomicUsize` 供测试调小阈值以触发分块路径（生产恒 100 万）。
+/// `AtomicUsize` 只是 env 覆盖后的缓存（生产恒 100 万）；测试要调小阈值走
+/// `StatsTask::set_emit_chunk_override`（每任务），**不要**改这个全局——并行跑的
+/// 其它 stats 测试会被一起切成小块。
 /// 2026-08-26 q18 close 峰值归因后: `take_buckets_up_to(n)` 的 `n` 是**目标
 /// 桶数**（`retain` 回调按已取桶数 `out.len()` 判定）——但因**整链取出**
 /// （同 hash 碰撞链一次取空），实际每批可能超 n（q18 每链 ~3.67 桶：
@@ -63,12 +65,6 @@ fn emit_chunk() -> usize {
         }
     });
     EMIT_CHUNK.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// 测试辅助: 调小分块阈值（触发分块 flush 分支; 生产不用）。
-#[cfg(test)]
-pub(super) fn set_emit_chunk_for_test(n: usize) {
-    EMIT_CHUNK.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 输入分区分片的窗口 partial（空键 stats, 2026-08-24 q15）:
@@ -139,6 +135,12 @@ pub(super) struct StatsTask {
     wall_advance_ns: i64,
     /// 周期性超时扫描间隔（单次扫描的墙钟推进上限；多次扫描累计关闭尾部窗口）。
     timeout_scan_interval: std::time::Duration,
+    /// 分块 emit 阈值覆盖（仅测试用）。`None` = 走 [`emit_chunk`] 的环境/默认值。
+    ///
+    /// 测试里调小阈值以触发分块路径。之所以做成**每任务**而非全局静态：
+    /// 全局会让并行跑的其它 stats 测试一起被切成小块（并导致本用例自身的断言
+    /// 在 `cargo test --all` 并行时随机失败）。
+    emit_chunk_override: Option<usize>,
     /// 已上报 metrics 的超限拒收累计值（delta 记账——`over_limit_new_buckets`
     /// 跨窗口累计, close 上报必须发增量, 否则重复计数）。
     last_reported_over_limit: u64,
@@ -206,6 +208,7 @@ impl StatsTask {
             last_activity_wall: std::time::Instant::now(),
             wall_advance_ns: 0,
             timeout_scan_interval,
+            emit_chunk_override: None,
             last_reported_over_limit: 0,
             last_reported_spill_evictions: 0,
             last_reported_spill_readbacks: 0,
@@ -219,6 +222,17 @@ impl StatsTask {
 
     fn rule_name(&self) -> &str {
         self.executor.plan().name.as_str()
+    }
+
+    /// 本任务的分块 emit 阈值：测试覆盖优先，否则走 [`emit_chunk`]（env/默认）。
+    fn close_emit_chunk(&self) -> usize {
+        self.emit_chunk_override.unwrap_or_else(emit_chunk)
+    }
+
+    /// 测试专用：只改**本任务**的分块阈值，不动进程级全局。
+    #[cfg(test)]
+    pub(super) fn set_emit_chunk_override(&mut self, n: usize) {
+        self.emit_chunk_override = Some(n);
     }
 
     // ------------------------------------------------------------------
@@ -669,7 +683,7 @@ impl StatsTask {
             // `close_window_by_bucket_rows` 一次性全量 2935 万 StatsCloseBucket
             // （~5.9G）与状态数据/输出结构同时驻留 → close 期 RSS 峰值 30G+。
             // 每批 ~EMIT_CHUNK 桶, 峰值 ≈ 批大小×条均 + 分块装载缓冲。
-            let chunk = emit_chunk();
+            let chunk = self.close_emit_chunk();
             // 状态内存估算 vs 实际（诊断，2026-08-27）：取桶前统计——估算低估
             // 则实际超预算才驱逐（q18 RSS 校准）。
             {
@@ -757,7 +771,7 @@ impl StatsTask {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos() as i64;
-            let chunk = emit_chunk();
+            let chunk = self.close_emit_chunk();
             loop {
                 let buckets = self.stats.take_next_close_batch(chunk);
                 if buckets.is_empty() {
