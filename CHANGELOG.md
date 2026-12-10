@@ -4,6 +4,45 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.15.0] — 2026-12-10
+
+### Added
+
+- **sink 过滤器：把 firing 与 resolved 分到不同 sink**。`[[sink_group.sinks]]` 新增
+  `filter`（指向一个 filter 表达式文件的路径，相对 work root 或绝对路径）与
+  `filter_expect`（默认 `true`）。同一条规则产出的告警事件流，可以按
+  `$__wfu_status == chars(firing)` / `chars(resolved)` 分别投递到告警事实表与恢复通知
+  两个 sink，不需要在规则层多 yield，也不需要消费侧再按字段分流。
+
+  ```toml
+  [[sink_group.sinks]]
+  connect = "kafka_firing"
+  filter = "filters/firing.cond"
+
+  [[sink_group.sinks]]
+  connect = "notify_recovery"
+  filter = "filters/resolved.cond"
+  ```
+
+  支持的表达式与 wp-motor（warp-parse）共用同一份实现（`wp-sink-filter`）：
+  `$field <op> <literal>`、`&&` / `||` / 括号、`isset($field)`；字面量
+  `chars` / `symbol` / `int`（`digit`）/ `float` / `ip` / `bool` / `time`。
+
+### Changed
+
+- **filter 在 `fields` 投影与 `wf_meta_disable` 之前求值**：被 `fields` 裁掉、被
+  `wf_meta_disable` 屏蔽的 `__wfu_*` 字段仍然可以参与判定。
+- **filter 配置错误 = 启动失败**：文件缺失、为空、语法错误都会让 bootstrap 直接失败，
+  而不是静默降级成「投递全部」。理由是一旦 filter 失效，恢复通知会混进告警表，
+  属于静默错投，比启动失败更危险。
+- 过滤后为空的批次不再触达 sink（避免文件 sink 建出空文件）。
+
+### 不支持的组合
+
+- `filter` 配在 payload-blind sink（`blackhole` / `discard` / `devnull`）上：启动期报错，
+  因为这类 sink 不物化记录，filter 无从求值。
+- `filter` 配在走原始字符串投递（`send_str`）的 sink 上：调用期报错，不静默放行。
+
 ## [2.14.1] — 2026-12-09
 
 ### Changed

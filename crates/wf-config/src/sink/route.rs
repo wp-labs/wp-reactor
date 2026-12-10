@@ -60,6 +60,10 @@ pub struct RouteGroup {
 // RouteSink — a single sink within a group
 // ---------------------------------------------------------------------------
 
+fn default_filter_expect() -> bool {
+    true
+}
+
 /// A single sink definition within a route group.
 #[derive(::jumo_derive::Jumo, Debug, Deserialize)]
 #[jumo(kind = "struct", domain = "Config", module = "Config.SinkConfig")]
@@ -73,6 +77,20 @@ pub struct RouteSink {
     /// Parameter overrides (merged with connector defaults, subject to allow_override).
     #[serde(default)]
     pub params: ParamMap,
+    /// Path to a sink-filter expression file (e.g. `sinks/filters/resolved.cond`).
+    ///
+    /// The file is parsed once at bootstrap. A missing, empty or syntactically
+    /// invalid file aborts startup rather than silently delivering everything:
+    /// a typo in a routing filter must not degrade into "send to all sinks".
+    /// Relative paths resolve against the project work root.
+    pub filter: Option<String>,
+    /// Expected filter outcome.
+    ///
+    /// `true` (default) delivers records the filter matches; `false` inverts it,
+    /// which is how one sink takes the `resolved` lane and another the `firing`
+    /// lane from the same rule output.
+    #[serde(default = "default_filter_expect")]
+    pub filter_expect: bool,
     /// Tags to attach to alerts for this specific sink.
     pub tags: Option<Vec<String>>,
     /// Per-sink expect overrides.
@@ -133,6 +151,33 @@ file = "unrouted.jsonl"
         assert_eq!(file.sink_group.name, "__default");
         assert!(file.sink_group.wf_meta_disable.is_empty());
         assert!(file.sink_group.windows.is_none());
+    }
+
+    #[test]
+    fn parse_sink_filter_defaults() {
+        let toml_str = r#"
+[sink_group]
+name = "g"
+
+[[sink_group.sinks]]
+connect = "file_json"
+
+[[sink_group.sinks]]
+connect = "file_json"
+filter = "sinks/filters/resolved.cond"
+filter_expect = false
+"#;
+        let file: RouteFile = toml::from_str(toml_str).unwrap();
+        let no_filter = &file.sink_group.sinks[0];
+        assert!(no_filter.filter.is_none());
+        assert!(no_filter.filter_expect, "filter_expect defaults to true");
+
+        let filtered = &file.sink_group.sinks[1];
+        assert_eq!(
+            filtered.filter.as_deref(),
+            Some("sinks/filters/resolved.cond")
+        );
+        assert!(!filtered.filter_expect);
     }
 
     #[test]

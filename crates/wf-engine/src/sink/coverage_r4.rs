@@ -139,6 +139,8 @@ fn capture_runtime(
         wf_meta_disable_matcher: WfMetaDisableMatcher::new(&wf_meta_disable),
         parallel: 1,
         payload_blind: false,
+        filter: None,
+        filter_expect: true,
     }
 }
 
@@ -153,6 +155,8 @@ fn failing_runtime(name: &str) -> SinkRuntime {
         wf_meta_disable_matcher: WfMetaDisableMatcher::new(&[]),
         parallel: 1,
         payload_blind: false,
+        filter: None,
+        filter_expect: true,
     }
 }
 

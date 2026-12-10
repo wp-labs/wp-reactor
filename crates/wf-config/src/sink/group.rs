@@ -8,6 +8,8 @@ use super::types::WildArray;
 pub struct ResolvedRouteSink {
     pub spec: ResolvedSinkSpec,
     pub fields: Option<Vec<String>>,
+    /// Expected outcome of `spec.filter` (`true` = deliver on match).
+    pub filter_expect: bool,
 }
 
 // ---------------------------------------------------------------------------

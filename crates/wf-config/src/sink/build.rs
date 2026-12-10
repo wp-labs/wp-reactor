@@ -220,9 +220,13 @@ fn resolve_route_sink(
             kind: connector.kind.clone(),
             connector_id: connector.id.clone(),
             params,
-            filter: None,
+            // Raw configured value: the path to the filter expression file.
+            // Loading/parsing happens at bootstrap so a bad filter fails the
+            // start instead of degrading into "deliver everything".
+            filter: rs.filter.clone(),
         },
         fields: rs.fields.as_ref().map(|fields| fields.0.clone()),
+        filter_expect: rs.filter_expect,
     })
 }
 
@@ -320,6 +324,8 @@ mod tests {
                     m
                 },
                 tags: None,
+                filter: None,
+                filter_expect: true,
                 expect: None,
             }],
         };
@@ -365,6 +371,8 @@ mod tests {
                 fields: None,
                 params: ParamMap::new(),
                 tags: None,
+                filter: None,
+                filter_expect: true,
                 expect: None,
             }],
         };
@@ -390,6 +398,8 @@ mod tests {
                 fields: None,
                 params: ParamMap::new(),
                 tags: None,
+                filter: None,
+                filter_expect: true,
                 expect: None,
             }],
         };
@@ -416,6 +426,8 @@ mod tests {
                 fields: None,
                 params: ParamMap::new(),
                 tags: None,
+                filter: None,
+                filter_expect: true,
                 expect: None,
             }],
         };
@@ -442,6 +454,8 @@ mod tests {
                 fields: None,
                 params: ParamMap::new(),
                 tags: None,
+                filter: None,
+                filter_expect: true,
                 expect: None,
             }],
         };

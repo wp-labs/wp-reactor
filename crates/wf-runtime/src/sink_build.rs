@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use orion_error::conversion::{SourceErr, ToStructError};
 use wp_connector_api::{SinkBuildCtx, SinkFactory};
+use wp_sink_filter::SinkFilter;
 
 use crate::error::{RuntimeReason, RuntimeResult};
 use wf_config::sink::{ResolvedRouteSink, SinkConfigBundle};
@@ -85,6 +86,7 @@ pub async fn build_sink_dispatcher(
             flex.parallel,
             registry,
             &ctx,
+            work_root,
         )
         .await?;
         routes.push((flex.windows.raw_patterns().to_vec(), sinks));
@@ -99,6 +101,7 @@ pub async fn build_sink_dispatcher(
             fixed.parallel,
             registry,
             &ctx,
+            work_root,
         )
         .await?
     } else {
@@ -114,6 +117,7 @@ pub async fn build_sink_dispatcher(
             fixed.parallel,
             registry,
             &ctx,
+            work_root,
         )
         .await?
     } else {
@@ -128,6 +132,7 @@ pub async fn build_sink_dispatcher(
             fixed.parallel,
             registry,
             &ctx,
+            work_root,
         )
         .await?
     } else {
@@ -174,6 +179,7 @@ async fn build_sink_runtimes(
     parallel: usize,
     registry: &SinkFactoryRegistry,
     ctx: &SinkBuildCtx,
+    work_root: &Path,
 ) -> RuntimeResult<Vec<Arc<SinkRuntime>>> {
     let mut runtimes = Vec::with_capacity(specs.len());
 
@@ -210,6 +216,9 @@ async fn build_sink_runtimes(
             RuntimeReason::Bootstrap.to_err().with_source(e)
         })?;
 
+        let payload_blind = is_payload_blind_kind(&spec.kind);
+        let filter = build_sink_filter(spec, payload_blind, work_root)?;
+
         runtimes.push(Arc::new(SinkRuntime {
             name: spec.name.clone(),
             spec: spec.clone(),
@@ -219,11 +228,72 @@ async fn build_sink_runtimes(
             wf_meta_disable: wf_meta_disable.to_vec(),
             wf_meta_disable_matcher: WfMetaDisableMatcher::new(wf_meta_disable),
             parallel,
-            payload_blind: is_payload_blind_kind(&spec.kind),
+            payload_blind,
+            filter,
+            filter_expect: resolved.filter_expect,
         }));
     }
 
     Ok(runtimes)
+}
+
+/// Load and compile the sink filter at bootstrap.
+///
+/// A configured-but-unusable filter is a hard error: a typo in a routing
+/// filter must not degrade into "deliver everything", because the whole
+/// point of the filter is to keep `firing` and `resolved` records on
+/// different sinks.
+fn build_sink_filter(
+    spec: &wp_connector_api::SinkSpec,
+    payload_blind: bool,
+    work_root: &Path,
+) -> RuntimeResult<Option<Arc<SinkFilter>>> {
+    let Some(configured) = spec.filter.as_deref() else {
+        return Ok(None);
+    };
+    if configured.trim().is_empty() {
+        return RuntimeReason::Bootstrap
+            .to_err()
+            .with_detail(format!(
+                "sink {:?} (connector={:?}): `filter` is empty",
+                spec.name, spec.connector_id
+            ))
+            .err();
+    }
+    // The filter cannot be evaluated on a payload-blind sink — its rows are
+    // never materialized, so the records would silently ignore the filter.
+    if payload_blind {
+        return RuntimeReason::Bootstrap
+            .to_err()
+            .with_detail(format!(
+                "sink {:?} (kind={:?}): `filter` is not supported on a payload-blind sink",
+                spec.name, spec.kind
+            ))
+            .err();
+    }
+
+    let configured_path = Path::new(configured);
+    let resolved: PathBuf = if configured_path.is_absolute() {
+        configured_path.to_path_buf()
+    } else {
+        work_root.join(configured_path)
+    };
+    let filter = SinkFilter::load(&resolved).map_err(|err| {
+        RuntimeReason::Bootstrap.to_err().with_detail(format!(
+            "sink {:?} (connector={:?}): cannot load filter {:?} (resolved to {}): {err}",
+            spec.name,
+            spec.connector_id,
+            configured,
+            resolved.display()
+        ))
+    })?;
+    log::info!(
+        "loaded sink filter: sink={:?} path={} expr={}",
+        spec.name,
+        resolved.display(),
+        filter
+    );
+    Ok(Some(Arc::new(filter)))
 }
 
 /// Payload-blind connector kinds: the sink discards payloads without reading
@@ -234,4 +304,298 @@ fn is_payload_blind_kind(kind: &str) -> bool {
     kind.eq_ignore_ascii_case("blackhole")
         || kind.eq_ignore_ascii_case("discard")
         || kind.eq_ignore_ascii_case("devnull")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str, kind: &str, filter: Option<&str>) -> wp_connector_api::SinkSpec {
+        wp_connector_api::SinkSpec {
+            group: "g".to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            connector_id: "conn".to_string(),
+            params: Default::default(),
+            filter: filter.map(str::to_string),
+        }
+    }
+
+    fn err_text(err: &crate::error::RuntimeError) -> String {
+        format!("{err:?}")
+    }
+
+    #[test]
+    fn no_filter_yields_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(
+            build_sink_filter(&spec("s", "file", None), false, dir.path())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn relative_filter_path_resolves_against_work_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("sinks/filters")).unwrap();
+        std::fs::write(
+            dir.path().join("sinks/filters/resolved.cond"),
+            "$__wfu_status == chars(resolved)\n",
+        )
+        .unwrap();
+
+        let filter = build_sink_filter(
+            &spec("s", "file", Some("sinks/filters/resolved.cond")),
+            false,
+            dir.path(),
+        )
+        .expect("filter loads")
+        .expect("filter present");
+
+        let mut record = wp_model_core::model::DataRecord::default();
+        record.push(wp_model_core::model::DataField::from_chars(
+            "__wfu_status",
+            "resolved",
+        ));
+        assert!(filter.deliver(&record, true));
+    }
+
+    #[test]
+    fn absolute_filter_path_is_used_as_is() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("abs.cond");
+        std::fs::write(&path, "$level == chars(critical)\n").unwrap();
+
+        let other_root = tempfile::TempDir::new().unwrap();
+        assert!(
+            build_sink_filter(
+                &spec("s", "file", Some(&path.to_string_lossy())),
+                false,
+                other_root.path()
+            )
+            .expect("absolute path ignores work root")
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn missing_filter_file_fails_bootstrap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let err = build_sink_filter(
+            &spec("s", "file", Some("sinks/filters/nope.cond")),
+            false,
+            dir.path(),
+        )
+        .unwrap_err();
+        let text = err_text(&err);
+        assert!(text.contains("cannot load filter"), "got: {text}");
+        assert!(text.contains("nope.cond"), "got: {text}");
+    }
+
+    #[test]
+    fn empty_filter_file_fails_bootstrap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("blank.cond"), "  \n\t\n").unwrap();
+        let err = build_sink_filter(&spec("s", "file", Some("blank.cond")), false, dir.path())
+            .unwrap_err();
+        assert!(err_text(&err).contains("empty"), "got: {}", err_text(&err));
+    }
+
+    #[test]
+    fn invalid_filter_syntax_fails_bootstrap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("bad.cond"), "$status ==\n").unwrap();
+        let err =
+            build_sink_filter(&spec("s", "file", Some("bad.cond")), false, dir.path()).unwrap_err();
+        assert!(err_text(&err).contains("cannot load filter"));
+    }
+
+    #[test]
+    fn blank_filter_value_fails_bootstrap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let err =
+            build_sink_filter(&spec("s", "file", Some("   ")), false, dir.path()).unwrap_err();
+        assert!(
+            err_text(&err).contains("`filter` is empty"),
+            "got: {}",
+            err_text(&err)
+        );
+    }
+
+    #[test]
+    fn payload_blind_sink_rejects_filter() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("f.cond"), "$status == chars(x)\n").unwrap();
+        let err = build_sink_filter(&spec("s", "blackhole", Some("f.cond")), true, dir.path())
+            .unwrap_err();
+        assert!(
+            err_text(&err).contains("payload-blind"),
+            "got: {}",
+            err_text(&err)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // End-to-end: one rule output, two sinks split by `__wfu_status`
+    // -----------------------------------------------------------------------
+
+    fn write_alert_split_layout(root: &Path) {
+        let connector = root.join("connectors/sink.d/file_json.toml");
+        std::fs::create_dir_all(connector.parent().unwrap()).unwrap();
+        std::fs::write(
+            &connector,
+            r#"
+[[connectors]]
+id = "file_json"
+type = "file"
+allow_override = ["file"]
+
+[connectors.params]
+fmt = "json"
+base = "."
+file = "default.jsonl"
+"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("sinks/business.d")).unwrap();
+        std::fs::write(root.join("sinks/defaults.toml"), "").unwrap();
+        std::fs::write(
+            root.join("sinks/business.d/alert_split.toml"),
+            r#"
+[sink_group]
+name = "alert_split"
+windows = ["alerts"]
+
+[[sink_group.sinks]]
+connect = "file_json"
+name = "firing_lane"
+filter = "filters/firing.cond"
+
+[sink_group.sinks.params]
+file = "firing.jsonl"
+
+[[sink_group.sinks]]
+connect = "file_json"
+name = "resolved_lane"
+filter = "filters/resolved.cond"
+
+[sink_group.sinks.params]
+file = "resolved.jsonl"
+"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("filters")).unwrap();
+        std::fs::write(
+            root.join("filters/firing.cond"),
+            "$__wfu_status == chars(firing)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("filters/resolved.cond"),
+            "$__wfu_status == chars(resolved)\n",
+        )
+        .unwrap();
+    }
+
+    async fn build_alert_split_dispatcher(root: &Path) -> SinkDispatcher {
+        let bundle = wf_config::sink::load_sink_config_with_context(
+            &root.join("sinks"),
+            &wf_config::ConfigVarContext::new(),
+            Some(root),
+        )
+        .expect("load sink bundle");
+        let mut registry = SinkFactoryRegistry::new();
+        registry.register(Arc::new(
+            wp_core_connectors::sinks::file_factory::FileFactory,
+        ));
+        build_sink_dispatcher(&bundle, &registry, root, &[])
+            .await
+            .expect("build dispatcher")
+    }
+
+    fn status_record(status: &str) -> wp_model_core::model::DataRecord {
+        let mut record = wp_model_core::model::DataRecord::default();
+        record.push(wp_model_core::model::DataField::from_chars(
+            "__wfu_status",
+            status,
+        ));
+        record.push(wp_model_core::model::DataField::from_chars(
+            "message", "cpu high",
+        ));
+        record
+    }
+
+    #[tokio::test]
+    async fn firing_and_resolved_land_in_separate_sink_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        write_alert_split_layout(root);
+        let dispatcher = build_alert_split_dispatcher(root).await;
+
+        let (matched, had_error) = dispatcher
+            .dispatch("alerts", &status_record("firing"))
+            .await;
+        assert_eq!(matched, 1);
+        assert!(!had_error);
+        let (_, had_error) = dispatcher
+            .dispatch("alerts", &status_record("resolved"))
+            .await;
+        assert!(!had_error);
+
+        dispatcher.stop_all().await;
+
+        let firing = std::fs::read_to_string(root.join("firing.jsonl")).expect("firing file");
+        let resolved = std::fs::read_to_string(root.join("resolved.jsonl")).expect("resolved file");
+
+        assert_eq!(
+            firing.lines().count(),
+            1,
+            "firing lane got one line: {firing:?}"
+        );
+        assert!(
+            firing.contains("\"firing\""),
+            "firing lane holds the firing record: {firing:?}"
+        );
+        assert!(!firing.contains("resolved"), "{firing:?}");
+
+        assert_eq!(
+            resolved.lines().count(),
+            1,
+            "resolved lane got one line: {resolved:?}"
+        );
+        assert!(
+            resolved.contains("\"resolved\""),
+            "resolved lane holds the resolved record: {resolved:?}"
+        );
+        assert!(!resolved.contains("firing"), "{resolved:?}");
+    }
+
+    #[tokio::test]
+    async fn missing_filter_file_aborts_dispatcher_build() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        write_alert_split_layout(root);
+        std::fs::remove_file(root.join("filters/resolved.cond")).unwrap();
+
+        let bundle = wf_config::sink::load_sink_config_with_context(
+            &root.join("sinks"),
+            &wf_config::ConfigVarContext::new(),
+            Some(root),
+        )
+        .expect("config itself is valid");
+        let mut registry = SinkFactoryRegistry::new();
+        registry.register(Arc::new(
+            wp_core_connectors::sinks::file_factory::FileFactory,
+        ));
+
+        let err = match build_sink_dispatcher(&bundle, &registry, root, &[]).await {
+            Ok(_) => panic!("a missing filter file must abort bootstrap"),
+            Err(err) => err,
+        };
+        let text = err_text(&err);
+        assert!(text.contains("resolved.cond"), "got: {text}");
+    }
 }

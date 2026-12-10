@@ -906,9 +906,10 @@ escalate / resolve 三行都可求值（resolved 行由引擎把 episode 峰值�
 设计线（见 #140 的备选方案），不在值分档范围内；两者可以并存（时长升级做二次
 告警流），但不应混在同一个 PR。
 
-### 16.6 B9 — firing / resolved 分流：sink filter（决策：方案 A 共享 crate，未实施）
+### 16.6 B9 — firing / resolved 分流：sink filter（已实施：方案 A 共享 crate）
 
-> 决策日期：2026-12-09。状态：**方案已定，未实施**。
+> 决策日期：2026-12-09。实施日期：2026-12-10。状态：**已实施（wp-reactor 2.15.0）**。
+> 实施结果与偏差见 [§16.6.8](#1668-实施结果2026-12-10)。
 
 **问题**：一条 rule 只有一个 `yield`（`RulePlan.yield_plan` 是单数），firing 与
 resolved 只能写进同一个输出窗 / 同一个 topic。下游要分开发恢复通知、或写入
@@ -1113,11 +1114,68 @@ $__wfu_status == chars(resolved)
 
 #### 16.6.7 验收标准
 
-- [ ] `wp-condition`、`wp-sink-filter` 发布并带文档/示例。
-- [ ] wp-motor 使用已发布 crate，现有 filter 测试与 golden 全部通过。
-- [ ] wp-reactor `RouteSink.filter` / `filter_expect` 可配置、可校验。
-- [ ] filter 在投影前对原始记录求值，行式与列式路径一致。
-- [ ] B9 示例（firing / resolved 两个 sink）端到端通过。
+- [x] `wp-condition`、`wp-sink-filter` 发布并带文档/示例。
+- [x] wp-motor 使用已发布 crate，现有 filter 测试与 golden 全部通过。
+- [x] wp-reactor `RouteSink.filter` / `filter_expect` 可配置、可校验。
+- [x] filter 在投影前对原始记录求值，行式与列式路径一致。
+- [x] B9 示例（firing / resolved 两个 sink）端到端通过。
+
+#### 16.6.8 实施结果（2026-12-10）
+
+**发布链已闭环**（三段都在 crates.io，由各自仓库的 tag 触发 CI 发布）：
+
+| crate | 版本 | 来源仓 |
+|---|---|---|
+| `orion_exp` | 0.2.0 | `galaxio-labs/orion-exp` |
+| `wp-condition` | 0.1.0 | `wp-labs/wp-motor` |
+| `wp-sink-filter` | 0.1.0 | `wp-labs/wp-motor` |
+
+`wp-motor` 的 `release.yml` 新增 `publish-crate` 任务：按依赖序逐个发布，并在发布
+后轮询稀疏索引等上一个 crate 真正可解析再发下一个（否则 `cargo package` 会报
+`no matching package named wp-condition`）；重复打 tag 安全（已发布的版本跳过）。
+
+**落点与计划一致的部分**
+
+| 层 | 文件 | 实际改动 |
+|---|---|---|
+| 配置结构 | `wf-config/src/sink/route.rs` | `RouteSink.filter: Option<String>`、`filter_expect: bool`（默认 `true`） |
+| 配置解析 | `wf-config/src/sink/build.rs` | `spec.filter` 透传配置值；`ResolvedRouteSink.filter_expect` 带到运行时 |
+| 运行时构建 | `wf-runtime/src/sink_build.rs::build_sink_filter` | 启动期 `SinkFilter::load()`；相对路径按 work root 解析 |
+| 记录投递 | `wf-engine/src/sink/runtime.rs` | `accepts()` 在投影与 `wf_meta_disable` **之前**求值 |
+
+**与计划的偏差（及原因）**
+
+1. **raw sink 的拒绝点从「启动期」移到「调用期」**。计划写「配置了 filter 的 raw
+   sink 应在启动期拒绝」，但实际上「是不是 raw sink」在 connector 层没有可靠的类型
+   查询（只有 kind 字符串）。因此：payload-blind kind（`blackhole` / `discard` /
+   `devnull`）在**启动期**拒绝；其余 sink 若走 `send_str`，则在调用点返回错误——
+   不静默放行。这是精度换时机的取舍：宁可晚报，不可错放。
+2. **空批次不再触达 sink**。过滤后为空的 `send_records` 直接返回成功，否则文件
+   sink 会建出空文件。
+3. **`__wfu_status` 这类下划线开头的标识符可用**。§16.6.3 列为待验证风险，经
+   `filter_runs_before_output_projection` 用例确认共享 parser 支持，无需放宽规则。
+4. **字面量是 WPL 的有意子集**：`chars` / `symbol` / `int`(`digit`) / `float` /
+   `ip` / `bool` / `time`。与旧 `wp-config` 的行为一致（它用的
+   `DataTypeParser::from_str` 也只支持这几个）；`ip_net(...)` 之类一直是不支持的，
+   现在仍是**加载期报错**而不是静默不匹配。为了不让 `wp-lang`（整个 WPL 解析器）
+   进入 wp-reactor，没有复用它的字面量解析。
+
+**测试落点**
+
+- `wf-config`：`filter` / `filter_expect` 反序列化与默认值。
+- `wf-engine`：filter 丢弃、`filter_expect=false` 反转、**投影前求值**、逐条过滤、
+  空批次跳过、无 filter 全放行、`send_str` 拒绝绕过 filter。
+- `wf-runtime`：相对/绝对路径、文件缺失 / 空文件 / 语法错误 / 空字符串 → 启动失败、
+  payload-blind 拒绝、以及**端到端**：同一窗口的 firing 与 resolved 分别落到两个
+   sink 文件，且互不串行。
+
+**已知未做**（有意留下）
+
+- 跨产品 golden 向量（§16.6.4「跨产品一致性」）：两边现在共用同一份
+  `wp-sink-filter` 实现，漂移风险已从「两份代码」降为「同一份代码的版本号」，
+  暂时不必再维护一套 JSON 向量。
+- filter 求值微基准（§16.6.4「性能」）：`SinkFilter::matches` 每次按字段名查找，
+  与 wp-motor 同构；未测。若后续出现热点，再补字段索引缓存。
 - [ ] 缺失文件、非法表达式、raw sink 配 filter 均启动失败且有明确错误。
 - [ ] 跨产品 decision 向量在两边 CI 一致。
 - [ ] 配置参考与 #140 更新完成。
