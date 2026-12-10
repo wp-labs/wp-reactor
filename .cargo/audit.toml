@@ -17,4 +17,20 @@ ignore = [
     # cache usage does not trigger. Re-evaluate when a fixed lru (0.18.x) is
     # permitted by the wp-knowledge dependency range.
     "RUSTSEC-2026-0253",
+    # RUSTSEC-2026-0459: libsqlite3-sys — CVE-2026-119375 (SQLite < 3.54.0 can
+    # return uninitialized page-cache memory when a DB is opened next to a
+    # crafted `-wal` whose page size differs).
+    # The advisory covers only the SQLite copy **bundled by the crate** (the
+    # `bundled` feature, pulled in by `rusqlite/bundled`). This workspace links
+    # the system SQLite instead: `cargo tree -e features -i libsqlite3-sys`
+    # shows `default` / `min_sqlite_version_3_14_0` / `pkg-config` / `vcpkg` and
+    # no `bundled`, so that copy is never compiled in. Exposure is therefore
+    # that of the system library version.
+    # Coupled invariant: `.github/workflows/ci.yml` enforces the premise with a
+    # hard guard (`Guard - sqlite must stay unbundled`) that fails as soon as
+    # `libsqlite3-sys/bundled` reappears in the feature graph. If that guard is
+    # ever removed, this ignore must go with it.
+    # Re-evaluate when libsqlite3-sys >= 0.39 (rusqlite 0.41) is reachable —
+    # those declare Rust 1.88 / 1.89.
+    "RUSTSEC-2026-0459",
 ]
