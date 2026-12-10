@@ -350,6 +350,8 @@ mod tests {
                 baseline_history_decay: true,
                 baseline_history_phase_period: None,
                 baseline_history_phase_bucket: None,
+                thresholds_snapshot: None,
+                thresholds_refresh: None,
             },
             window_defaults: crate::window::WindowDefaults {
                 evict_interval: "30s".parse().unwrap(),

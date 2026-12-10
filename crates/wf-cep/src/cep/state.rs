@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
-use wf_lang::plan::MatchPlan;
+use wf_lang::plan::{AggPlan, MatchPlan, StepPlan};
 
 use super::key::ValueKey;
 use super::step::{MAX_TRACKED_FIELD_BYTES, MAX_TRACKED_FIELD_VALUES};
@@ -53,6 +55,11 @@ pub(super) struct BranchState {
     /// 被环形裁剪丢弃的最早值（warp-fusion#100）。Lazy, boxed — 只有事件数
     /// 超过 `MAX_TRACKED_FIELD_VALUES` 的实例才分配。
     pub(super) pinned_first: Option<Box<PinnedFirst>>,
+    /// 动态阈值槽位（`let th = to_int(external(..))`，见
+    /// `docs/design/dynamic-thresholds.md`）：实例创建时解析一次，之后每事件
+    /// 只做一次 `relaxed` load。`None` = 阈值是编译期常量（或未装配槽位）。
+    #[jumo(skip)]
+    pub(super) threshold_slot: Option<Arc<AtomicU64>>,
 }
 
 /// 字段历史被有界队列裁剪掉的最早样本（warp-fusion#100）。
@@ -90,7 +97,24 @@ impl BranchState {
             field_values: None,
             field_bytes: None,
             pinned_first: None,
+            threshold_slot: None,
         }
+    }
+
+    /// 按分支计划构造：解析动态阈值槽位（仅一次）。
+    ///
+    /// 判据是「阈值不可折叠」而不是「阈值是动态阈值」：hand-built plan（测试 /
+    /// bench）与非 external-pure 的非折叠阈值也能按需登记槽位，不依赖 checker
+    /// 分类；未登记时依然是 `None`（恒不满足），行为不变。
+    ///
+    /// 创建发生在窗口实例创建时（非逐事件），但每实例每分支都会走，能省一次
+    /// 哈希表查找就省。
+    pub(super) fn for_agg(agg: &AggPlan) -> Self {
+        let mut state = Self::new();
+        if !wf_lang::const_fold::is_foldable_threshold(&agg.threshold) {
+            state.threshold_slot = crate::thresholds::lookup(&agg.threshold);
+        }
+        state
     }
 
     /// 追加 branch 的 L3 收集值：条数（1024）+ 字节（`MAX_TRACKED_FIELD_BYTES`）
@@ -237,6 +261,18 @@ impl StepState {
             branch_states: (0..branch_count).map(|_| BranchState::new()).collect(),
         }
     }
+
+    /// 按步骤计划构造：每个分支解析自己的动态阈值槽位
+    /// （docs/design/dynamic-thresholds.md）。
+    pub(super) fn for_plan(step: &StepPlan) -> Self {
+        Self {
+            branch_states: step
+                .branches
+                .iter()
+                .map(|b| BranchState::for_agg(&b.agg))
+                .collect(),
+        }
+    }
 }
 
 #[derive(::jumo_derive::Jumo, Debug, Clone)]
@@ -295,16 +331,8 @@ impl Instance {
     /// For sliding windows, `created_at` is the event time.
     /// For fixed windows, `created_at` is the bucket start.
     pub(super) fn new_at(plan: &MatchPlan, machine_id: String, created_at: i64) -> Self {
-        let step_states = plan
-            .event_steps
-            .iter()
-            .map(|sp| StepState::new(sp.branches.len()))
-            .collect();
-        let close_step_states = plan
-            .close_steps
-            .iter()
-            .map(|sp| StepState::new(sp.branches.len()))
-            .collect();
+        let step_states = plan.event_steps.iter().map(StepState::for_plan).collect();
+        let close_step_states = plan.close_steps.iter().map(StepState::for_plan).collect();
         Self {
             machine_id,
             created_at,
@@ -445,17 +473,9 @@ impl Instance {
         self.current_step = 0;
         self.event_ok = false;
         self.event_emitted = false;
-        self.step_states = plan
-            .event_steps
-            .iter()
-            .map(|sp| StepState::new(sp.branches.len()))
-            .collect();
+        self.step_states = plan.event_steps.iter().map(StepState::for_plan).collect();
         self.completed_steps.clear();
-        self.close_step_states = plan
-            .close_steps
-            .iter()
-            .map(|sp| StepState::new(sp.branches.len()))
-            .collect();
+        self.close_step_states = plan.close_steps.iter().map(StepState::for_plan).collect();
         self.alias_states = None;
         self.baselines.clear();
         self.neg_violated = false;

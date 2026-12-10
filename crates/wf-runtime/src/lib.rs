@@ -37,4 +37,5 @@ pub mod receiver;
 mod schema_bridge;
 pub mod sink_build;
 pub mod source;
+pub mod thresholds;
 pub mod tracing_init;

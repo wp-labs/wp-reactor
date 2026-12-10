@@ -31,6 +31,7 @@ pub mod masks;
 pub mod regex_cache;
 pub mod row_views;
 pub mod rows;
+pub mod thresholds;
 pub mod time;
 pub mod value;
 pub mod value_extract;

@@ -610,6 +610,25 @@ pub(super) fn compute_measure(measure: &Measure, bs: &BranchState) -> f64 {
 pub(super) fn check_threshold(agg: &AggPlan, bs: &BranchState) -> bool {
     let measure_f64 = compute_measure(&agg.measure, bs);
 
+    // 动态阈值（docs/design/dynamic-thresholds.md）：槽位在实例创建时解析，
+    // 这里只做一次 `relaxed` load——不经过 external()、不取锁、不分配。
+    // 槽位未装配（hand-built plan / bootstrap 未跑）时退化成旧行为（恒不满足）。
+    if let Some(slot) = bs.threshold_slot.as_ref() {
+        let threshold_f64 = crate::thresholds::load(slot);
+        return match agg.measure {
+            // 非数值字段的 min/max：数值累加器是 ±INF，与常量路径一样退回值比较。
+            Measure::Min | Measure::Max if !measure_f64.is_finite() => {
+                let threshold_val = Value::Float(threshold_f64);
+                let binding = match agg.measure {
+                    Measure::Min => bs.min_val.as_deref(),
+                    _ => bs.max_val.as_deref(),
+                };
+                binding.is_some_and(|val| compare_value_threshold(agg.cmp, val, &threshold_val))
+            }
+            _ => numeric_cmp(agg.cmp, measure_f64, threshold_f64),
+        };
+    }
+
     // Fast path: threshold is a constant numeric expression
     if let Some(threshold_f64) = try_eval_expr_to_f64(&agg.threshold) {
         match agg.measure {

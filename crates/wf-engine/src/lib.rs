@@ -26,6 +26,11 @@ pub mod external {
 pub mod baseline {
     pub use wf_cep::baseline::*;
 }
+// thresholds（运行期阈值槽位，warp-fusion#142）同样落在 wf-cep：判定侧只读槽位，
+// 值由 bootstrap 首刷（P1 起后台刷新）写入。
+pub mod thresholds {
+    pub use wf_cep::thresholds::*;
+}
 pub mod match_engine;
 pub mod pipe;
 pub mod sink;

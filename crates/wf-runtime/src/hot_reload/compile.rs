@@ -57,6 +57,35 @@ pub(super) fn compile_reload_artifacts(
     )?;
 
     let run_rules = build_run_rules(&all_rule_plans, &runtime_schemas, &config.output);
+
+    // 运行期阈值槽位：reload 后新增/改名的动态阈值必须在**新实例创建前**装配好，
+    // 否则 `BranchState` 解析不到槽位，新规则会静默不触发。
+    // 增量版：只补未登记的 key；取不到只记 warn，不阻断配置下发（理由见
+    // `install_missing_from_plans`）。
+    let snapshot = config
+        .runtime
+        .thresholds_snapshot
+        .as_ref()
+        .map(|p| base_dir.join(p));
+    let (installed, failure) = crate::thresholds::install_missing_from_plans(
+        &all_rule_plans,
+        &crate::external::ExternalRuntime::default(),
+        snapshot.as_deref(),
+    );
+    if installed > 0 {
+        wf_info!(
+            conf,
+            installed,
+            "dynamic threshold slots installed on reload"
+        );
+    }
+    if let Some(detail) = failure {
+        wf_warn!(
+            conf,
+            error = %detail,
+            "dynamic thresholds unresolved after reload — affected rules will not fire"
+        );
+    }
     Ok(CompiledReloadArtifacts {
         run_rules,
         intermediate_targets,

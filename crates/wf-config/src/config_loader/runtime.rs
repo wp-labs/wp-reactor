@@ -78,6 +78,16 @@ pub struct RuntimeConfig {
     /// 近端 B 相位桶宽（须 ≤ period 且 >0；与 `baseline_history_phase_period` 成对）。
     #[serde(default)]
     pub baseline_history_phase_bucket: Option<HumanDuration>,
+    /// 运行期阈值快照（`docs/design/dynamic-thresholds.md` §6）：
+    /// `{"<service>|<arg>": <number>}`。给出时**不再**访问后端，全部动态阈值都从
+    /// 文件取；缺 key 即启动失败（不做静默回退，否则对拍会“看起来通过”）。
+    /// None = 启动时从后端首刷一次。
+    #[serde(default)]
+    pub thresholds_snapshot: Option<String>,
+    /// 运行期阈值刷新间隔（P1）。P0 只做启动首刷：设置该字段会打一条 warn，
+    /// 阀值仍只在启动时取一次。
+    #[serde(default)]
+    pub thresholds_refresh: Option<HumanDuration>,
 }
 
 fn default_parse_parallelism() -> usize {

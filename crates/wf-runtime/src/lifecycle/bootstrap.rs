@@ -193,6 +193,24 @@ pub(super) async fn load_and_compile(
         Some(rt)
     };
 
+    // 运行期阈值槽位（docs/design/dynamic-thresholds.md）：启动首刷一次，失败即
+    // 启动失败——不允许“空阈值”运行。P1 才挂后台定时刷新。
+    if config.runtime.thresholds_refresh.is_some() {
+        wf_warn!(
+            conf,
+            "`[runtime] thresholds_refresh` is not implemented yet (P1); dynamic thresholds are \
+             fetched once at startup"
+        );
+    }
+    if let Some(rt) = external_runtime.as_ref() {
+        let snapshot = config
+            .runtime
+            .thresholds_snapshot
+            .as_ref()
+            .map(|p| base_dir.join(p));
+        crate::thresholds::install_from_plans(&all_rule_plans, rt, snapshot.as_deref())?;
+    }
+
     let schema_count = runtime_schemas.len();
     Ok(BootstrapData {
         rules,

@@ -7,6 +7,7 @@ mod coverage_extra;
 mod coverage_more;
 mod coverage_r4;
 mod derived_key;
+mod dynamic_threshold;
 mod first_match_time;
 mod resolve_lifecycle;
 mod value_int;
