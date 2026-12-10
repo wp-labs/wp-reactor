@@ -20,6 +20,9 @@
 > - **契约字段只给声明了 `resolve` 的规则加**：firing 也携带 `__wfu_status="firing"` / `__wfu_episode_id` / `__wfu_episode_start_time`（`__wfu_episode_end_time` 只给 resolved），未声明 `resolve` 的规则零 schema 变化。
 > - **`emit once`（默认）**：一个 episode 只发一条 firing，稳态不刷屏；`emit every` 恢复 2.8.x 逐窗行为（§16.1）。仅对无 `on close` 的规则生效。
 > - **`resolve after <dur> [event | wall]`**：默认事件时间；`wall` 用处理墙钟度量 `after`（回落条件不变），覆盖“回落之后实体停报”的场景（§16.2）。
+>   关键字是一个**成对**的简称集：`event` ↔ `wall`。不要写成 `event_time` / `wall_time`（只改一个会破坏对仗），
+>   更不要写 `wallclock`——它是名词短语 “wall clock” 的连写，不是 `event` 的对仗词，**解析器不接受**。
+>   时钟关键字跟在 `resolve` 子句**之后**（`after <dur> hysteresis <pct>% wall` 或 `after <dur> { ... } wall`），不在 `after` 后面。
 > - `episode_id`（16 hex 内容哈希）在 firing / resolved 上**同一个**；消费侧可直接配对，`(rule, entity)` 作为兼容键。
 > - **resolved 记录走行式 close 路径**（`close_plan_columnar_safe` 对 resolve 规则返回 false）。
 > - `resolve` 与 `conv` 暂互斥（checker R9）。
