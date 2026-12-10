@@ -424,6 +424,44 @@ mod tests {
     }
 
     #[test]
+    fn filter_file_may_carry_full_line_comments() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("commented.cond"),
+            "# 恢复通道\n// 整行注释会被忽略\n\n$__wfu_status == chars(resolved)\n",
+        )
+        .unwrap();
+
+        let filter = build_sink_filter(
+            &spec("s", "file", Some("commented.cond")),
+            false,
+            dir.path(),
+        )
+        .expect("comment lines must be ignored")
+        .expect("filter present");
+
+        let mut resolved = wp_model_core::model::DataRecord::default();
+        resolved.push(wp_model_core::model::DataField::from_chars(
+            "__wfu_status",
+            "resolved",
+        ));
+        assert!(filter.deliver(&resolved, true));
+    }
+
+    #[test]
+    fn comments_only_filter_file_fails_bootstrap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("only_comments.cond"), "# nada\n// nada\n").unwrap();
+        let err = build_sink_filter(
+            &spec("s", "file", Some("only_comments.cond")),
+            false,
+            dir.path(),
+        )
+        .unwrap_err();
+        assert!(err_text(&err).contains("empty"), "got: {}", err_text(&err));
+    }
+
+    #[test]
     fn payload_blind_sink_rejects_filter() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("f.cond"), "$status == chars(x)\n").unwrap();
@@ -488,9 +526,11 @@ file = "resolved.jsonl"
         .unwrap();
 
         std::fs::create_dir_all(root.join("filters")).unwrap();
+        // firing.cond 带一个注释头：确认 `wp-sink-filter` 的整行注释在真实的
+        // 启动期加载路径上也生效（不只是 crate 内部的 parse 单测）。
         std::fs::write(
             root.join("filters/firing.cond"),
-            "$__wfu_status == chars(firing)\n",
+            "# 告警事实表：只要 firing\n// 与 __wfu_status 的取值对齐\n$__wfu_status == chars(firing)\n",
         )
         .unwrap();
         std::fs::write(

@@ -4,6 +4,27 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.15.1] — 2026-12-10
+
+### Changed
+
+- **sink filter 文件可以写注释了**（随 `wp-sink-filter 0.1.1`）：`.cond` 里以 `#` 或
+  `//` 开头的整行（允许前导空白）与空行会被忽略，filter 文件可以自解释：
+
+  ```text
+  # 恢复事件单独走这个 sink
+  $__wfu_status == chars(resolved)
+  ```
+
+  只剔**整行**注释：字面量里的 `#` / `//`（`chars(#tag)`、`chars(http://a/b)`）原样
+  保留；行内尾注释仍不支持（`#` 可能是字面量的一部分，不猜边界）。只有注释、没有
+  表达式的文件报 `Empty`，与其他空文件一样属于启动失败。
+
+### Fixed
+
+- **表达式行带缩进时不再解析失败**：`SinkFilter::parse` 现在先剥注释再 trim，
+  `.cond` 里缩进对齐的写法可以直接用。
+
 ## [2.15.0] — 2026-12-10
 
 ### Added
