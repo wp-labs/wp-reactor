@@ -4,6 +4,37 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.16.0] — 2026-12-10
+
+### Added
+
+- **阈值可以来自外部服务（运行期阈值）**。匹配步骤的阈值不再只能是字面量：用规则级 `let`
+  绑定 `external(...)` 的返回值，运营在页面（Redis）改数字后，引擎按新值判定，不必改规则重发布：
+
+  ```wfl
+  rule host_disk_busy {
+      events { s : metrics_events }
+      let th = to_int(external("wf_rule_threshold", "host_disk_busy:WARNING"))
+      match<s.host:5m:fixed> {
+          on event { s.busy_percent | avg >= th; }
+      } -> score(70.0)
+  }
+  ```
+
+  阈值在启动时取一次并注入判定侧，**判定热路径不访问外部服务**（跑 1000 个事件，
+  `external()` 调用次数为 0）；取不到值即启动失败，不会出现“空阈值”静默不告警。
+  与引擎侧 `resolve` 正交：同一条规则可以同时用外置触发线与外置恢复线。
+
+- **`--threshold-snapshot` / `[runtime] thresholds_snapshot`**：用一份
+  `{"<service>|<arg>": 数值}` 的 JSON 固定全部动态阈值，录制与回放看到同一组值；
+  文件缺 key 直接启动失败（不做静默回退）。
+
+### Notes
+
+- 阈值位置**内联** `external()` 不支持，必须经 `let` 绑定（报错会给出可照做的改法）。
+- `[runtime] thresholds_refresh` 目前只告警、尚未启用定时刷新（下一版）：本版改阈值需重启进程。
+- 热更新（reload）会补装新增/改名的动态阈值；取不到时记 warn，不阻断配置下发。
+
 ## [2.15.1] — 2026-12-10
 
 ### Changed
