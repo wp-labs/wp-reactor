@@ -578,9 +578,7 @@ mod tests {
         // perf-diag cut_recv 门控: 非哨兵帧只读帧头 tag 即丢（不解码 body）——
         // 测纯 TCP 接收字节率; 哨兵帧正常解码（测量协议必须活）。全局门控跨
         // await 持锁（PERF_CUT_SERIAL）, 避免并行测试污染。
-        let _g = crate::perf_diag::PERF_CUT_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::perf_diag::perf_cut_serial_guard();
         let sc = schema();
         let rb = |n: i64| {
             RecordBatch::try_new(

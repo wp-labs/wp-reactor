@@ -14,10 +14,8 @@ use std::time::Duration;
 
 /// 门控/诊断档是进程级全局状态：串行化涉全局的测试，避免并行污染。
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    // 测试内 panic（如异步断言失败）会污染互斥锁：恢复后继续串行。
-    crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    // 单一入口在 `perf_diag::perf_cut_serial_guard`（含纪律说明）。
+    crate::perf_diag::perf_cut_serial_guard()
 }
 
 // -- 门控与初始化 -----------------------------------------------------

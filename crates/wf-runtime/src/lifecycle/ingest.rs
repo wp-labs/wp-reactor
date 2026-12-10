@@ -171,9 +171,7 @@ mod tests {
         use arrow::datatypes::{DataType, Field as ArrowField, Schema};
         use wf_engine::window::{Router, WindowRegistry};
 
-        let _g = crate::perf_diag::PERF_CUT_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::perf_diag::perf_cut_serial_guard();
         let parse_seq = AtomicU64::new(0);
         let router = Router::new(WindowRegistry::build(vec![]).expect("registry"));
         let schema = Arc::new(Schema::new(vec![ArrowField::new(

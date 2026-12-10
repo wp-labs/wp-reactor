@@ -273,6 +273,28 @@ pub fn perf_cut_output() -> bool {
 #[cfg(test)]
 pub(crate) static PERF_CUT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// 拿全局门控串行锁。**本 crate 所有涉门控的测试统一走这里**，不要自己写
+/// `PERF_CUT_SERIAL.lock()`——单一入口才能 grep 出“哪些测试参与串行”。
+///
+/// # 纪律（两类测试都要拿锁）
+///
+/// 1. **改**全局门控的测试：`set_perf_cuts(..)` / `set_perf_cut_alert_for_test` 等；
+/// 2. **读**全局门控的测试：只要断言会落盘/投递的告警输出，就会间接受
+///    `perf_cut_alert` / `perf_cut_output` 影响，同样要拿锁。
+///
+/// 第 2 类容易被漏掉，因为代码里看不到“我在读门控”——门控是在引擎深处读的。
+/// 2026-12-10 就是这样漏了一条：`stats_task_columnar_close_chunked_matches_full`
+/// 没拿锁，并行跑 `cargo test --all` 时被同模块的 cut 测试把 `perf_cut_alert`
+/// 翻开，列式 close 被消融，输出从 12 行变成 0/4 行——偶发、且只在并行时出现
+/// （`--test-threads=1` 下永不显形，所以曾经的 CI 口径看不出这个问题；现在 CI 另有一个
+/// 并行 job 兜底）。
+#[cfg(test)]
+#[allow(dead_code)] // 各测试文件按需使用，部分 feature 组合下可能无人调用
+pub(crate) fn perf_cut_serial_guard() -> std::sync::MutexGuard<'static, ()> {
+    // 测试内 panic（如异步断言失败）会污染互斥锁：恢复后继续串行。
+    PERF_CUT_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 是否禁止窗口 append（cut_append 门控）。
 #[inline]
 pub fn perf_cut_append() -> bool {

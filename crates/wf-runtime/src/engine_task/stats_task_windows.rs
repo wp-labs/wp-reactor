@@ -78,9 +78,7 @@ fn make_stats_task() -> (
 
 #[tokio::test]
 async fn stats_push_closes_window_on_watermark_and_emits_alert() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     let (mut task, mut alert_rx, progress) = make_stats_task();
 
     // batch1: 3 行, ts=5s（窗口 [0,10s) 内）→ 不 close, 无 alert
@@ -111,9 +109,7 @@ async fn stats_push_closes_window_on_watermark_and_emits_alert() {
 
 #[tokio::test]
 async fn stats_push_single_window_flush_emits() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     let (mut task, mut alert_rx, _progress) = make_stats_task();
     // 单批 10s 内 → 不 close; flush 收尾
     let b1 = make_batch(&["10.0.0.1", "10.0.0.1"], 5_000_000_000);
@@ -126,9 +122,7 @@ async fn stats_push_single_window_flush_emits() {
 
 #[tokio::test]
 async fn stats_push_multiple_window_jump_emits_only_populated() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     let (mut task, mut alert_rx, _progress) = make_stats_task();
     // batch1: 5s（窗口 1）
     push_batch(&mut task, make_batch(&["10.0.0.1"], 5_000_000_000), 1).await;
@@ -157,9 +151,7 @@ async fn stats_push_multiple_window_jump_emits_only_populated() {
 
 #[tokio::test]
 async fn stats_push_columnar_fallback_row_path() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // 非列式 where（含函数调用）→ process_batch 返回 false → 回退行式, 语义等价
     // 用第 4 个度量（where 含 len(sip) > 4——不可列式化）验证不崩且 close 正确
     let plan = {
@@ -263,9 +255,7 @@ fn make_stats_task_with_plan(
 
 #[tokio::test]
 async fn stats_scan_timeouts_closes_tail_window() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // 墙钟兜底（对齐 CEP scan_timeouts）: 数据跨度未达窗口边界时, 周期性扫描用
     // wall elapsed 推进 watermark 关闭尾部窗口; 关闭后清空状态, 空窗口不得循环产出。
     let (mut task, mut alert_rx, _progress) = make_stats_task();
@@ -422,9 +412,7 @@ fn make_q12_task_sharded(
 
 #[tokio::test]
 async fn q12_stats_task_per_bucket_alert_with_key_injected() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // group by (b.sip): 每桶一条 alert（同一 close 批量合成一批）, detail 含分组
     // 键值 + 计数; 桶序 = ScopeKey 升序: 10.0.0.1 → 10.0.0.2
     let (mut task, mut alert_rx) = make_q12_task();
@@ -445,9 +433,7 @@ async fn q12_stats_task_per_bucket_alert_with_key_injected() {
 
 #[tokio::test]
 async fn stats_sharded_task_processes_only_own_rows() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // P2 分片回归（Blocker 1）: 带 key 任务每片只归并自己的 shard_rows 子集——
     // 否则每片处理全批, 每个键被 N 片各算一遍, close 重复输出 N 倍
     // （Q16 实测 EMIT 10 倍）。模拟 2 片: 片 0 拥有行 {0,1}（key A）,
@@ -480,9 +466,7 @@ async fn stats_sharded_task_processes_only_own_rows() {
 
 #[tokio::test]
 async fn stats_task_segments_keyed_batch_across_window_boundary() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // 回归（批跨窗口边界, Q12 根因）: 同一批的行按事件时间归属各自窗口。
     // 旧整批归并: batch max=11s → 先推进到窗口 2, 4 行全进窗口 2 → 单条 "A 4";
     // 新切段: 窗口 1 [0,10) A=2, 窗口 2 [10,20) A=2 → 两条 "A 2"。
@@ -507,9 +491,7 @@ async fn stats_task_segments_keyed_batch_across_window_boundary() {
 
 #[tokio::test]
 async fn stats_task_segments_empty_key_batch_across_window_boundary() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // 空键同样按窗口切段: 窗口 1 收 9s/9.5s 两行, 窗口 2 收 10.5s 一行。
     // 旧整批归并: 窗口 1 空（无产出）, 3 行全进窗口 2 → "3 1 2" 单条。
     let (mut task, mut alert_rx, _progress) = make_stats_task();
@@ -537,9 +519,7 @@ async fn stats_task_segments_empty_key_batch_across_window_boundary() {
 
 #[tokio::test]
 async fn stats_task_empty_key_jump_emits_no_zero_windows() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // 空键单批跨多窗跳变（5s → 35s, 10s 窗）: 窗口 1 收 5s 行, 窗口 4 收 35s 行,
     // 空窗口 2/3 不得产出。旧整批归并: 先按 max=35s 推进 → 窗口 1 空窗 close
     // 产出全 0 alert（空键预建 Empty 桶）, 两行全进窗口 4。
@@ -578,9 +558,7 @@ const NEXMARK_BASE_NS: i64 = 1_767_225_600_000_000_000; // 2026-01-01T00:00:00Z
 
 #[tokio::test]
 async fn stats_task_window_bucket_epoch_aligned_large_ts() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // 真实 nexmark BASE_NS 级大时间戳: ts = BASE+25s, 10s 窗 → 窗口
     // [BASE+20s, BASE+30s), fired_at = BASE+30s —— 桶起点 = (t/dur)*dur,
     // 不是「首事件时间 + dur」（BASE 非 0 时两者的差会暴露）。
@@ -603,9 +581,7 @@ async fn stats_task_window_bucket_epoch_aligned_large_ts() {
 
 #[tokio::test]
 async fn stats_task_two_windows_large_ts_buckets() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // Q18/Q19 形态: 大时间戳下两窗口各自归属。同一批: BASE+25s（窗 1
     // [BASE+20s,+30s)）与 BASE+32s（窗 2 [BASE+30s,+40s)）; 窗 1 在事件推进中
     // close（32s 越过 30s 边界）, 窗 2 由 flush 收尾。
@@ -647,9 +623,7 @@ async fn stats_task_two_windows_large_ts_buckets() {
 
 #[tokio::test]
 async fn stats_task_window_not_closed_until_watermark_crosses() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // 数据 max < window_end → 窗口未到点不产出（10m 数据 span < 30m 窗时
     // EMIT=0 的语义: 窗口只在事件时间越过边界 close, 否则等 flush/墙钟兜底）。
     let (mut task, mut alert_rx, _p) = make_stats_task();
@@ -671,9 +645,7 @@ async fn stats_task_window_not_closed_until_watermark_crosses() {
 /// batch_max_time 分片共享）——结果语义与逐行段扫完全一致。
 #[tokio::test]
 async fn stats_push_single_segment_fast_path_with_shared_cache() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     let (mut task, mut alert_rx, _progress) = make_stats_task();
     // 注入分片共享缓存（A + B 组合: max_time 缓存 + 单段快路径）
     task.mask_cache = Some(std::sync::Arc::new(
@@ -707,9 +679,7 @@ async fn stats_push_single_segment_fast_path_with_shared_cache() {
 /// 走逐行段扫——跨窗数据正确归属（对照 stats_push_closes_window 的跨窗语义）。
 #[tokio::test]
 async fn stats_push_fast_path_skips_when_batch_crosses_window() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     let (mut task, mut alert_rx, _progress) = make_stats_task();
     task.mask_cache = Some(std::sync::Arc::new(
         wf_engine::match_engine::StatsMaskCache::new(),

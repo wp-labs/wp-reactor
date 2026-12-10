@@ -25,6 +25,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features -- --test-threads=1
 
+  # 上面的 `test` 用 `--test-threads=1`：涉进程级全局（perf-diag 门控、时序）的
+  # 测试串行才稳。但这也意味着「**只有并行才暴露**的全局污染」永远进不了 CI。
+  # 2026-12-10 就漏过一次：stats 列式分块用例没拿 `perf_cut_serial_guard`，被并行
+  # 跑的 cut 测试把 `perf_cut_alert` 翻开，输出从 12 行变 0/4 行，串行下永不显形。
+  # 这里补一个并行 job 兜底：它挂了就说明又有测试在共享全局却没串行化。
+  test-parallel:
+    name: Test (parallel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-features
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest

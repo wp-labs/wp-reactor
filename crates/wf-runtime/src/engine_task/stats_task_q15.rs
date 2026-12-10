@@ -238,9 +238,7 @@ fn q15_rule_plan() -> wf_lang::plan::RulePlan {
 
 #[tokio::test]
 async fn q15_stats_task_12_measures_matches_cep_anchor() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // Q15 真实任务路径（StatsTask 列式归并 → 固定窗口 close → alert）:
     // 6 行覆盖 3 价格档, 期望 12 值（与 CEP 版 q15 锚点同构, 独立手算）。
     let (mut task, mut alert_rx) = make_q15_task();
@@ -272,9 +270,7 @@ async fn q15_stats_task_12_measures_matches_cep_anchor() {
 /// 统一 emit——输出与单实例锚点**字节一致**, 且非协调片不产出。
 #[tokio::test]
 async fn q15_input_shard_merge_emits_single_equivalent() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     let (alert_tx0, mut alert_rx0) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let (alert_tx1, mut alert_rx1) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let (merge_tx, merge_rx) = mpsc::channel::<StatsPartial>(8);
@@ -391,9 +387,7 @@ fn make_stats_shard_task(
 /// 两窗口输出与单实例（全批）逐字节一致。
 #[tokio::test]
 async fn q15_input_shard_merge_multi_window_matches_single() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     let (alert_tx0, mut alert_rx0) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let (alert_tx1, mut alert_rx1) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let (merge_tx, merge_rx) = mpsc::channel::<StatsPartial>(8);
@@ -455,9 +449,7 @@ async fn q15_input_shard_merge_multi_window_matches_single() {
 /// 输出 = 协调片自己的数据（空 partial 合并无效果）。
 #[tokio::test]
 async fn q15_input_shard_empty_shard_flush_sentinel_no_deadlock() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     let (alert_tx0, mut alert_rx0) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let (alert_tx1, _alert_rx1) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let (merge_tx, merge_rx) = mpsc::channel::<StatsPartial>(8);
@@ -491,9 +483,7 @@ async fn q15_input_shard_empty_shard_flush_sentinel_no_deadlock() {
 /// 剩余合并, 输出 = 已收到的 partial + 自己（2026-08-24 review 修复）。
 #[tokio::test]
 async fn q15_input_shard_partial_sender_exit_no_panic() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     let (alert_tx0, mut alert_rx0) = mpsc::channel::<crate::alert_task::AlertBatch>(64);
     let (merge_tx, merge_rx) = mpsc::channel::<StatsPartial>(8);
     let mut coord = make_stats_shard_task(0, alert_tx0, Some(merge_rx), None);

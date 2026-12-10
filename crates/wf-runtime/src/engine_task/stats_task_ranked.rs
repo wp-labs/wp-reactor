@@ -228,9 +228,7 @@ fn make_q19_cut_task() -> (StatsTask, mpsc::Receiver<crate::alert_task::AlertBat
 
 #[tokio::test]
 async fn stats_task_perf_cut_rules_no_emit() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // cut_rules 单切（rules 档的 output 侧对照）: 归并直通 → 窗口无事件 →
     // 空窗不产出（无 EMIT）。恢复后同一数据正常归并 + 输出。全局门控跨
     // await 持锁（PERF_CUT_SERIAL）——否则并行测试期间其它 stats 测试被切。
@@ -263,9 +261,7 @@ async fn stats_task_perf_cut_rules_no_emit() {
 
 #[tokio::test]
 async fn stats_task_perf_cut_output_keeps_accumulate_no_emit() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // full 档的对照: cut_output 只切输出链——归并照常（窗口 close 状态正确
     // 重置）, alert 不投递。恢复后正常输出。全局门控跨 await 持锁。
     crate::perf_diag::set_perf_cuts(false, true, false, false, false);
@@ -295,9 +291,7 @@ async fn stats_task_perf_cut_output_keeps_accumulate_no_emit() {
 
 #[tokio::test]
 async fn stats_task_perf_cut_alert_keeps_accumulate_no_emit() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // 输出链消融（q19 同款列式 close + top 度量）: 只切 alert 构建——归并照常
     // （窗口 close 状态正确重置）, CloseOutput 构造照常, alert 不投递。恢复后
     // 正常输出。全局门控跨 await 持锁（PERF_CUT_SERIAL）。
@@ -328,9 +322,7 @@ async fn stats_task_perf_cut_alert_keeps_accumulate_no_emit() {
 
 #[tokio::test]
 async fn q18_stats_task_last_bid_fields_injected() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // Q18 形状: group by (bidder, auction), last(price) —— 每键一条 alert,
     // detail 读最后一条 bid 的 price（行字段经 field_values 注入 yield 的 b.price）。
     let detail = Expr::FuncCall {
@@ -377,9 +369,7 @@ async fn q18_stats_task_last_bid_fields_injected() {
 
 #[tokio::test]
 async fn q19_stats_task_top_n_emits_per_entry() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // Q19 形状: group by (auction), top(2, price) —— 每 auction 2 条 alert（rank 序）,
     // detail 读每条目的 bidder + price。
     let detail = Expr::FuncCall {
@@ -431,9 +421,7 @@ async fn q19_stats_task_top_n_emits_per_entry() {
 
 #[tokio::test]
 async fn stats_top_zero_emits_nothing() {
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     // top(0, ...) 边界（P4 review 修复）: 无条目 → 整桶不产出（此前虚假产出
     // scalar(0.0) 记录）。
     let detail = Expr::StringLit("x".into());
@@ -696,9 +684,7 @@ async fn stats_task_columnar_close_chunked_matches_full() {
     // 输出链消融（`perf_cut_alert`）是进程级全局，同模块的 cut 测试会把它翻开；
     // 不在同一把锁下跑的话本用例的列式 close 会被消融 → 输出 0/4 行而非 12
     // （`cargo test --all` 并行时偶发；`--test-threads=1` 下不显）。
-    let _g = crate::perf_diag::PERF_CUT_SERIAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _g = crate::perf_diag::perf_cut_serial_guard();
     let detail = Expr::FuncCall {
         qualifier: None,
         name: "fmt".into(),
