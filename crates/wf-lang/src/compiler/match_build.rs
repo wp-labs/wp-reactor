@@ -256,12 +256,10 @@ fn compile_branch(
             transforms: branch.pipe.transforms.clone(),
             measure: branch.pipe.measure,
             cmp: branch.pipe.cmp,
-            // 规则级常量 `let` 内联为字面量（issue #101，与 checker 同机制）：
-            // 触发判定只做常量折叠，未内联的 `let` 引用会永不满足。
-            threshold: {
-                let mut visiting = Vec::new();
-                crate::ast::inline_const_scalar_lets(&branch.pipe.threshold, lets, &mut visiting)
-            },
+            // 规则级 `let` 内联（issue #101，与 checker 同机制）：常量折叠为字面量；
+            // external-pure 的 `let` 展开为 RHS（运行期槽位，#142）。未内联的引用
+            // 会永不满足，因此两端必须用同一个内联入口。
+            threshold: crate::ast::inline_threshold_lets(&branch.pipe.threshold, lets),
         },
     }
 }

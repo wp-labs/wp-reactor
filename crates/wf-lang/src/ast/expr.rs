@@ -203,6 +203,9 @@ enum ConstLetMode {
     StringOnly,
     /// 常量标量：`Number` / `StringLit` / `Bool` 原样，常量算术折叠为数字字面量。
     Scalar,
+    /// 阈值位置：常量标量（同 `Scalar`）**或** external-pure 表达式（运行期槽位，
+    /// 设计见 `docs/design/dynamic-thresholds.md`）。
+    Threshold,
 }
 
 /// 递归展开引用：`FieldRef::Simple(let 名)` 且该 let 的 RHS（经 let 链递归）解析为
@@ -225,6 +228,16 @@ pub(crate) fn inline_const_scalar_lets(
     visiting: &mut Vec<String>,
 ) -> Expr {
     inline_const_lets(expr, lets, visiting, ConstLetMode::Scalar)
+}
+
+/// 阈值位置专用：常量标量内联为字面量（同 [`inline_const_scalar_lets`]），
+/// **另外**把 `external-pure` 的 `let` 引用展开为它的 RHS。
+///
+/// 展开后阈值表达式自包含（不再引用 `let` 名），因此 checker 与编译器看到同一棵树，
+/// wf-cep 也就能在运行期按表达式文本找到它的槽位。非 external-pure 的引用保持原样，
+/// 由阈值常量性检查拒绝。
+pub(crate) fn inline_threshold_lets(expr: &Expr, lets: &[crate::ast::LetDecl]) -> Expr {
+    inline_const_lets(expr, lets, &mut Vec::new(), ConstLetMode::Threshold)
 }
 
 fn inline_const_lets(
@@ -335,10 +348,19 @@ fn inline_const_lets(
 fn const_let_literal(expanded: &Expr, mode: ConstLetMode) -> Option<Expr> {
     match expanded {
         Expr::StringLit(_) => Some(expanded.clone()),
-        Expr::Number(_) | Expr::Bool(_) if mode == ConstLetMode::Scalar => Some(expanded.clone()),
+        Expr::Number(_) | Expr::Bool(_)
+            if matches!(mode, ConstLetMode::Scalar | ConstLetMode::Threshold) =>
+        {
+            Some(expanded.clone())
+        }
         _ if mode == ConstLetMode::Scalar => {
             crate::const_fold::try_eval_expr_to_f64(expanded).map(Expr::Number)
         }
+        // 阈值位置：常量优先折叠成字面量（与手写常量完全一致），否则若整体是
+        // external-pure 就原样展开——它会在 bootstrap 变成运行期槽位。
+        _ if mode == ConstLetMode::Threshold => crate::const_fold::try_eval_expr_to_f64(expanded)
+            .map(Expr::Number)
+            .or_else(|| crate::const_fold::is_external_pure(expanded).then(|| expanded.clone())),
         _ => None,
     }
 }

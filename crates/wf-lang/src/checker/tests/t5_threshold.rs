@@ -825,3 +825,168 @@ rule r {
         "reference chain",
     );
 }
+
+// =========================================================================
+// 动态阈值（warp-fusion#142，docs/design/dynamic-thresholds.md §3）
+//
+// 阈值可以是「编译期常量」或「规则级 let 绑定的 external-pure 表达式」；
+// 阈值位置**内联** external() 仍然报错（必须经 let 绑定）。
+// =========================================================================
+
+#[test]
+fn dynamic_threshold_via_let_is_accepted() {
+    let input = r#"
+rule r {
+    events { e : auth_events }
+    let th = to_int(external("wf_rule_threshold", "r:WARNING"))
+    match<sip:5m> {
+        on event { e.count | sum >= th; }
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &[auth_events_window(), output_window()]);
+}
+
+#[test]
+fn dynamic_threshold_let_chain_is_accepted() {
+    // let 链：base（external-pure）→ th（算术）→ 阈值引用 th。
+    let input = r#"
+rule r {
+    events { e : auth_events }
+    let base = to_int(external("wf_rule_threshold", "r:WARNING"))
+    let th = base * 2
+    match<sip:5m> {
+        on event { e.count | sum >= th; }
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &[auth_events_window(), output_window()]);
+}
+
+#[test]
+fn inline_external_in_threshold_is_rejected() {
+    let input = r#"
+rule r {
+    events { e : auth_events }
+    match<sip:5m> {
+        on event { e.count | sum >= to_int(external("wf_rule_threshold", "r:WARNING")); }
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(
+        input,
+        &[auth_events_window(), output_window()],
+        "must be bound to a rule-level `let` first",
+    );
+}
+
+#[test]
+fn inline_external_in_resolve_threshold_is_rejected() {
+    // resolve 与 on event 共用同一套阈值检查（check_pipe_chain），漏测会漏掉这条。
+    let input = r#"
+rule r {
+    events { e : auth_events }
+    match<sip:5m:fixed> {
+        on event { e.count | sum >= 5; }
+        resolve after 10m { e.count | sum < to_int(external("wf_rule_threshold", "r:ok")); }
+        emit once
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(
+        input,
+        &[auth_events_window(), output_window()],
+        "must be bound to a rule-level `let` first",
+    );
+}
+
+#[test]
+fn non_external_pure_let_is_still_rejected() {
+    // 时间函数不是 external-pure：重放不可复现，因此阈值位置仍拒绝。
+    let input = r#"
+rule r {
+    events { e : auth_events }
+    let th = now_hour()
+    match<sip:5m> {
+        on event { e.count | sum >= th; }
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(
+        input,
+        &[auth_events_window(), output_window()],
+        "cannot be evaluated by the trigger check",
+    );
+}
+
+#[test]
+fn dynamic_threshold_with_hysteresis_sugar_is_rejected() {
+    // hysteresis 糖要在编译期机械展开（翻转比较符 + 缩放阈值），动态阈值无法展开：
+    // 提示改为"改用显式 resolve 块"，不再暗示"计算型阈值可用"。
+    let input = r#"
+rule r {
+    events { e : auth_events }
+    let th = to_int(external("wf_rule_threshold", "r:WARNING"))
+    match<sip:5m:fixed> {
+        on event { e.count | sum >= th; }
+        resolve after 10m hysteresis 10%
+        emit once
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_has_error(
+        input,
+        &[auth_events_window(), output_window()],
+        "`hysteresis` requires a constant threshold",
+    );
+}
+
+#[test]
+fn dynamic_threshold_in_explicit_resolve_block_is_accepted() {
+    let input = r#"
+rule r {
+    events { e : auth_events }
+    let hi = to_int(external("wf_rule_threshold", "r:WARNING"))
+    let lo = to_int(external("wf_rule_threshold", "r:WARNING:recover"))
+    match<sip:5m:fixed> {
+        on event { e.count | sum >= hi; }
+        resolve after 10m { e.count | sum < lo; }
+        emit once
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &[auth_events_window(), output_window()]);
+}
+
+#[test]
+fn dynamic_threshold_without_scalar_conversion_is_accepted() {
+    // `external()` 直接作为阈值：运行期会把字符串解析成数值（external-pure 允许
+    // 裸 external），因此 checker 必须与 `to_int(external(...))` 一视同仁。
+    let input = r#"
+rule r {
+    events { e : auth_events }
+    let th = external("wf_rule_threshold", "r:WARNING")
+    match<sip:5m> {
+        on event { e.count | sum >= th; }
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    let errs = check_errors(input, &[auth_events_window(), output_window()]);
+    assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+}

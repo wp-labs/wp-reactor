@@ -164,9 +164,20 @@ fn format_agg(agg: &AggPlan) -> String {
         " {} {} {}",
         format_measure(agg.measure),
         format_cmp(agg.cmp),
-        format_expr(&agg.threshold)
+        format_threshold(&agg.threshold)
     ));
     chain
+}
+
+/// 阈值渲染：常量直接展示；external-pure 的动态阈值标出它的取值来源
+/// （`runtime(...)`），否则 explain 看起来像“又一个奇怪函数调用”。
+fn format_threshold(threshold: &Expr) -> String {
+    if !crate::const_fold::is_foldable_threshold(threshold)
+        && crate::const_fold::is_external_pure(threshold)
+    {
+        return format!("runtime({}) @thresholds_refresh", format_expr(threshold));
+    }
+    format_expr(threshold)
 }
 
 // ---------------------------------------------------------------------------

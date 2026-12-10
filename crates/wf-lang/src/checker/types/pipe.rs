@@ -122,21 +122,21 @@ pub(crate) fn check_pipe_chain(
         }
     }
 
-    // 阈值先内联规则级常量 `let`（与 events 条件同机制，issue #90）：阈值必须能被
-    // 触发判定折叠，`let THRESHOLD = 5` 这类命名常量属于常量，内联后与手写字面量
-    // 完全一致；不可折叠的引用保持原样，由下面的常量性检查拒绝。
-    let threshold = {
-        let mut visiting = Vec::new();
-        crate::ast::inline_const_scalar_lets(&branch.pipe.threshold, lets, &mut visiting)
-    };
+    // 阈值先内联规则级 `let`（与 events 条件同机制，issue #90）：
+    // - 常量标量 `let THRESHOLD = 5` 内联后与手写字面量完全一致；
+    // - external-pure 的 `let`（`to_int(external(..))`）展开为 RHS——阈值位置
+    //   只允许经 `let` 绑定的动态值（docs/design/dynamic-thresholds.md §3.1）。
+    let raw_threshold = &branch.pipe.threshold;
+    let threshold = crate::ast::inline_threshold_lets(raw_threshold, lets);
 
     // Check threshold expression type
     check_expr_type(&threshold, scope, rule_name, errors);
 
-    // F1（warp-fusion#101）：阈值必须是触发判定可求值的编译期常量。判据与
-    // wf-cep `check_threshold` 共用 `wf_lang::const_fold`——折叠不出结果时该
-    // 分支恒判「不满足」，运行期没有任何信号。
-    if let Some(message) = threshold_constant_violation(&threshold) {
+    // F1（warp-fusion#101）：阈值必须是触发判定可求值的编译期常量，或
+    // external-pure 的运行期槽位（#142 动态阈值）。判据与 wf-cep
+    // `check_threshold` 共用 `wf_lang::const_fold`——两者都不成立时该分支恒判
+    // 「不满足」，运行期没有任何信号。
+    if let Some(message) = threshold_violation(raw_threshold, &threshold) {
         errors.push(CheckError {
             severity: Severity::Error,
             rule: Some(rule_name.to_string()),
@@ -176,27 +176,38 @@ fn field_selector_name(fs: &FieldSelector) -> &str {
     }
 }
 
-/// 阈值常量性检查（warp-fusion#101）：返回违规描述。
+/// 阈值合法性检查（warp-fusion#101 / #142），返回违规描述。
 ///
-/// 判据就是「触发判定能否求值」：`wf_lang::const_fold` 折叠不出结果的阈值在
-/// `wf-cep` 的 `check_threshold` 里恒判「不满足」，分支永不触发且运行期无信号。
-/// 覆盖两类写法：非常量形态（字段引用、规则级 `let` 引用、函数调用——含 L3 集合
-/// 函数与 `now*` / `baseline`），以及折叠不出结果的字面量算术（除零 / 模零）。
-fn threshold_constant_violation(threshold: &Expr) -> Option<String> {
-    if crate::const_fold::is_foldable_threshold(threshold) {
+/// 两类错误分开报（docs/design/dynamic-thresholds.md §3.4）：
+/// 1. 阈值位置内联了 `external()`：必须经规则级 `let` 绑定；
+/// 2. 既不是可折叠常量、也不是 external-pure 的运行期槽位。
+///
+/// `raw` 是用户写的原表达式（用于区分“内联 external”），`inlined` 是内联 `let`
+/// 之后的表达式（判据的实际输入，与编译器/运行期看到的一致）。
+fn threshold_violation(raw: &Expr, inlined: &Expr) -> Option<String> {
+    if crate::const_fold::contains_external_call(raw) {
+        return Some(
+            "dynamic thresholds must be bound to a rule-level `let` first:\n  \
+             let th = to_int(external(\"service\", \"key\"))\nthen reference `th` in the threshold"
+                .to_string(),
+        );
+    }
+    if crate::const_fold::is_foldable_threshold(inlined)
+        || crate::const_fold::is_dynamic_threshold(inlined)
+    {
         return None;
     }
-    match threshold {
+    match inlined {
         Expr::FuncCall { name, .. } => Some(format!(
             "{name}() is not allowed in threshold expressions; use it in score/entity/yield instead \
-             (thresholds must be compile-time constants)"
+             (thresholds must be compile-time constants or a rule-level `let` bound to external(...))"
         )),
         // 字段引用与规则级 `let` 引用在此同形（都不参与逐事件求值），故不区分措辞。
         _ => Some(format!(
             "threshold `{}` cannot be evaluated by the trigger check; thresholds must be \
              compile-time constants (number / string literal, optionally negated or in \
-             parentheses) — this branch would never trigger",
-            format_expr(threshold)
+             parentheses) or a rule-level `let` bound to external(...) — this branch would never trigger",
+            format_expr(inlined)
         )),
     }
 }

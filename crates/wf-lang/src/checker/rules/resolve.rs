@@ -192,8 +192,8 @@ fn check_hysteresis_shape(
             error(
                 errors,
                 rule_name,
-                "`hysteresis` requires a numeric literal threshold (e.g. `avg > 8`); \
-                 write an explicit resolve block for computed thresholds",
+                "`hysteresis` requires a constant threshold (e.g. `avg > 8`); \
+                 write an explicit `resolve { ... }` block instead",
             );
         }
     }

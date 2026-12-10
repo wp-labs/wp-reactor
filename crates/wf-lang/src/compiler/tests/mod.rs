@@ -11,6 +11,7 @@ mod coverage_extra;
 mod coverage_more;
 mod coverage_more2;
 mod coverage_r4;
+mod dynamic_threshold;
 mod edge;
 mod join_family;
 mod keys_entity;

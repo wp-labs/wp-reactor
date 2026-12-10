@@ -288,7 +288,7 @@ rule cpu_level {
     yield out (x = e.sip)
 }
 "#;
-    assert_has_error(input, &schemas(), "numeric literal threshold");
+    assert_has_error(input, &schemas(), "requires a constant threshold");
 }
 
 #[test]
