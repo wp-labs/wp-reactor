@@ -56,6 +56,32 @@ error: threshold `th` cannot be evaluated by the trigger check; thresholds must 
 `value_to_str` 的 `to_string()`、`fetch_redis_cache` 的 `.cloned()`、facade 的 `v.clone()`、
 回程 `Value::Str(s.into())`；锁在 `wp-knowledge/src/runtime.rs:290`（`RwLock<LruCache<..>>`）。
 
+**实测（release，`wf-cep/tests/threshold_cost_bench.rs`，Apple Silicon，两次运行差异 <5%）**：
+
+```text
+==== 每事件路径（advance_at：累加 + 阈值判定，不含 emit） ====
+const 阈值            140.3 ns/event
+slot  阈值            128.6 ns/event      Δ ≈ 0（低于噪声）
+
+==== 单次“读阈值” ====
+slot（atomic load）      0.25 ns
+按需求值 external(mock)     24.0 ns     97×（只含分发 + 一次构造，下界）
+按需求值 external(cache~)  127.9 ns    517×（近似 facade 命中：锁 + 克隆 + 分配）
+```
+
+结论比预期更明确：按需求值（真实缓存形态）**≈ 128 ns/事件/分支**，而该步自身的
+每事件成本只有 140 ns —— 相当于把这条规则的每事件成本**翻倍**；槽位是 0.25 ns，
+在整条路径里不可测。命令：
+
+```bash
+cargo test --release -p wf-cep --test threshold_cost_bench -- --ignored --nocapture
+```
+
+> 写 bench 时的一个副产品：**“按需求值”今天并不存在**。`check_threshold` 只对阈值
+> 做常量折叠，折叠失败直接 `false`，表达式从不求值——所以第一版 bench 把三种写法
+> 塞进 `advance_at` 时三行数字一模一样。若将来真要做按需求值，等于往热路径上新接一条
+> 求值链路（含 `eval_expr_ext` + external 分发），不是“把限制放宽”那么简单。
+
 **异步刷新后这两项都消失**：判定侧只剩 `AtomicU64` 的 relaxed load，不经过 facade、
 不分配、不取锁。所以"成本高"只适用于**按需求值**那一档，不适用于本方案。
 
