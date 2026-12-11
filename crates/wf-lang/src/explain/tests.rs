@@ -1074,3 +1074,31 @@ rule wall_hysteresis {
     assert!(!output.contains("recovered when:"), "{output}");
     assert!(output.contains("severity:"), "{output}");
 }
+
+#[test]
+fn explain_shows_expanded_recovery_line_for_dynamic_hysteresis() {
+    // `hysteresis` 形态默认只渲染百分比；当恢复线来自 external 时必须把它展开出来，
+    // 否则 explain 里看不出"恢复线是运行期阈值"（warp-fusion#144 点 3）。
+    let src = r#"
+rule cpu_level {
+    events { m : metrics_events }
+    let th = to_int(external("wf_rule_threshold", "cpu:WARNING"))
+    match<host:1m:fixed> {
+        on event { m.cpu | avg > th; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(host, m.host)
+    yield severity_alerts ( host = m.host )
+}
+"#;
+    let schemas = &[metrics_events_window(), severity_alerts_window()];
+    let text = format!("{}", explain_one(src, schemas));
+    assert!(
+        text.contains("hysteresis 10%"),
+        "应保留作者写的百分比:\n{text}"
+    );
+    assert!(
+        text.contains("expanded recovery line") && text.contains("runtime("),
+        "应展开静态恢复线（含 runtime 标记）:\n{text}"
+    );
+}

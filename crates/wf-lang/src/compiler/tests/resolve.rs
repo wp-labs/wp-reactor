@@ -344,3 +344,69 @@ rule range_level {
         );
     }
 }
+
+#[test]
+fn hysteresis_with_dynamic_unbound_at_lower_bound_scales_upwards() {
+    // `avg < th`（下界条件）→ 恢复线 = th * 1.1，比较符取反为 `>= t`。
+    let src = r#"
+rule low_level {
+    events { e : auth_events }
+    let th = to_int(external("wf_rule_threshold", "low_level:WARNING"))
+    match<sip:1m:fixed> {
+        on event { e.count | avg < th; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    let plans = compile_with(src, &[auth_events_window(), output_window()]);
+    let r = plans[0].match_plan.resolve.as_ref().expect("resolve plan");
+    let branch = &r.steps[0].branches[0];
+    assert_eq!(branch.agg.cmp, CmpOp::Ge, "下界条件取反为 >=");
+    match &branch.agg.threshold {
+        Expr::BinOp { op, right, .. } => {
+            assert_eq!(*op, BinOp::Mul);
+            match **right {
+                Expr::Number(v) => assert!((v - 1.1).abs() < 1e-9, "expected 1.1, got {v}"),
+                ref other => panic!("expected numeric factor, got {other:?}"),
+            }
+        }
+        other => panic!("expected `thr * 1.1`, got {other:?}"),
+    }
+}
+
+#[test]
+fn hysteresis_with_dynamic_let_chain_keeps_both_sides_dynamic() {
+    // `let base = external(...)` → `let th = base * 2`：触发线是 `base*2`，
+    // 恢复线是 `(base*2) * 1.1`，两者都必须是 external-pure（可注册槽位）。
+    let src = r#"
+rule cpu_level {
+    events { e : auth_events }
+    let base = to_int(external("wf_rule_threshold", "cpu:base"))
+    let th = base * 2
+    match<sip:1m:fixed> {
+        on event { e.count | avg > th; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    let plans = compile_with(src, &[auth_events_window(), output_window()]);
+    let firing = &plans[0].match_plan.event_steps[0].branches[0].agg.threshold;
+    assert!(
+        crate::const_fold::is_dynamic_threshold(firing),
+        "触发线应保持动态，got {firing:?}"
+    );
+    let r = plans[0].match_plan.resolve.as_ref().expect("resolve plan");
+    let recovery = &r.steps[0].branches[0].agg.threshold;
+    assert!(
+        crate::const_fold::is_dynamic_threshold(recovery),
+        "恢复线应保持动态（let 链不能被折叠掉），got {recovery:?}"
+    );
+    assert_ne!(
+        crate::const_fold::threshold_slot_key(firing),
+        crate::const_fold::threshold_slot_key(recovery)
+    );
+}

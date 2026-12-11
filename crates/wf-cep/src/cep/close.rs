@@ -4,7 +4,7 @@ use wf_lang::plan::{MatchPlan, StepPlan};
 use super::eval::{eval_expr, eval_expr_ext};
 use super::state::{Instance, StepState, snapshot_bind_data};
 use super::step::{
-    apply_transforms, check_threshold, collect_event_fields_with_modes, compute_measure,
+    apply_transforms, check_threshold_with_slot, collect_event_fields_with_modes, compute_measure,
     extract_branch_field, record_evidence_time, update_measure,
 };
 use super::types::{
@@ -135,7 +135,7 @@ fn evaluate_close_steps(
 
     for (step_idx, step_plan) in close_steps.iter().enumerate() {
         let step_state = &close_step_states[step_idx];
-        match evaluate_close_step(step_plan, step_state, &synthetic_event) {
+        match evaluate_close_step(step_plan, step_state, &synthetic_event, false) {
             Some((branch_idx, measure_value)) => {
                 let label = step_plan.branches[branch_idx].label.clone();
                 let branch_state = &step_state.branch_states[branch_idx];
@@ -178,10 +178,17 @@ fn evaluate_close_steps(
 ///   applied during accumulation.
 /// - Check accumulated measure against threshold (NO new accumulation)
 /// - `Or`：首个满足分支就算 step 满足；`And`：所有分支都满足才算满足（区间）。
+///
+/// 本次是否为 `resolve` 求值。
+///
+/// `resolve` 复用**事件步**的累加器，所以它的 `bs.threshold_slot` 是触发线的槽位；
+/// 恢复线必须按本分支自己的阈值表达式另查一个，否则会读到触发线的值
+/// （warp-fusion#144 review 发现）。
 fn evaluate_close_step(
     step_plan: &StepPlan,
     step_state: &StepState,
     synthetic_event: &Event,
+    own_threshold_slots: bool,
 ) -> Option<(usize, f64)> {
     let and_mode = step_plan.combine == StepCombine::And;
     let mut first_satisfied: Option<(usize, f64)> = None;
@@ -205,7 +212,12 @@ fn evaluate_close_step(
             }
             continue;
         };
-        if check_threshold(&branch.agg, bs) {
+        let slot = if own_threshold_slots {
+            crate::thresholds::lookup(&branch.agg.threshold)
+        } else {
+            bs.threshold_slot.clone()
+        };
+        if check_threshold_with_slot(&branch.agg, bs, slot.as_deref()) {
             if first_satisfied.is_none() {
                 first_satisfied = Some((branch_idx, compute_measure(&branch.agg.measure, bs)));
             }
@@ -322,7 +334,7 @@ pub(super) fn resolve_condition_holds(
         .iter()
         .zip(step_states)
         .all(|(step_plan, step_state)| {
-            evaluate_close_step(step_plan, step_state, &synthetic_event).is_some()
+            evaluate_close_step(step_plan, step_state, &synthetic_event, true).is_some()
         })
 }
 

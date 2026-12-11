@@ -64,6 +64,14 @@ impl fmt::Display for RuleExplanation {
             )?;
             if let Some(pct) = resolve.hysteresis_percent {
                 writeln!(f, "      hysteresis {}%", pct)?;
+                // 动态阈值场景：展开后的恢复线是 `runtime(...) * 0.9`。不显示的话
+                // explain 里完全看不出恢复线来自外部服务（warp-fusion#144 点 3）。
+                if resolve.steps.iter().any(|s| s.contains("runtime(")) {
+                    writeln!(f, "      expanded recovery line:")?;
+                    for (i, step) in resolve.steps.iter().enumerate() {
+                        writeln!(f, "        step {}: {}", i + 1, step)?;
+                    }
+                }
             } else if !resolve.steps.is_empty() {
                 writeln!(f, "      recovered when:")?;
                 for (i, step) in resolve.steps.iter().enumerate() {

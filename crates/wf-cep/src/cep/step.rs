@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::AtomicU64;
 
 use wf_lang::ast::{BinOp, CmpOp, Expr, FieldSelector, Measure, StepCombine, Transform};
 use wf_lang::plan::{AggPlan, StepPlan};
@@ -608,12 +609,25 @@ pub(super) fn compute_measure(measure: &Measure, bs: &BranchState) -> f64 {
 ///    OR the threshold is non-constant → fall back to Value-based comparison.
 /// 3. If neither path resolves, the check returns `false` (not satisfied).
 pub(super) fn check_threshold(agg: &AggPlan, bs: &BranchState) -> bool {
+    check_threshold_with_slot(agg, bs, bs.threshold_slot.as_deref())
+}
+
+/// 同 [`check_threshold`]，但显式传入阈值槽位。
+///
+/// `resolve` 步骤复用**事件步的累加器**（不另建累加器，换 per-event 零成本），
+/// 因此那里的 `bs.threshold_slot` 是**触发线**的槽位；恢复线必须按它自己的
+/// 阈值表达式另查一个（warp-fusion#144 review 发现：否则恢复线会读到触发线的值）。
+pub(super) fn check_threshold_with_slot(
+    agg: &AggPlan,
+    bs: &BranchState,
+    slot: Option<&AtomicU64>,
+) -> bool {
     let measure_f64 = compute_measure(&agg.measure, bs);
 
     // 动态阈值（docs/design/dynamic-thresholds.md）：槽位在实例创建时解析，
     // 这里只做一次 `relaxed` load——不经过 external()、不取锁、不分配。
     // 槽位未装配（hand-built plan / bootstrap 未跑）时退化成旧行为（恒不满足）。
-    if let Some(slot) = bs.threshold_slot.as_ref() {
+    if let Some(slot) = slot {
         let threshold_f64 = crate::thresholds::load(slot);
         return match agg.measure {
             // 非数值字段的 min/max：数值累加器是 ±INF，与常量路径一样退回值比较。
