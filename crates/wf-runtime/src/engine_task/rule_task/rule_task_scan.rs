@@ -753,12 +753,15 @@ impl RuleTask {
         };
         if discarded_episodes > 0 {
             // 让「为什么没有恢复通知」在日志里可查：这是**预期行为**（关闭 ≠ 恢复），
-            // 不是漏发。
-            wf_debug!(pipe,
+            // 不是漏发。用 info 而不是 debug：batch / replay 用 file source 回放时
+            // 必然走 EOS 收尾，否则用户看到"有 firing、0 resolved"会误判成规则写错
+            // （warp-fusion#144 点 2）。
+            wf_info!(pipe,
                 task_id = %self.task_id,
                 rule = %rule_name,
                 episodes = discarded_episodes,
-                "alert episodes discarded at flush (no resolved emitted)"
+                "alert episodes discarded at EOS/flush (no resolved emitted by design); \
+                 to verify `resolve`, use wfgen `recover {{}}` or a daemon with a continuous stream"
             );
         }
         let mut stats = RuleBatchDebugStats::default();
