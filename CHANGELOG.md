@@ -4,6 +4,39 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.17.0] — 2026-12-11
+
+### Added
+
+- **`resolve ... hysteresis 10%` 现在支持运行期阈值**。迟滞糖只需要「阈值可机械
+  缩放」，与它是不是字面量无关，所以外置阈值也能直接用糖写法，不必再手写显式
+  `resolve { ... }` 块手工镜像条件：
+
+  ```wfl
+  let th = to_int(external("wf_rule_threshold", "host_disk_busy:WARNING"))
+  match<s.host:5m:fixed> {
+      on event { s.busy_percent | avg > th; }
+      resolve after 10m hysteresis 10%   // 恢复线 = th * 0.9，编译期生成
+  }
+  ```
+
+  常量写法（`let TH = 8` 或 `>= (4 * 2)`）也修好了：它们过去会被误拒，现在与字面量
+  完全等价（编译期算出 `7.2`，行为与引入动态阈值前逐字节一致）。
+
+### Fixed
+
+- **动态恢复线会读到触发线的值**（迟滞失效 / 提前恢复）。`resolve` 为省 per-event
+  成本复用事件步的累加器，因此恢复条件拿到的是**触发线**的槽位；`resolve ... wall`
+  的扫描路径同样受影响。现在恢复线按自己的阈值表达式解析槽位。
+- **batch/replay 回放 `resolve` 时“有 firing、0 resolved”不再静默**。EOS 收尾丢弃
+  活动 episode 的日志从 `debug` 升到 `info`，并在消息里直接给出排查指引——这是设计
+  行为（关闭 ≠ 恢复），不是规则错误。
+
+### Changed
+
+- `wfl explain` 在 `hysteresis` 形态下会展开动态恢复线（`expanded recovery line`），
+  否则从输出里看不出恢复线来自外部服务。
+
 ## [2.16.0] — 2026-12-10
 
 ### Added
