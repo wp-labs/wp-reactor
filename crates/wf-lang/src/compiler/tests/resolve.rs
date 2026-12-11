@@ -243,3 +243,104 @@ rule either_level {
         other => panic!("expected numeric threshold, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// hysteresis 糖 + 动态阈值（warp-fusion#144 点 3）
+//
+// 糖的展开只需把"阈值 ×(1±h)"从编译期算好的数字，改成可承载运行期取值的
+// 表达式节点；常量路径必须与引入动态阈值之前**逐字节一致**。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hysteresis_with_constant_let_scales_to_a_literal() {
+    // 顺带修好的老 wart：`let TH = 8` 过去被 checker 误拒（看的是内联前 AST）。
+    let src = r#"
+rule cpu_level {
+    events { e : auth_events }
+    let TH = 8
+    match<sip:1m:fixed> {
+        on event { e.count | avg > TH; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    let plans = compile_with(src, &[auth_events_window(), output_window()]);
+    let r = plans[0].match_plan.resolve.as_ref().expect("resolve plan");
+    let branch = &r.steps[0].branches[0];
+    assert_eq!(branch.agg.cmp, CmpOp::Le);
+    match &branch.agg.threshold {
+        Expr::Number(v) => assert!((v - 7.2).abs() < 1e-9, "expected 7.2, got {v}"),
+        other => panic!("constant let 必须折叠成字面量（与手写 8 一致），got {other:?}"),
+    }
+}
+
+#[test]
+fn hysteresis_with_dynamic_threshold_keeps_a_scalable_expression() {
+    let src = r#"
+rule cpu_level {
+    events { e : auth_events }
+    let th = to_int(external("wf_rule_threshold", "cpu_level:WARNING"))
+    match<sip:1m:fixed> {
+        on event { e.count | avg > th; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    let plans = compile_with(src, &[auth_events_window(), output_window()]);
+    let r = plans[0].match_plan.resolve.as_ref().expect("resolve plan");
+    let branch = &r.steps[0].branches[0];
+    assert_eq!(branch.agg.cmp, CmpOp::Le, "上界条件取反为 <=");
+
+    // 必须是 `thr * 0.9` 的表达式（不是字面量），且整体仍是动态阈值
+    let Expr::BinOp { op, left, right } = &branch.agg.threshold else {
+        panic!("expected `thr * factor`, got {:?}", branch.agg.threshold);
+    };
+    assert_eq!(*op, BinOp::Mul);
+    assert_eq!(**right, Expr::Number(0.9));
+    assert!(
+        crate::const_fold::is_dynamic_threshold(left),
+        "左值应保持 external-pure（可注册槽位），got {left:?}"
+    );
+
+    // 触发侧与恢复侧是两个不同的表达式 → bootstrap 会注册两个槽位
+    let firing = &plans[0].match_plan.event_steps[0].branches[0].agg.threshold;
+    assert_ne!(
+        crate::const_fold::threshold_slot_key(firing),
+        crate::const_fold::threshold_slot_key(&branch.agg.threshold),
+        "恢复线是独立表达式，不能与触发线共用槽位"
+    );
+}
+
+#[test]
+fn hysteresis_with_dynamic_threshold_flips_multi_predicate_combine() {
+    // `&&` 区间 + 动态阈值：展开后每个分支各自缩放，组合方式取补（&& ↔ ||）。
+    let src = r#"
+rule range_level {
+    events { e : auth_events }
+    let lo = to_int(external("wf_rule_threshold", "range:lo"))
+    let hi = to_int(external("wf_rule_threshold", "range:hi"))
+    match<sip:1m:fixed> {
+        on event { e.count | avg >= lo && e.count | sum < hi; }
+        resolve after 2m hysteresis 10%
+    } -> score(80.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    let plans = compile_with(src, &[auth_events_window(), output_window()]);
+    let r = plans[0].match_plan.resolve.as_ref().expect("resolve plan");
+    let step = &r.steps[0];
+    assert_eq!(step.combine, StepCombine::Or, "&& 的补是 ||");
+    assert_eq!(step.branches.len(), 2);
+    for b in &step.branches {
+        assert!(
+            matches!(&b.agg.threshold, Expr::BinOp { op: BinOp::Mul, .. }),
+            "每个分支都要缩放，got {:?}",
+            b.agg.threshold
+        );
+    }
+}

@@ -437,6 +437,50 @@ rule r_const {
     }
 
     #[test]
+    fn hysteresis_with_dynamic_threshold_registers_two_slots() {
+        // 触发线与恢复线是**两个不同的表达式**（恢复线是 `thr * 0.9`），各占一个槽位；
+        // 但它们引用同一个 external 调用，后端只需取一次值（warp-fusion#144 点 3）。
+        let plans = compile(
+            r#"
+rule r_hyst {
+    events { e : metric_events }
+    let th = to_int(external("svc_rt_hyst", "k"))
+    match<host:5m:fixed> {
+        on event { e.value | sum > th; }
+        resolve after 10m hysteresis 10%
+        emit once
+    } -> score(50.0)
+    entity(host, e.host)
+    yield out (host = e.host)
+}
+"#,
+        );
+        let exprs = collect_dynamic_thresholds(&plans);
+        assert_eq!(exprs.len(), 2, "触发线 + 恢复线各一个槽位");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_snapshot(dir.path(), r#"{"svc_rt_hyst|k": 10}"#);
+        install_from_plans(&plans, &ExternalRuntime::default(), Some(&path)).expect("install");
+
+        let firing = exprs
+            .iter()
+            .find(|e| !matches!(e, wf_lang::ast::Expr::BinOp { .. }))
+            .expect("firing expr");
+        let recovery = exprs
+            .iter()
+            .find(|e| matches!(e, wf_lang::ast::Expr::BinOp { .. }))
+            .expect("recovery expr");
+
+        let firing_slot = wf_engine::thresholds::lookup(firing).expect("firing slot");
+        let recovery_slot = wf_engine::thresholds::lookup(recovery).expect("recovery slot");
+        assert_eq!(wf_engine::thresholds::load(&firing_slot), 10.0);
+        assert!(
+            (wf_engine::thresholds::load(&recovery_slot) - 9.0).abs() < 1e-9,
+            "恢复线应为阈值 * 0.9（10% 迟滞）"
+        );
+    }
+
+    #[test]
     fn install_without_dynamic_thresholds_is_a_noop() {
         let plans = compile(
             r#"

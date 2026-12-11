@@ -6,7 +6,7 @@
 use super::*;
 
 use super::clause_build::measure_output_name;
-use crate::ast::{CmpOp, StepCombine};
+use crate::ast::{BinOp, CmpOp, Expr, StepCombine};
 use crate::plan::ResolvePlan;
 
 // ---------------------------------------------------------------------------
@@ -343,25 +343,33 @@ fn expand_hysteresis(event_steps: &[StepPlan], pct: f64) -> StepPlan {
     });
     let fraction = pct / 100.0;
     for branch in &mut step.branches {
-        let threshold = match &branch.agg.threshold {
-            Expr::Number(v) => *v,
-            _ => {
-                debug_assert!(false, "checker R4 guarantees a numeric literal threshold");
-                continue;
-            }
-        };
-        let (cmp, scaled) = match branch.agg.cmp {
+        let (cmp, factor) = match branch.agg.cmp {
             // 上界条件：回落到 threshold*(1-h) 以下
-            CmpOp::Gt => (CmpOp::Le, threshold * (1.0 - fraction)),
-            CmpOp::Ge => (CmpOp::Lt, threshold * (1.0 - fraction)),
+            CmpOp::Gt => (CmpOp::Le, 1.0 - fraction),
+            CmpOp::Ge => (CmpOp::Lt, 1.0 - fraction),
             // 下界条件：回升到 threshold*(1+h) 以上
-            CmpOp::Lt => (CmpOp::Ge, threshold * (1.0 + fraction)),
-            CmpOp::Le => (CmpOp::Gt, threshold * (1.0 + fraction)),
+            CmpOp::Lt => (CmpOp::Ge, 1.0 + fraction),
+            CmpOp::Le => (CmpOp::Gt, 1.0 + fraction),
             // 相等类比较没有单调迟滞（checker R4 拒绝）。
             CmpOp::Eq | CmpOp::Ne => continue,
         };
+        // 常量（含 `let TH = 8`）⇒ 编译期算出字面量，与引入动态阈值前逐字节一致；
+        // external-pure 动态阈值 ⇒ 留成 `thr * factor` 表达式（运行期由槽位提供，
+        // warp-fusion#144 点 3）。两者都不是则由 checker 拒绝。
+        let scaled = match crate::const_fold::try_eval_expr_to_f64(&branch.agg.threshold) {
+            Some(v) => Expr::Number(v * factor),
+            None if crate::const_fold::is_dynamic_threshold(&branch.agg.threshold) => Expr::BinOp {
+                op: BinOp::Mul,
+                left: Box::new(branch.agg.threshold.clone()),
+                right: Box::new(Expr::Number(factor)),
+            },
+            None => {
+                debug_assert!(false, "checker R4 guarantees a scalable threshold");
+                continue;
+            }
+        };
         branch.agg.cmp = cmp;
-        branch.agg.threshold = Expr::Number(scaled);
+        branch.agg.threshold = scaled;
     }
     // 恢复条件是触发条件的**补**：`&&`（且）的补是 `||`（或），反之亦然。
     step.combine = match step.combine {

@@ -930,9 +930,9 @@ rule r {
 }
 
 #[test]
-fn dynamic_threshold_with_hysteresis_sugar_is_rejected() {
-    // hysteresis 糖要在编译期机械展开（翻转比较符 + 缩放阈值），动态阈值无法展开：
-    // 提示改为"改用显式 resolve 块"，不再暗示"计算型阈值可用"。
+fn dynamic_threshold_with_hysteresis_sugar_is_accepted() {
+    // hysteresis 糖的展开只需要"阈值可机械缩放"：常量 ⇒ 编译期算好；
+    // external-pure 动态阈值 ⇒ 留成 `thr * (1±h)` 表达式（warp-fusion#144 点 3）。
     let input = r#"
 rule r {
     events { e : auth_events }
@@ -946,11 +946,43 @@ rule r {
     yield out (x = e.sip)
 }
 "#;
-    assert_has_error(
-        input,
-        &[auth_events_window(), output_window()],
-        "`hysteresis` requires a constant threshold",
-    );
+    assert_no_errors(input, &[auth_events_window(), output_window()]);
+}
+
+#[test]
+fn hysteresis_sugar_accepts_constant_let_threshold() {
+    // 顺带修好的老 wart：checker 过去看的是内联前的 AST，`let TH = 8` 也会被拒。
+    let input = r#"
+rule r {
+    events { e : auth_events }
+    let TH = 8
+    match<sip:5m:fixed> {
+        on event { e.count | sum >= TH; }
+        resolve after 10m hysteresis 10%
+        emit once
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &[auth_events_window(), output_window()]);
+}
+
+#[test]
+fn hysteresis_sugar_accepts_foldable_arithmetic_threshold() {
+    let input = r#"
+rule r {
+    events { e : auth_events }
+    match<sip:5m:fixed> {
+        on event { e.count | sum >= (4 * 2); }
+        resolve after 10m hysteresis 10%
+        emit once
+    } -> score(50.0)
+    entity(ip, e.sip)
+    yield out (x = e.sip)
+}
+"#;
+    assert_no_errors(input, &[auth_events_window(), output_window()]);
 }
 
 #[test]

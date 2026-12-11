@@ -187,9 +187,15 @@ dynamic thresholds must be bound to a rule-level `let` first:
 then reference `th` in the threshold
 ```
 
-另外，`hysteresis` 那条现有提示会误导人（"write an explicit resolve block for
-computed thresholds" 让人以为显式块允许计算型阈值 —— 实际上不允许），改成只说
-"别用糖、改用显式块"，与阈值能否计算脱钩。
+`hysteresis` 糖同样走这条判据（warp-fusion#144 点 3）：它只需要阈值**可机械缩放**，
+所以常量与 external-pure 两种都支持——常量在编译期算成字面量，动态阈值留成
+`thr * (1 ∓ pct%)` 表达式（bootstrap 会给它单独注册一个槽位）。只剩“字段引用 /
+聚合”这类真正不可缩放的阈值报错：
+
+```text
+`hysteresis` requires a constant numeric threshold (e.g. `avg > 8`) or one bound to
+ a rule-level `let` of `external(...)`; otherwise write an explicit `resolve { ... }` block
+```
 
 ### 3.5 被否掉的候选
 
@@ -535,7 +541,7 @@ P2 不解决功能，但没有它就无法发现"刷新在跑、值被冻住"这
 | 语言 | `wf-lang/src/const_fold.rs` | `is_external_pure` / `is_dynamic_threshold` / `contains_external_call` / `collect_external_calls` / `eval_external_pure` / `threshold_slot_key` |
 | 语言 | `wf-lang/src/ast/expr.rs` | `ConstLetMode::Threshold` + `inline_threshold_lets`（常量折叠 **或** external-pure 展开，带环检测与链长上限） |
 | 检查 | `wf-lang/src/checker/types/pipe.rs` | `threshold_violation(raw, inlined)`：内联 `external()` 报 §3.4 第 2 类；常量/动态均放行 |
-| 检查 | `wf-lang/src/checker/rules/resolve.rs` | `hysteresis` 提示改为“改用显式 resolve 块” |
+| 检查 | `wf-lang/src/checker/rules/resolve.rs` | `hysteresis` 阈值判据改为“可缩放”：常量或 external-pure 均可（先内联 `let` 再判） |
 | 编译 | `wf-lang/src/compiler/match_build.rs` | 用同一内联入口，保证计划自包含 |
 | 诊断 | `wf-lang/src/explain/sections.rs` | 动态阈值渲染为 `runtime(...) @thresholds_refresh` |
 | 判定 | `wf-cep/src/thresholds.rs` | 进程级槽位表（按表达式文本去重）+ `register` / `lookup` / `store` / `load` |
@@ -549,13 +555,15 @@ P2 不解决功能，但没有它就无法发现"刷新在跑、值被冻住"这
 
 - `wf-cep/tests/dynamic_threshold_no_external_calls.rs` —— P0 硬指标：跑 1000 个事件，
   `external()` 调用次数恒为 **0**（含未登记与已登记两种形态）；
-- `wf-lang` 检查器 8 例（let 绑定 / let 链 / 内联 `external()` 报错 / resolve 位同理 /
-  非 external-pure 仍拒 / 裸 `external()` 放行 / `hysteresis` 互斥 / 显式 resolve 通过）；
+- `wf-lang` 检查器 11 例（let 绑定 / let 链 / 内联 `external()` 报错 / resolve 位同理 /
+  非 external-pure 仍拒 / 裸 `external()` 放行 / `hysteresis` 接受动态阈值 /
+  `hysteresis` 接受 `let` 常量 / `hysteresis` 接受可折叠算术 / 字段引用仍拒 / 显式块通过）；
 - `wf-lang` 编译器 4 例（内联形状、常量仍折叠、resolve 步内联、explain 渲染）；
 - `wf-lang` `const_fold` 7 例（形态白名单、退化常量不算动态、求值语义、字符串标量、收集）；
 - `wf-cep` 8 例（槽位生效、改值生效、未登记恒不触发、常量不碰槽位、bit 精确、
   句柄共享、min/max 路径、hand-built plan 也可登记）；
-- `wf-runtime` 12 例（收集、快照装配、缺 key 启动失败、无动态阈值不读盘、
+- `wf-runtime` 13 例（收集、快照装配、缺 key 启动失败、无动态阈值不读盘、
+  `hysteresis` 动态阈值注册两个槽位（触发线 10.0 / 恢复线 9.0）、
   **reload 只补缺失**、**reload 失败只报告不阻断**、快照按 external 调用去重等）。
 
 **P0 的明确边界**：

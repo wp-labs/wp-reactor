@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use crate::ast::{CmpOp, Expr, MatchClause, ResolveClock, StepCombine, WindowMode};
+use crate::ast::{CmpOp, MatchClause, ResolveClock, StepCombine, WindowMode};
 use crate::checker::scope::Scope;
 use crate::checker::{CheckError, Severity};
 
@@ -87,7 +87,7 @@ pub(crate) fn check_resolve(
             rule_name,
             "`hysteresis` and an explicit `resolve { ... }` block are mutually exclusive",
         ),
-        (Some(pct), true) => check_hysteresis_shape(match_clause, pct, rule_name, errors),
+        (Some(pct), true) => check_hysteresis_shape(match_clause, pct, lets, rule_name, errors),
         (None, true) => error(
             errors,
             rule_name,
@@ -136,6 +136,7 @@ pub(crate) fn check_resolve(
 fn check_hysteresis_shape(
     match_clause: &MatchClause,
     pct: f64,
+    lets: &[crate::ast::LetDecl],
     rule_name: &str,
     errors: &mut Vec<CheckError>,
 ) {
@@ -188,12 +189,20 @@ fn check_hysteresis_shape(
                 "`hysteresis` is not applicable to `==` / `!=` thresholds (no monotone recovery)",
             );
         }
-        if !matches!(branch.pipe.threshold, Expr::Number(_)) {
+        // 阈值必须能被机械缩放：常量（可折叠为数值）⇒ 编译期算出 `thr*(1±h)`；
+        // external-pure 动态阈值 ⇒ 留成 `thr*(1±h)` 表达式，运行期由槽位提供
+        // （warp-fusion#144 点 3）。先内联规则级 `let` 再判定，所以 `let TH = 8`
+        // 与 `let th = to_int(external(..))` 两种写法都被正确分类。
+        let inlined = crate::ast::inline_threshold_lets(&branch.pipe.threshold, lets);
+        let numeric = crate::const_fold::try_eval_expr_to_f64(&inlined).is_some();
+        let dynamic = crate::const_fold::is_dynamic_threshold(&inlined);
+        if !numeric && !dynamic {
             error(
                 errors,
                 rule_name,
-                "`hysteresis` requires a constant threshold (e.g. `avg > 8`); \
-                 write an explicit `resolve { ... }` block instead",
+                "`hysteresis` requires a constant numeric threshold (e.g. `avg > 8`) or one \
+                 bound to a rule-level `let` of `external(...)`; otherwise write an explicit \
+                 `resolve { ... }` block",
             );
         }
     }
