@@ -843,7 +843,9 @@ fn parse_time_value(value: &Value) -> CoreResult<DateTimeValue> {
                 orion_error::StructError::from(CoreReason::DataFormat)
                     .with_detail("time field requires a finite epoch timestamp")
             })?;
-            Ok(DateTime::from_timestamp_nanos(nanos).naive_utc())
+            Ok(DateTimeValue::from_naive(
+                DateTime::from_timestamp_nanos(nanos).naive_utc(),
+            ))
         }
         // 精确整数 epoch：整数通道归一化（无 f64 量化）。
         Value::Int(i) => {
@@ -851,7 +853,9 @@ fn parse_time_value(value: &Value) -> CoreResult<DateTimeValue> {
                 orion_error::StructError::from(CoreReason::DataFormat)
                     .with_detail("time field requires a valid epoch timestamp")
             })?;
-            Ok(DateTime::from_timestamp_nanos(nanos).naive_utc())
+            Ok(DateTimeValue::from_naive(
+                DateTime::from_timestamp_nanos(nanos).naive_utc(),
+            ))
         }
         Value::Str(text) => parse_time_text(text),
         _ => CoreReason::DataFormat
@@ -863,7 +867,8 @@ fn parse_time_value(value: &Value) -> CoreResult<DateTimeValue> {
 
 fn parse_time_text(text: &str) -> CoreResult<DateTimeValue> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
-        return Ok(dt.naive_utc());
+        // 告警字面量沿用旧口径：归一到 UTC 墙钟（比对按墙钟进行）。
+        return Ok(DateTimeValue::from_naive(dt.naive_utc()));
     }
 
     for fmt in [
@@ -873,7 +878,7 @@ fn parse_time_text(text: &str) -> CoreResult<DateTimeValue> {
         "%Y-%m-%dT%H:%M:%S%.f",
     ] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(text, fmt) {
-            return Ok(dt);
+            return Ok(DateTimeValue::from_naive(dt));
         }
     }
 
@@ -1071,9 +1076,11 @@ mod tests {
         let dt = parse_time_value(&Value::Float(1_710_115_200_123.0)).expect("time");
         assert_eq!(
             dt,
-            DateTime::from_timestamp_millis(1_710_115_200_123)
-                .expect("millis")
-                .naive_utc()
+            DateTimeValue::from_naive(
+                DateTime::from_timestamp_millis(1_710_115_200_123)
+                    .expect("millis")
+                    .naive_utc()
+            )
         );
     }
 

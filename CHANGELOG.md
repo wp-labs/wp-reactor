@@ -4,6 +4,13 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.17.1] — 2026-12-12
+
+### 维护
+
+- **升级 `wp-model-core 0.10.3`**：`Value::Time` 现在可携带时区偏移。
+  告警时间字面量仍沿用旧口径归一到 UTC 墙钟，行为不变；本次修复新依赖组合下的编译失败。
+
 ## [2.17.0] — 2026-12-11
 
 ### Added
