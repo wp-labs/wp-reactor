@@ -382,6 +382,171 @@ fn stats_row_fields(
     Some(std::sync::Arc::new(fields))
 }
 
+/// 收集规则计划中所有 `<window>.has(...)` 引用的目标窗口名（issue #35）。
+fn collect_window_has_targets(plan: &RulePlan) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for bind in &plan.binds {
+        if let Some(filter) = &bind.filter {
+            collect_has_targets_expr(filter, &mut out);
+        }
+    }
+    for lp in &plan.lets {
+        collect_has_targets_expr(&lp.expr, &mut out);
+    }
+    for key in plan.match_plan.key_exprs.iter().flatten() {
+        collect_has_targets_expr(key, &mut out);
+    }
+    collect_has_targets_steps(&plan.match_plan.event_steps, &mut out);
+    collect_has_targets_steps(&plan.match_plan.close_steps, &mut out);
+    if let Some(resolve) = &plan.match_plan.resolve {
+        collect_has_targets_steps(&resolve.steps, &mut out);
+    }
+    if let Some(seq) = &plan.match_plan.seq {
+        for step in &seq.steps {
+            collect_has_targets_branch(&step.branch, &mut out);
+        }
+    }
+    if let Some(each) = &plan.each_plan
+        && let Some(filter) = &each.filter
+    {
+        collect_has_targets_expr(filter, &mut out);
+    }
+    if let Some(stats) = &plan.stats_plan {
+        for key in &stats.keys {
+            collect_has_targets_expr(key, &mut out);
+        }
+        for measure in &stats.measures {
+            if let Some(filter) = &measure.where_expr {
+                collect_has_targets_expr(filter, &mut out);
+            }
+        }
+    }
+    for join in &plan.joins {
+        if let Some(within) = &join.within {
+            if let wf_lang::ast::BoundVal::Expr(expr) = &within.lo.val {
+                collect_has_targets_expr(expr, &mut out);
+            }
+            if let wf_lang::ast::BoundVal::Expr(expr) = &within.hi.val {
+                collect_has_targets_expr(expr, &mut out);
+            }
+        }
+        if let Some(emit_at) = &join.emit_at {
+            collect_has_targets_expr(emit_at, &mut out);
+        }
+    }
+    if let Some(where_expr) = &plan.r#where {
+        collect_has_targets_expr(where_expr, &mut out);
+    }
+    collect_has_targets_expr(&plan.entity_plan.entity_id_expr, &mut out);
+    for field in &plan.yield_plan.fields {
+        collect_has_targets_expr(&field.value, &mut out);
+    }
+    collect_has_targets_expr(&plan.score_plan.expr, &mut out);
+    if let Some(conv) = &plan.conv_plan {
+        for chain in &conv.chains {
+            for op in &chain.ops {
+                match op {
+                    wf_lang::plan::ConvOpPlan::Sort(keys)
+                    | wf_lang::plan::ConvOpPlan::TopTies {
+                        sort_keys: keys, ..
+                    } => {
+                        for key in keys {
+                            collect_has_targets_expr(&key.expr, &mut out);
+                        }
+                    }
+                    wf_lang::plan::ConvOpPlan::Dedup(expr)
+                    | wf_lang::plan::ConvOpPlan::Where(expr) => {
+                        collect_has_targets_expr(expr, &mut out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_has_targets_steps(steps: &[wf_lang::plan::StepPlan], out: &mut HashSet<String>) {
+    for step in steps {
+        for branch in &step.branches {
+            collect_has_targets_branch(branch, out);
+        }
+    }
+}
+
+fn collect_has_targets_branch(branch: &wf_lang::plan::BranchPlan, out: &mut HashSet<String>) {
+    if let Some(guard) = &branch.guard {
+        collect_has_targets_expr(guard, out);
+    }
+    collect_has_targets_expr(&branch.agg.threshold, out);
+}
+
+fn collect_has_targets_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::FuncCall {
+            qualifier,
+            name,
+            args,
+        } => {
+            if name == "has"
+                && let Some(window_name) = qualifier
+            {
+                out.insert(window_name.clone());
+            }
+            for arg in args {
+                collect_has_targets_expr(arg, out);
+            }
+        }
+        Expr::BinOp { left, right, .. } => {
+            collect_has_targets_expr(left, out);
+            collect_has_targets_expr(right, out);
+        }
+        Expr::Neg(inner) | Expr::Not(inner) => collect_has_targets_expr(inner, out),
+        Expr::Object(items) => {
+            for item in items {
+                collect_has_targets_expr(&item.value, out);
+            }
+        }
+        Expr::Array(items) => {
+            for item in items {
+                collect_has_targets_expr(item, out);
+            }
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_has_targets_expr(expr, out);
+            for item in list {
+                collect_has_targets_expr(item, out);
+            }
+        }
+        Expr::IfThenElse {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_has_targets_expr(cond, out);
+            collect_has_targets_expr(then_expr, out);
+            collect_has_targets_expr(else_expr, out);
+        }
+        Expr::Match {
+            expr,
+            arms,
+            default,
+        } => {
+            collect_has_targets_expr(expr, out);
+            for arm in arms {
+                for pattern in &arm.patterns {
+                    collect_has_targets_expr(pattern, out);
+                }
+                collect_has_targets_expr(&arm.value, out);
+            }
+            if let Some(default) = default {
+                collect_has_targets_expr(default, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// 表达式内全部字段名（stats 规则无 join, 所有引用均属 `b` 别名）。
 fn collect_expr_field_names(expr: &Expr, out: &mut HashSet<String>) {
     match expr {
@@ -514,6 +679,28 @@ pub(super) fn spawn_rule_tasks(
     let order_sensitive_targets = collect_order_sensitive_targets(&rules, intermediate_targets);
 
     for rule in rules {
+        // Issue #35：回看型 BufferWindow 读者（`Inner`/`Anti` join 右窗与
+        // `window.has()` 目标窗）没有持续阻塞的慢消费者：已 ack 的历史在
+        // 单窗 `max_window_bytes` 压力下会被内存驱逐静默截断，早于 `over`
+        // 语义。spawn 阶段同步注册 lookback 保护（滑动前沿 = watermark - over），
+        // 与首批 append 无竞争。
+        let rule_name = rule.executor.plan().name.clone();
+        for join in &rule.executor.plan().joins {
+            if join.emit_at.is_none()
+                && matches!(
+                    join.mode,
+                    wf_lang::ast::JoinMode::Inner | wf_lang::ast::JoinMode::Anti
+                )
+                && let Some(win) = router.registry().get_window(&join.right_window)
+            {
+                win.register_lookback_reader(&rule_name);
+            }
+        }
+        for window_name in collect_window_has_targets(rule.executor.plan()) {
+            if let Some(win) = router.registry().get_window(&window_name) {
+                win.register_lookback_reader(&rule_name);
+            }
+        }
         // join 目标窗口接索引（2026-08 RSS/EPS 归因：生产此前未接线
         // `set_join_key` → join_lookup 每事件全量扫描 → q13 等 join 查询
         // CPU 瓶颈 + 消费跟不上 → pull 模式 ack floor 阻止时间驱逐 → 积压

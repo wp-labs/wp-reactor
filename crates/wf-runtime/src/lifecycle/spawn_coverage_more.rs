@@ -19,10 +19,11 @@ use wf_config::{ConfigVarContext, FusionConfig, WindowConfig};
 use wf_engine::match_engine::RuleExecutor;
 use wf_engine::sink::SinkDispatcher;
 use wf_engine::window::WindowDef;
-use wf_lang::ast::{CloseMode, Expr, FieldRef, MatchMode};
+use wf_lang::ast::{BinOp, CloseMode, Expr, FieldRef, JoinMode, MatchMode};
 use wf_lang::plan::{
-    BindPlan, EachPlan, EntityPlan, LimitsPlan, MatchPlan, RulePlan, ScorePlan, StatsAggPlan,
-    StatsMeasurePlan, StatsOutputShapePlan, StatsPlan, WindowSpec, YieldField, YieldPlan,
+    BindPlan, EachPlan, EntityPlan, JoinCondPlan, JoinPlan, LimitsPlan, MatchPlan, RulePlan,
+    ScorePlan, StatsAggPlan, StatsMeasurePlan, StatsOutputShapePlan, StatsPlan, WindowSpec,
+    YieldField, YieldPlan,
 };
 
 use crate::alert_task::SinkFanout;
@@ -642,4 +643,104 @@ fn source_param_to_json_extra_types() {
     );
     // 前导/尾随空格会被 trim 后解析。
     assert_eq!(source_param_to_json("  42  "), serde_json::json!(42));
+}
+
+/// Issue #35：spawn_rule_tasks 必须同步为 `Inner`/`Anti` join 右窗与
+/// `window.has()` 目标窗注册 lookback 保护（递归遍历嵌套表达式）；
+/// `Snapshot` 由已有 D4 全保留 pin 覆盖，不标记 lookback。
+#[tokio::test]
+async fn spawn_rule_tasks_registers_lookback_windows() {
+    let def = |name: &str| WindowDef {
+        params: wf_engine::window::WindowParams {
+            name: name.into(),
+            schema: test_schema(),
+            time_col_index: Some(1),
+            over: std::time::Duration::from_secs(3600),
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        streams: vec!["syslog".into()],
+        config: test_window_config(name),
+    };
+    let registry = WindowRegistry::build(vec![
+        def("w1"),
+        def("inner_tgt"),
+        def("anti_tgt"),
+        def("snap_tgt"),
+        def("has_tgt"),
+    ])
+    .expect("build registry");
+    let router = Arc::new(Router::new(registry));
+
+    let mut plan = minimal_rule_plan("rule_lookback");
+    let cond = |target: &str| JoinCondPlan {
+        left: FieldRef::Simple("sip".into()),
+        right: FieldRef::Qualified(target.into(), "sip".into()),
+    };
+    plan.joins = vec![
+        JoinPlan {
+            right_window: "inner_tgt".into(),
+            mode: JoinMode::Inner,
+            conds: vec![cond("inner_tgt")],
+            within: None,
+            reduce: None,
+            emit_at: None,
+        },
+        JoinPlan {
+            right_window: "anti_tgt".into(),
+            mode: JoinMode::Anti,
+            conds: vec![cond("anti_tgt")],
+            within: None,
+            reduce: None,
+            emit_at: None,
+        },
+        JoinPlan {
+            right_window: "snap_tgt".into(),
+            mode: JoinMode::Snapshot,
+            conds: vec![cond("snap_tgt")],
+            within: None,
+            reduce: None,
+            emit_at: None,
+        },
+    ];
+    // 嵌套在 BinOp 中的 `<window>.has(...)` 也必须被递归收集。
+    plan.r#where = Some(Expr::BinOp {
+        op: BinOp::And,
+        left: Box::new(Expr::FuncCall {
+            qualifier: Some("has_tgt".into()),
+            name: "has".into(),
+            args: vec![
+                Expr::Field(FieldRef::Simple("sip".into())),
+                Expr::StringLit("sip".into()),
+            ],
+        }),
+        right: Box::new(Expr::Bool(true)),
+    });
+    assert!(super::collect_window_has_targets(&plan).contains("has_tgt"));
+
+    let rule = make_rule(
+        RunRuleKind::Each {
+            alias: "b".into(),
+            time_field: Some("event_time".into()),
+        },
+        plan,
+    );
+    run_group(vec![rule], Arc::clone(&router), 1).await;
+
+    for name in ["inner_tgt", "anti_tgt", "has_tgt"] {
+        let win = router.registry().get_window(name).expect("window exists");
+        assert!(
+            win.lookback_protected(),
+            "{name} should be lookback-protected"
+        );
+        assert_eq!(win.lookback_rules(), vec!["rule_lookback".to_string()]);
+    }
+    assert!(
+        !router
+            .registry()
+            .get_window("snap_tgt")
+            .unwrap()
+            .lookback_protected(),
+        "snapshot join 由 D4 全保留 pin 覆盖，不标记 lookback"
+    );
 }

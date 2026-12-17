@@ -199,6 +199,8 @@ pub(crate) struct MetricsSnapshot {
     window_acked_lag: BTreeMap<String, u64>,
     window_append: BTreeMap<String, u64>,
     window_evict: BTreeMap<String, u64>,
+    /// Issue #35: 回看历史在全局内存压力下被强制截断的批次数（按窗口）。
+    window_lookup_truncated: BTreeMap<String, u64>,
     window_late: BTreeMap<String, u64>,
     receiver_decode_latency: HistogramSnapshot,
     alert_dispatch_latency: HistogramSnapshot,
@@ -537,6 +539,9 @@ pub struct RuntimeMetrics {
     window_acked_lag: BTreeMap<String, AtomicU64>,
     window_append_total: BTreeMap<String, AtomicU64>,
     window_evict_total: BTreeMap<String, AtomicU64>,
+    /// Issue #35: 回看历史（window.has / Inner / Anti join 目标窗）在全局
+    /// `max_total_bytes` 压力下被迫早于 `over` 截断的批次数（按窗口）。
+    window_lookup_truncated_total: BTreeMap<String, AtomicU64>,
     window_late_total: BTreeMap<String, AtomicU64>,
 
     receiver_decode_seconds: Histogram,

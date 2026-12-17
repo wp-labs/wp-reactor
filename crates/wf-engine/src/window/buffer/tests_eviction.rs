@@ -712,3 +712,114 @@ fn evict_oldest_releases_parsed_events() {
 
     assert_events_released(&first);
 }
+
+/// Issue #35: `Inner`/`Anti` join 右窗与 `window.has()` 目标窗在单窗
+/// `max_window_bytes` 压力下必须保留 `over` 跨度内的已 ack 历史。
+#[test]
+fn lookback_floor_protects_over_history_under_memory_eviction() {
+    let schema = test_schema();
+    let probe = make_batch(&schema, &[1_000_000_000], &[100]);
+    let one_batch_size = content_bytes(&probe);
+    let mut cfg = test_config(one_batch_size * 3);
+    // 去掉 watermark 延迟以精确断言 watermark - over 前沿。
+    cfg.watermark = Duration::ZERO.into();
+    let win = Window::new(
+        WindowParams {
+            name: "lookback_mem".into(),
+            schema,
+            time_col_index: Some(0),
+            over: Duration::from_secs(10),
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        cfg,
+    );
+    assert!(!win.lookback_protected(), "默认无 lookback 读者");
+    assert_eq!(win.lookback_floor_ns(), i64::MAX);
+
+    win.register_lookback_reader("rule_inner_anti_has");
+    assert!(win.lookback_protected());
+    assert_eq!(
+        win.retention_floor_ns(),
+        i64::MIN,
+        "watermark 未初始化时 lookback 前沿 fail-safe 全保留"
+    );
+
+    // 4 批 > cap(3 批)，但时间 1s..4s 全在 over=10s 内 → 不得内存驱逐。
+    for (i, ts) in [1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000]
+        .into_iter()
+        .enumerate()
+    {
+        win.append_with_watermark(make_batch(
+            win.schema(),
+            &[ts],
+            &[100 * (i as i64 + 1)],
+        ))
+        .unwrap();
+    }
+    assert_eq!(
+        win.batch_count(),
+        4,
+        "over 跨度内的回看历史不得被 max_window_bytes 驱逐"
+    );
+    assert!(win.memory_usage() > win.max_window_bytes());
+    assert_eq!(
+        win.lookback_floor_ns(),
+        -6_000_000_000,
+        "watermark=4s - over=10s = -6s"
+    );
+
+    // 推高 watermark 到 15s（floor=5s）：1s/2s 批已超出 over，可被内存驱逐回落 cap。
+    win.append_with_watermark(make_batch(win.schema(), &[15_000_000_000], &[1500]))
+        .unwrap();
+    assert_eq!(win.batch_count(), 3);
+    assert!(win.memory_usage() <= win.max_window_bytes());
+}
+
+/// 无时间列 / over=0 的 lookback 窗无法推导滑动前沿：fail-safe 全保留；
+/// 极端全局压力下仍可强制截断（ack floor 保护未读批）。
+#[test]
+fn lookback_floor_without_time_horizon_retains_all_and_gates_forced_truncation() {
+    let schema = test_schema_no_time();
+    let probe = make_batch_no_time(&schema, &[1]);
+    let one_batch_size = content_bytes(&probe);
+    let win = Window::new(
+        WindowParams {
+            name: "lookback_notime".into(),
+            schema,
+            time_col_index: None,
+            over: Duration::ZERO,
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        test_config(one_batch_size * 2),
+    );
+    win.register_lookback_reader("rule_has");
+    assert_eq!(
+        win.lookback_floor_ns(),
+        i64::MIN,
+        "无可推导时间跨度时 fail-safe 全保留"
+    );
+
+    for v in [1, 2, 3] {
+        win.append(make_batch_no_time(win.schema(), &[v])).unwrap();
+    }
+    assert_eq!(
+        win.batch_count(),
+        3,
+        "无时间跨度 lookback 窗在 max_window_bytes 压力下不丢历史"
+    );
+
+    // seq 0 已 ack，可强制截断；seq 1 未 ack（floor=1）不可丢。
+    assert!(win.can_force_truncate_lookback(1));
+    let (bytes, rows) = win
+        .evict_oldest_lookback_truncated(1)
+        .expect("acked front truncatable");
+    assert!(bytes > 0);
+    assert_eq!(rows, 1);
+    assert_eq!(win.batch_count(), 2);
+    assert!(!win.can_force_truncate_lookback(1), "front seq 1 未 ack");
+    assert!(win.evict_oldest_lookback_truncated(1).is_none());
+    assert!(win.can_force_truncate_lookback(2));
+    assert!(win.evict_oldest_lookback_truncated(2).is_some());
+}

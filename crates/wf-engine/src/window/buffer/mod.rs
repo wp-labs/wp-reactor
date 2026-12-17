@@ -469,6 +469,15 @@ pub struct Window {
     /// pull consumer never loses unread batches (`None` until the registry
     /// wires it — treated as "no consumers", i.e. everything evictable).
     progress: RwLock<Option<Arc<WindowProgress>>>,
+    /// Lookback retention (issue #35): whether any rule reads this window as a
+    /// lookback source (`JoinMode::Inner`/`Anti` right window or a
+    /// `window.has()` target). When set, the window keeps rows within its
+    /// declared `over` horizon via [`Self::lookback_floor_ns`] even after all
+    /// pull consumers have acked them.
+    lookback_protected: AtomicBool,
+    /// Rule names that registered a lookback read on this window (for
+    /// truncation diagnostics / WARN).
+    lookback_rules: std::sync::Mutex<Vec<String>>,
     /// D4: retention pin pre-registered **synchronously** at spawn time for a
     /// deferred join target, parked here until the (async) rule task takes
     /// ownership via [`Self::take_retention_pin`].
@@ -641,6 +650,8 @@ impl Window {
             materialize_fields,
             defer_materialization,
             progress: RwLock::new(None),
+            lookback_protected: AtomicBool::new(false),
+            lookback_rules: std::sync::Mutex::new(Vec::new()),
             parked_pin: RwLock::new(None),
             actor_drained: AtomicBool::new(true),
             eviction_warn: std::sync::Mutex::new(EvictionWarnTracker::default()),
@@ -679,21 +690,88 @@ impl Window {
             .unwrap_or(u64::MAX)
     }
 
-    /// Retention frontier for this window (D4): the oldest event time any live
-    /// join-target reader still needs, or `i64::MAX` when nothing is pinned.
+    /// Register a lookback reader (issue #35) for this window: a rule that
+    /// reads this window as an `Inner`/`Anti` join target or through
+    /// `window.has()`. Lookback readers own no consumer slot, so memory
+    /// eviction cannot use [`Self::min_acked`] to keep their history alive.
     ///
-    /// Memory eviction (per-window byte cap here, global cap via
-    /// [`Self::evict_oldest_acked`]) must not drop a batch that may hold rows at
-    /// or after this frontier — a join-target reader owns no consumer slot, so
-    /// [`Self::min_acked`] cannot protect it. See [`WindowProgress`] for why the
-    /// pin is event-time based and why `over` eviction ignores it.
-    pub fn retention_floor_ns(&self) -> i64 {
+    /// Idempotent per rule name; the window then keeps a sliding event-time
+    /// floor at `watermark - over` so memory eviction never drops rows the
+    /// declared `over` horizon still covers.
+    pub fn register_lookback_reader(&self, rule: &str) {
+        let mut rules = self
+            .lookback_rules
+            .lock()
+            .expect("lookback rules lock poisoned");
+        if !rule.is_empty() && !rules.iter().any(|r| r == rule) {
+            rules.push(rule.to_string());
+        }
+        self.lookback_protected.store(true, Ordering::Release);
+    }
+
+    /// Rule names that currently read this window as a lookback source.
+    pub fn lookback_rules(&self) -> Vec<String> {
+        self.lookback_rules
+            .lock()
+            .expect("lookback rules lock poisoned")
+            .clone()
+    }
+
+    /// Whether this window has any registered lookback reader.
+    pub fn lookback_protected(&self) -> bool {
+        self.lookback_protected.load(Ordering::Acquire)
+    }
+
+    /// Explicit D4 retention pin frontier (deferred / snapshot / asof joins).
+    /// `i64::MAX` when no explicit pin is held.
+    fn explicit_retention_floor_ns(&self) -> i64 {
         self.progress
             .read()
             .expect("progress lock poisoned")
             .as_ref()
             .map(|p| p.min_retention_ns())
             .unwrap_or(i64::MAX)
+    }
+
+    /// Sliding retention frontier for lookback readers: `watermark - over`.
+    ///
+    /// `i64::MAX` when the window has no lookback reader. When a lookback
+    /// reader exists but the window cannot derive a positive time horizon
+    /// (no time column, or `over == 0` where time eviction is disabled), the
+    /// floor is `i64::MIN` (retain all) — matching the D4 fail-safe state and
+    /// keeping lookback lookups correct; global memory pressure can still
+    /// force-truncate it with an explicit report.
+    /// Before the first timestamped append the watermark is `i64::MIN`, which
+    /// (via saturating subtraction) also pins everything.
+    pub fn lookback_floor_ns(&self) -> i64 {
+        if !self.lookback_protected.load(Ordering::Acquire) {
+            return i64::MAX;
+        }
+        if self.over == Duration::ZERO || self.time_col_index.is_none() {
+            return i64::MIN;
+        }
+        let over_ns = i64::try_from(self.over.as_nanos()).unwrap_or(i64::MAX);
+        let watermark = self.watermark_nanos.load(Ordering::Acquire);
+        if watermark == i64::MIN {
+            i64::MIN
+        } else {
+            watermark.saturating_sub(over_ns)
+        }
+    }
+
+    /// Retention frontier for this window: the oldest event time any live
+    /// lookback reader still needs, or `i64::MAX` when nothing is pinned.
+    ///
+    /// Combines explicit D4 retention pins (deferred/snapshot/asof joins) with
+    /// the sliding lookback floor (`watermark - over`) for `Inner`/`Anti` join
+    /// targets and `window.has()` targets (issue #35). Memory eviction
+    /// (per-window byte cap here, global cap via [`Self::evict_oldest_acked`])
+    /// must not drop a batch that may hold rows at or after this frontier —
+    /// these readers own no consumer slot, so [`Self::min_acked`] cannot
+    /// protect them.
+    pub fn retention_floor_ns(&self) -> i64 {
+        self.explicit_retention_floor_ns()
+            .min(self.lookback_floor_ns())
     }
 
     /// Register a retention pin on this window (D4), or `None` when the window

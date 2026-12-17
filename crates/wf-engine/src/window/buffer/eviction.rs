@@ -196,4 +196,81 @@ impl Window {
         self.generation.fetch_add(1, Ordering::Relaxed);
         Some(byte_size)
     }
+
+    /// Whether the front batch can be forcibly dropped under global memory
+    /// pressure: it is acked, held back **only** by the lookback floor
+    /// (`watermark - over`), and not required by an explicit D4 retention pin.
+    pub fn can_force_truncate_lookback(&self, acked_floor: u64) -> bool {
+        if !self.lookback_protected() {
+            return false;
+        }
+        self.lookback_front_truncatable(acked_floor).is_some()
+    }
+
+    fn lookback_front_truncatable(&self, acked_floor: u64) -> Option<(usize, usize)> {
+        let lookback_ns = self.lookback_floor_ns();
+        if lookback_ns == i64::MAX {
+            return None;
+        }
+        let explicit_ns = self.explicit_retention_floor_ns();
+        let explicit_pinned = explicit_ns != i64::MAX;
+        let log = self.log.read().expect("window log lock poisoned");
+        let (_, tb) = log.first_key_value()?;
+        if tb.seq >= acked_floor {
+            return None;
+        }
+        if explicit_pinned && tb.event_time_range.1 >= explicit_ns {
+            return None;
+        }
+        // Truncation means dropping a batch the lookback horizon still covers.
+        if tb.event_time_range.1 < lookback_ns {
+            return None;
+        }
+        Some((tb.byte_size, tb.row_count))
+    }
+
+    /// Force-drop the front batch when it is acked and protected only by the
+    /// sliding lookback floor (extreme global memory pressure / `force_release`).
+    /// Returns `(bytes, rows)` reclaimed.
+    ///
+    /// Explicit D4 pins (deferred/snapshot/asof joins) and unacked pull batches
+    /// are still respected; only the `over`-horizon lookback guarantee is relaxed,
+    /// and the caller must surface the truncation (metric + WARN).
+    pub fn evict_oldest_lookback_truncated(&self, acked_floor: u64) -> Option<(usize, usize)> {
+        // Lock order: read progress/atomics BEFORE taking the log lock (never
+        // hold the log lock while acquiring the progress lock).
+        let lookback_ns = self.lookback_floor_ns();
+        if lookback_ns == i64::MAX {
+            return None;
+        }
+        let explicit_ns = self.explicit_retention_floor_ns();
+        let explicit_pinned = explicit_ns != i64::MAX;
+        let mut log = self.log.write().expect("window log lock poisoned");
+        let (byte_size, row_count) = {
+            let (_, tb) = log.first_key_value()?;
+            if tb.seq >= acked_floor {
+                return None;
+            }
+            if explicit_pinned && tb.event_time_range.1 >= explicit_ns {
+                return None;
+            }
+            if tb.event_time_range.1 < lookback_ns {
+                return None;
+            }
+            (tb.byte_size, tb.row_count)
+        };
+        let (_, tb) = log
+            .pop_first()
+            .expect("front vanished between check and remove");
+        let alloc_size = tb.alloc_size;
+        self.remove_batch_from_index(&tb);
+        drop(tb);
+        self.current_bytes.fetch_sub(byte_size, Ordering::Relaxed);
+        self.current_alloc_bytes
+            .fetch_sub(alloc_size, Ordering::Relaxed);
+        self.total_rows.fetch_sub(row_count, Ordering::Relaxed);
+        self.batch_count.fetch_sub(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        Some((byte_size, row_count))
+    }
 }

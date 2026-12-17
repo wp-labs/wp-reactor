@@ -26,12 +26,30 @@ pub struct EvictReport {
     pub batches_time_evicted: usize,
     pub batches_memory_evicted: usize,
     pub per_window_evicted: Vec<WindowEvictCount>,
+    /// Lookback history forced out under global `max_total_bytes` pressure
+    /// (`force_release` path, issue #35). Each entry names the window and the
+    /// rules whose `Inner`/`Anti` join or `window.has()` lookback lost rows
+    /// still inside the window's `over` horizon.
+    pub lookback_truncations: Vec<LookbackTruncation>,
     /// Set when the aggregate memory stayed over `max_total_bytes` but no
     /// window had a safe-to-drop (fully-acked) oldest batch. The caller
     /// (window actor) is expected to apply backpressure (stop accepting new
     /// appends) rather than let the evictor lose data a pull rule has not
     /// yet read.
     pub memory_pressure: bool,
+}
+
+/// One window's forced lookback-history truncation during a global-memory
+/// `force_release` sweep (issue #35).
+#[derive(::jumo_derive::Jumo, Debug, Clone)]
+#[jumo(kind = "struct", domain = "Engine", module = "Engine.WindowEviction")]
+pub struct LookbackTruncation {
+    pub window_name: String,
+    /// Rules reading this window as a lookback source.
+    pub rules: Vec<String>,
+    pub batches: usize,
+    pub rows: usize,
+    pub bytes: usize,
 }
 
 /// memory_pressure（全局超限且无可驱逐批）持续多久后强制放行 append。
@@ -159,6 +177,7 @@ impl Evictor {
             batches_time_evicted: 0,
             batches_memory_evicted: 0,
             per_window_evicted: Vec::new(),
+            lookback_truncations: Vec::new(),
             memory_pressure: false,
         };
 
@@ -299,6 +318,22 @@ impl Evictor {
                     self.gate.force_release.store(true, Ordering::Relaxed);
                 }
             }
+            // Issue #35: once the gate is in force-release (all consumers caught
+            // up, pressure timeout, or already latched from a previous sweep), we
+            // are past the point where backpressure can relieve the global cap.
+            // Force out lookback history that is still inside its `over` horizon
+            // and report it explicitly (metric + WARN) instead of letting the
+            // window grow unbounded or silently truncating.
+            if self.gate.force_release() {
+                let (truncations, forced_batches) =
+                    self.force_truncate_lookback(registry, &names, &mut total);
+                report.batches_memory_evicted += forced_batches;
+                report.lookback_truncations = truncations;
+                if total <= self.gate.max_total_bytes {
+                    self.gate.force_release.store(false, Ordering::Relaxed);
+                    *self.gate.pressure_since.lock().unwrap() = None;
+                }
+            }
         } else {
             self.gate.force_release.store(false, Ordering::Relaxed);
             *self.gate.pressure_since.lock().unwrap() = None;
@@ -312,6 +347,67 @@ impl Evictor {
         self.gate.freed.notify_waiters();
 
         report
+    }
+
+    /// Force-evict lookback-protected history until the aggregate memory is
+    /// back under `max_total_bytes` (issue #35). Only batches acked by every
+    /// live consumer, pinned **solely** by the sliding lookback floor and not
+    /// held by an explicit D4 retention pin are eligible. Returns the
+    /// per-window truncation summary and the number of batches dropped.
+    fn force_truncate_lookback(
+        &self,
+        registry: &WindowRegistry,
+        names: &[String],
+        total: &mut usize,
+    ) -> (Vec<LookbackTruncation>, usize) {
+        let max_total = self.gate.max_total_bytes;
+        let mut by_window: std::collections::BTreeMap<String, LookbackTruncation> =
+            std::collections::BTreeMap::new();
+        let mut dropped_batches = 0usize;
+        while *total > max_total {
+            let mut target: Option<&str> = None;
+            let mut target_mem = 0usize;
+            for name in names {
+                let win = registry.get_window(name).unwrap();
+                let floor = registry
+                    .progress(name)
+                    .map(|p| p.min_acked())
+                    .unwrap_or(u64::MAX);
+                if win.can_force_truncate_lookback(floor) {
+                    let mem = win.memory_usage();
+                    if mem > target_mem {
+                        target_mem = mem;
+                        target = Some(name);
+                    }
+                }
+            }
+            let Some(name) = target else {
+                break;
+            };
+            let win = registry.get_window(name).unwrap();
+            let floor = registry
+                .progress(name)
+                .map(|p| p.min_acked())
+                .unwrap_or(u64::MAX);
+            let Some((bytes, rows)) = win.evict_oldest_lookback_truncated(floor) else {
+                break;
+            };
+            *total = total.saturating_sub(bytes);
+            dropped_batches += 1;
+            let entry = by_window
+                .entry(name.to_string())
+                .or_insert_with(|| LookbackTruncation {
+                    window_name: name.to_string(),
+                    rules: win.lookback_rules(),
+                    batches: 0,
+                    rows: 0,
+                    bytes: 0,
+                });
+            entry.batches += 1;
+            entry.rows += rows;
+            entry.bytes += bytes;
+        }
+        (by_window.into_values().collect(), dropped_batches)
     }
 }
 
@@ -1358,5 +1454,97 @@ mod tests {
             !gate.force_release(),
             "全局回落 cap 以下 → 清除放行标志，恢复正常背压"
         );
+    }
+
+    /// Issue #35：全局 `max_total_bytes` 触发 force_release 时，回看保护窗的
+    /// 已 ack 历史必须被显式强制截断并回报（规则名 + 批/行/字节），而不是静默
+    /// 早于 over 丢弃或无界增长。
+    #[test]
+    fn force_release_truncates_lookback_history_and_reports_rules() {
+        let schema = test_schema();
+        let probe = make_batch(&schema, &[100_000_000_000], &[100]);
+        let one_batch_size = content_bytes(&probe);
+
+        let reg = WindowRegistry::build(vec![WindowDef {
+            params: WindowParams {
+                name: "lookback_win".into(),
+                schema: schema.clone(),
+                time_col_index: Some(0),
+                over: Duration::from_secs(60),
+                materialize_fields: None,
+                defer_materialization: false,
+            },
+            streams: vec![],
+            config: test_config(),
+        }])
+        .unwrap();
+        let win = reg.get_window("lookback_win").unwrap();
+        win.register_lookback_reader("rule_lookback");
+        win.register_lookback_reader("rule_has");
+        win.append_with_watermark(make_batch(&schema, &[100_000_000_000], &[100]))
+            .unwrap();
+        win.append_with_watermark(make_batch(&schema, &[101_000_000_000], &[200]))
+            .unwrap();
+        // watermark = 101s - 5s = 96s → lookback floor = 36s；两批（100s/101s）
+        // 均在 over=60s 内，受 lookback 保护。
+        let slot = reg.progress("lookback_win").unwrap().register();
+        slot.store(2, Ordering::Release);
+
+        let gate = Arc::new(EvictionGate::new(one_batch_size));
+        let evictor = Evictor::new(Arc::clone(&gate));
+        let report = evictor.run_once(&reg, 0);
+
+        assert!(report.memory_pressure, "正常无损回收无可选窗口");
+        assert_eq!(report.lookback_truncations.len(), 1);
+        let t = &report.lookback_truncations[0];
+        assert_eq!(t.window_name, "lookback_win");
+        assert_eq!(
+            t.rules,
+            vec!["rule_lookback".to_string(), "rule_has".to_string()]
+        );
+        assert_eq!(t.batches, 1);
+        assert_eq!(t.rows, 1);
+        assert!(t.bytes > 0);
+        assert_eq!(win.batch_count(), 1, "强制截断回落到全局 cap 内");
+        assert!(!gate.force_release(), "回落 cap 以下后清除放行标志");
+    }
+
+    /// 显式 D4 pin（deferred/snapshot/asof）仍然阻止强制回看截断。
+    #[test]
+    fn force_release_does_not_truncate_explicit_retention_pin() {
+        let schema = test_schema();
+        let probe = make_batch(&schema, &[100_000_000_000], &[100]);
+        let one_batch_size = content_bytes(&probe);
+
+        let reg = WindowRegistry::build(vec![WindowDef {
+            params: WindowParams {
+                name: "pinned_win".into(),
+                schema: schema.clone(),
+                time_col_index: Some(0),
+                over: Duration::from_secs(60),
+                materialize_fields: None,
+                defer_materialization: false,
+            },
+            streams: vec![],
+            config: test_config(),
+        }])
+        .unwrap();
+        let win = reg.get_window("pinned_win").unwrap();
+        win.register_lookback_reader("rule_lookback");
+        let pin = win.register_retention_pin().expect("wired");
+        pin.store(100_000_000_000, Ordering::Release);
+        win.append_with_watermark(make_batch(&schema, &[100_000_000_000], &[100]))
+            .unwrap();
+        win.append_with_watermark(make_batch(&schema, &[101_000_000_000], &[200]))
+            .unwrap();
+        let slot = reg.progress("pinned_win").unwrap().register();
+        slot.store(2, Ordering::Release);
+
+        let gate = Arc::new(EvictionGate::new(one_batch_size));
+        let evictor = Evictor::new(Arc::clone(&gate));
+        let report = evictor.run_once(&reg, 0);
+
+        assert!(report.lookback_truncations.is_empty());
+        assert_eq!(win.batch_count(), 2, "显式 D4 pin 的数据不得被强删");
     }
 }

@@ -1436,4 +1436,98 @@ mod tests {
         assert_eq!(rows.len(), 1, "only the seq-0 batch is visible");
         assert_eq!(rows[0].0, ts1);
     }
+
+    /// Issue #35: BufferWindow 作为 `JoinMode::Inner`/`Anti` 右窗或
+    /// `window.has()` 目标窗时，单窗 `max_window_bytes` 压力不得早于 `over`
+    /// 截断已 ack 的回看历史；超出 `over` 后滑动前沿才允许回收。
+    #[tokio::test]
+    async fn lookback_floor_protects_join_and_has_history_under_memory_eviction() {
+        let schema = ts_schema();
+        let batch_for = |ts: i64, ip: &str, score: i64| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(vec![ts])),
+                    Arc::new(StringArray::from(vec![ip])),
+                    Arc::new(Int64Array::from(vec![score])),
+                ],
+            )
+            .unwrap()
+        };
+        let one_batch_size = wf_engine::window::content_bytes(
+            &batch_for(1_000_000_000, "10.0.0.1", 80),
+        );
+        let mut cfg = test_config();
+        // 允许 2 批驻留（不是 usize::MAX），制造 max_window_bytes 驱逐压力。
+        cfg.max_window_bytes = (one_batch_size * 2).into();
+        let reg = WindowRegistry::build(vec![WindowDef {
+            params: WindowParams {
+                name: "lookback_tgt".into(),
+                schema: schema.clone(),
+                time_col_index: Some(0),
+                over: Duration::from_secs(10),
+                materialize_fields: None,
+                defer_materialization: false,
+            },
+            streams: vec!["feed".into()],
+            config: cfg,
+        }])
+        .unwrap();
+        let router = Router::new(reg);
+        let win = router.registry().get_window("lookback_tgt").unwrap();
+        // spawn 阶段为 Inner/Anti join 右窗与 window.has() 目标窗注册 lookback 保护。
+        win.register_lookback_reader("rule_inner_anti_has");
+        win.set_join_key("ip".into());
+
+        for (ts, ip, score) in [
+            (1_000_000_000, "10.0.0.1", 80),
+            (2_000_000_000, "10.0.0.2", 90),
+            (3_000_000_000, "10.0.0.3", 95),
+        ] {
+            router
+                .route("feed", batch_for(ts, ip, score))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            win.batch_count(),
+            3,
+            "over 跨度内的回看历史不得被单窗内存驱逐截断"
+        );
+
+        let lookup = RegistryLookup::new(&router);
+        // Inner / Anti join 走 join_lookup：最早批的行仍可命中。
+        let rows = lookup
+            .join_lookup("lookback_tgt", "ip", &Value::Str("10.0.0.1".into()))
+            .expect("window exists");
+        assert_eq!(rows.len(), 1, "Inner/Anti join 右窗早批被静默截断");
+        // window.has() 走 snapshot_field_values：三个值都还可见。
+        assert_eq!(
+            lookup.snapshot_field_values("lookback_tgt", "ip").unwrap(),
+            HashSet::from([
+                "10.0.0.1".to_string(),
+                "10.0.0.2".to_string(),
+                "10.0.0.3".to_string()
+            ]),
+            "window.has() 目标窗早批被静默截断"
+        );
+
+        //  watermark 推到 20s（floor=10s）：1s/2s 批已超出 over，可回收回落 cap。
+        router
+            .route("feed", batch_for(20_000_000_000, "10.0.0.4", 99))
+            .await
+            .unwrap();
+        assert_eq!(
+            win.batch_count(),
+            2,
+            "超出 over 的旧历史应重新可被内存驱逐"
+        );
+        assert!(
+            lookup
+                .join_lookup("lookback_tgt", "ip", &Value::Str("10.0.0.1".into()))
+                .unwrap()
+                .is_empty(),
+            "超出 over 的批已回收"
+        );
+    }
 }

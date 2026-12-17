@@ -18,7 +18,7 @@ pub use actor::{
 pub use buffer::{
     AppendOutcome, Window, WindowParams, allocated_bytes, content_bytes, events_bytes,
 };
-pub use evictor::{EvictReport, EvictionGate, Evictor, WindowEvictCount};
+pub use evictor::{EvictReport, EvictionGate, Evictor, LookbackTruncation, WindowEvictCount};
 pub(crate) use fanout::scope_key_columnar;
 pub(crate) use fanout::scope_key_from_column;
 pub use fanout::{RuleFanout, RulePush, ShardKeySpec};

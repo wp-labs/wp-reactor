@@ -189,10 +189,41 @@ fn add_evict_report_tracks_per_window_eviction() {
             window_name: "win_a".into(),
             time_evicted: 2,
         }],
+        lookback_truncations: vec![],
         memory_pressure: false,
     };
     metrics.add_evict_report(&report);
     assert_eq!(metrics.snapshot().window_evict.get("win_a"), Some(&2));
+}
+
+#[test]
+fn add_evict_report_tracks_lookback_truncation() {
+    use wf_engine::window::LookbackTruncation;
+    let metrics = RuntimeMetrics::new(
+        &["r1".to_string()],
+        &["win_a".to_string()],
+        &[],
+        BTreeMap::new(),
+    );
+    let report = EvictReport {
+        windows_scanned: 1,
+        batches_time_evicted: 0,
+        batches_memory_evicted: 1,
+        per_window_evicted: vec![],
+        lookback_truncations: vec![LookbackTruncation {
+            window_name: "win_a".into(),
+            rules: vec!["r1".into()],
+            batches: 1,
+            rows: 10,
+            bytes: 128,
+        }],
+        memory_pressure: true,
+    };
+    metrics.add_evict_report(&report);
+    assert_eq!(
+        metrics.snapshot().window_lookup_truncated.get("win_a"),
+        Some(&1)
+    );
 }
 
 // -- channel backpressure -------------------------------------------------
