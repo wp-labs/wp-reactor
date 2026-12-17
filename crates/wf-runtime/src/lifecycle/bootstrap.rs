@@ -198,14 +198,8 @@ pub(super) async fn load_and_compile(
     };
 
     // 运行期阈值槽位（docs/design/dynamic-thresholds.md）：启动首刷一次，失败即
-    // 启动失败——不允许“空阈值”运行。P1 才挂后台定时刷新。
-    if config.runtime.thresholds_refresh.is_some() {
-        wf_warn!(
-            conf,
-            "`[runtime] thresholds_refresh` is not implemented yet (P1); dynamic thresholds are \
-             fetched once at startup"
-        );
-    }
+    // 启动失败——不允许“空阈值”运行。P1 后台定时刷新由 Reactor 在 daemon 模式
+    // 下按 `[runtime] thresholds_refresh` 拉起（见 `Reactor::start`）。
     if let Some(rt) = external_runtime.as_ref() {
         let snapshot = config
             .runtime

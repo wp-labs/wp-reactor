@@ -94,8 +94,9 @@ pub struct RuntimeConfig {
     /// None = 启动时从后端首刷一次。
     #[serde(default)]
     pub thresholds_snapshot: Option<String>,
-    /// 运行期阈值刷新间隔（P1）。P0 只做启动首刷：设置该字段会打一条 warn，
-    /// 阀值仍只在启动时取一次。
+    /// 运行期阈值后台刷新间隔（P1）。daemon 模式下按该周期（带 ±10% 抖动）
+    /// 异步刷新已登记的动态阈值槽位；设置了 `thresholds_snapshot` 时忽略
+    /// （离线确定性回放禁止后台刷新）；batch/replay 不启动定时器。
     #[serde(default)]
     pub thresholds_refresh: Option<HumanDuration>,
 }

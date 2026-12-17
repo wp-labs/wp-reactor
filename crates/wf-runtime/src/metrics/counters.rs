@@ -238,6 +238,8 @@ impl RuntimeMetrics {
             evictor_sweeps_total: AtomicU64::new(0),
             evictor_time_evicted_total: AtomicU64::new(0),
             evictor_memory_evicted_total: AtomicU64::new(0),
+            threshold_refresh_ok_total: AtomicU64::new(0),
+            threshold_refresh_err_total: AtomicU64::new(0),
             window_memory_bytes: window_map_all("window", "memory_bytes"),
             window_allocated_bytes: window_map("window", "allocated_bytes"),
             window_fanout_queued: window_map("window", "fanout_queued_batches"),
@@ -608,6 +610,14 @@ impl RuntimeMetrics {
         self.alert_channel_full_total
             .fetch_add(1, Ordering::Relaxed);
     }
+    pub fn inc_threshold_refresh_ok(&self, count: u64) {
+        self.threshold_refresh_ok_total
+            .fetch_add(count, Ordering::Relaxed);
+    }
+    pub fn inc_threshold_refresh_err(&self, count: u64) {
+        self.threshold_refresh_err_total
+            .fetch_add(count, Ordering::Relaxed);
+    }
     pub fn set_alert_channel_depth(&self, depth: u64) {
         self.alert_channel_depth.store(depth, Ordering::Relaxed);
     }
@@ -684,6 +694,8 @@ impl RuntimeMetrics {
             evictor_sweeps: self.drain_counter(&self.evictor_sweeps_total),
             evictor_time_evicted: self.drain_counter(&self.evictor_time_evicted_total),
             evictor_memory_evicted: self.drain_counter(&self.evictor_memory_evicted_total),
+            threshold_refresh_ok: self.drain_counter(&self.threshold_refresh_ok_total),
+            threshold_refresh_err: self.drain_counter(&self.threshold_refresh_err_total),
             window_memory_bytes: self.read_map(&self.window_memory_bytes),
             window_allocated_bytes: self.read_map(&self.window_allocated_bytes),
             window_fanout_queued: self.read_map(&self.window_fanout_queued),

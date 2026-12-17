@@ -44,10 +44,31 @@ impl Reactor {
                 Ok(ReloadOutcome::Blocked(plan))
             }
             ReloadPreparation::Ready(ready) => {
+                let threshold_plans: Vec<wf_lang::plan::RulePlan> = ready
+                    .next_rules
+                    .iter()
+                    .map(|rule| rule.executor.plan().clone())
+                    .collect();
+                let snapshot_mode = ready.next_config.runtime.thresholds_snapshot.is_some();
                 let next_rules = ready.next_rules;
                 let next_intermediate_targets = ready.next_intermediate_targets.clone();
                 self.swap_rule_tasks(next_rules, next_intermediate_targets)
                     .await?;
+                // 动态阈值：新规则生效后同步后台刷新表达式集合，并对既有槽位做
+                // 一次增量刷新（失败保留旧值，不阻断已应用的重载）。
+                crate::thresholds::sync_refreshable_thresholds(&threshold_plans);
+                if !snapshot_mode && let Some(external) = self.external_runtime.as_ref() {
+                    let report =
+                        crate::thresholds::refresh_plan_thresholds(&threshold_plans, external);
+                    if report.failed > 0 || report.skipped > 0 {
+                        wf_warn!(
+                            conf,
+                            failed = report.failed,
+                            skipped = report.skipped,
+                            "dynamic thresholds partially refreshed on reload — failed entries keep previous values"
+                        );
+                    }
+                }
                 // Advance the reload baseline to what is now running.
                 self.current_raw = ready.next_raw;
                 self.current_config = ready.next_config;

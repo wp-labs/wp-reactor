@@ -41,7 +41,7 @@ use bootstrap::load_and_compile;
 use spawn::{
     cleanup_leftover_spill_files, metrics_record_to_data_record, spawn_alert_task,
     spawn_evictor_task, spawn_metrics_task, spawn_provider_refresh_task, spawn_receiver_task,
-    spawn_rule_tasks, spawn_window_actors,
+    spawn_rule_tasks, spawn_threshold_refresh_task, spawn_window_actors,
 };
 use types::TaskGroup;
 
@@ -290,8 +290,7 @@ pub struct Reactor {
     control_rx: mpsc::Receiver<ReloadRequest>,
     /// Sender half kept so [`control_handle`] can clone it on demand.
     control_tx: mpsc::Sender<ReloadRequest>,
-    #[allow(dead_code)]
-    _external_runtime: Option<std::sync::Arc<crate::external::ExternalRuntime>>,
+    external_runtime: Option<std::sync::Arc<crate::external::ExternalRuntime>>,
 }
 
 impl Reactor {
@@ -429,6 +428,37 @@ impl Reactor {
             ));
         }
 
+        // P1 动态阈值后台定时刷新：仅 daemon + 配置 `thresholds_refresh` +
+        // 未使用 `--threshold-snapshot`（离线确定性回放禁止后台刷新）。
+        if let Some(interval) =
+            crate::thresholds::threshold_refresh_interval(config.mode, &config.runtime)
+        {
+            match data.external_runtime.clone() {
+                Some(external) => tail_watchers.push(watch_group(
+                    spawn_threshold_refresh_task(
+                        interval,
+                        external,
+                        metrics.clone(),
+                        cancel.clone(),
+                    ),
+                    cancel.clone(),
+                )),
+                None => wf_warn!(
+                    conf,
+                    "`[runtime] thresholds_refresh` is set but external runtime is unavailable; \
+                     background threshold refresh not started"
+                ),
+            }
+        } else if config.runtime.thresholds_refresh.is_some()
+            && config.runtime.thresholds_snapshot.is_some()
+        {
+            wf_warn!(
+                conf,
+                "`[runtime] thresholds_refresh` is ignored because thresholds_snapshot is set; \
+                 background refresh is disabled for deterministic replay"
+            );
+        }
+
         // End-of-stream counter shared with the rule tasks: incremented each
         // time the input sources report the stream ended (EOS-driven
         // finalization). Rules flush trailing instances on every EOS but keep
@@ -546,7 +576,7 @@ impl Reactor {
             reload_drain_timeout: DEFAULT_RELOAD_DRAIN_TIMEOUT,
             control_rx,
             control_tx,
-            _external_runtime: data.external_runtime,
+            external_runtime: data.external_runtime,
         })
     }
 

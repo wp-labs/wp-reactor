@@ -115,6 +115,18 @@ impl MetricsSnapshot {
             "",
             self.evictor_memory_evicted,
         ));
+        out.push(metric(
+            "threshold",
+            "refresh_total",
+            "ok",
+            self.threshold_refresh_ok,
+        ));
+        out.push(metric(
+            "threshold",
+            "refresh_total",
+            "err",
+            self.threshold_refresh_err,
+        ));
         // 内存分账（装入 provider 时才产出）：与各窗 `window.memory_bytes`
         // 对比即可区分"引擎真持有"（peak_commit ≫ 窗口合计）与
         // "段区/OS 伪影"（peak_commit ≈ 窗口合计但 peak_rss 远大）。

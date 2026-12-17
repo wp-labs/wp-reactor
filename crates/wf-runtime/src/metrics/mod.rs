@@ -183,6 +183,8 @@ pub(crate) struct MetricsSnapshot {
     evictor_sweeps: u64,
     evictor_time_evicted: u64,
     evictor_memory_evicted: u64,
+    threshold_refresh_ok: u64,
+    threshold_refresh_err: u64,
     window_memory_bytes: BTreeMap<String, u64>,
     /// 窗口实际分配字节（会计保真度，2026-08-25）。
     window_allocated_bytes: BTreeMap<String, u64>,
@@ -518,6 +520,9 @@ pub struct RuntimeMetrics {
     evictor_sweeps_total: AtomicU64,
     evictor_time_evicted_total: AtomicU64,
     evictor_memory_evicted_total: AtomicU64,
+    /// 动态阈值后台刷新计数（成功/失败表达式数，P1）。
+    threshold_refresh_ok_total: AtomicU64,
+    threshold_refresh_err_total: AtomicU64,
 
     window_memory_bytes: BTreeMap<String, AtomicU64>,
     /// 每窗 fanout 通道排队批数 / 总容量（输出链在途量，2026-08-26）。

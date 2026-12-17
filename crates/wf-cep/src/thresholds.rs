@@ -34,7 +34,7 @@ pub fn register(expr: &Expr, value: f64) -> Arc<AtomicU64> {
         .entry(key)
         .or_insert_with(|| Arc::new(AtomicU64::new(0)))
         .clone();
-    slot.store(value.to_bits(), Ordering::Relaxed);
+    slot.store(value.to_bits(), Ordering::Release);
     slot
 }
 
@@ -47,11 +47,14 @@ pub fn lookup(expr: &Expr) -> Option<Arc<AtomicU64>> {
     map.get(&key).cloned()
 }
 
-/// 写入新值（P1 刷新任务的入口；P0 仅测试使用）。未登记返回 `false`。
+/// 写入新值（P1 刷新任务的入口）。未登记返回 `false`。
+///
+/// 写侧用 `Release`（与设计 §4 一致）：单槽 `f64` bits 本身不会撕裂，
+/// `Release` 为将来按组合并/双缓冲留出正确的发布语义，成本可忽略。
 pub fn store(expr: &Expr, value: f64) -> bool {
     match lookup(expr) {
         Some(slot) => {
-            slot.store(value.to_bits(), Ordering::Relaxed);
+            slot.store(value.to_bits(), Ordering::Release);
             true
         }
         None => false,

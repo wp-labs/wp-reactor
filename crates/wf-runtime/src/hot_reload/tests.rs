@@ -774,3 +774,63 @@ window security_alerts {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn prepare_reload_blocks_effective_thresholds_refresh_change() {
+    let root = make_temp_dir("thresholds-refresh-blocked");
+    let base_path = root.join("conf/wfusion.toml");
+    let next_overlay = root.join("env/dev/vars.toml");
+    write_file(&root.join("models/windows.toml"), WINDOWS_TOML);
+    let windows_path = root.join("models/windows.toml");
+    write_file(
+        &base_path,
+        &base_config(
+            "../schemas/*.wfs",
+            "../rules/current/*.wfl",
+            r#"
+thresholds_refresh = "${THRESH_REFRESH}"
+
+[vars]
+THRESH_REFRESH = "30s"
+FAIL_THRESHOLD = "3"
+"#,
+            &windows_path.to_string_lossy(),
+        ),
+    );
+    write_file(&root.join("schemas/security.wfs"), security_schema());
+    write_file(&root.join("rules/current/brute_force.wfl"), simple_rule());
+    write_file(
+        &next_overlay,
+        r#"
+[vars]
+THRESH_REFRESH = "60s"
+"#,
+    );
+
+    let (current_raw, current_config) = load_state(&base_path, &[]);
+    let (next_raw, next_config) = load_state(&base_path, std::slice::from_ref(&next_overlay));
+
+    let prepared = prepare_reload(
+        &current_raw,
+        &current_config,
+        next_raw,
+        next_config,
+        base_path.parent().expect("base config dir"),
+    )
+    .expect("prepare reload");
+    match prepared {
+        ReloadPreparation::Blocked(plan) => {
+            assert!(
+                plan.requires_restart
+                    .iter()
+                    .any(|b| b.change.path == "runtime.thresholds_refresh"),
+                "expected runtime.thresholds_refresh blocker, got: {:?}",
+                plan.requires_restart
+            );
+        }
+        ReloadPreparation::Ready(_) => {
+            panic!("expected reload blocked when thresholds_refresh changes");
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -67,9 +67,10 @@ pub(super) fn compile_reload_artifacts(
         .thresholds_snapshot
         .as_ref()
         .map(|p| base_dir.join(p));
+    let external = crate::external::ExternalRuntime::default();
     let (installed, failure) = crate::thresholds::install_missing_from_plans(
         &all_rule_plans,
-        &crate::external::ExternalRuntime::default(),
+        &external,
         snapshot.as_deref(),
     );
     if installed > 0 {
@@ -145,6 +146,24 @@ pub(super) fn append_effective_config_blockers(
         wf_config::FusionChangeKind::Runtime,
         "effective runtime.rule_exec_timeout changed after variable expansion; rule task behavior requires restart",
         current_config.runtime.rule_exec_timeout != next_config.runtime.rule_exec_timeout,
+    );
+    push_effective_blocker_if_changed(
+        plan,
+        current_raw,
+        next_raw,
+        "runtime.thresholds_refresh",
+        wf_config::FusionChangeKind::Runtime,
+        "effective runtime.thresholds_refresh changed after variable expansion; threshold refresh task requires restart",
+        current_config.runtime.thresholds_refresh != next_config.runtime.thresholds_refresh,
+    );
+    push_effective_blocker_if_changed(
+        plan,
+        current_raw,
+        next_raw,
+        "runtime.thresholds_snapshot",
+        wf_config::FusionChangeKind::Runtime,
+        "effective runtime.thresholds_snapshot changed after variable expansion; startup threshold assembly requires restart",
+        current_config.runtime.thresholds_snapshot != next_config.runtime.thresholds_snapshot,
     );
     push_effective_blocker_if_changed(
         plan,

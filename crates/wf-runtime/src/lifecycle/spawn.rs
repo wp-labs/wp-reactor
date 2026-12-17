@@ -221,6 +221,24 @@ pub(super) fn spawn_window_actors(
     group
 }
 
+/// Spawn the periodic dynamic-threshold refresh task（P1，daemon）。
+///
+/// 刷新周期 / 启停条件由 [`crate::thresholds::threshold_refresh_interval`] 判定；
+/// 任务在 `CancellationToken` 取消时退出（优雅停机）。
+pub(super) fn spawn_threshold_refresh_task(
+    interval: Duration,
+    external: Arc<crate::external::ExternalRuntime>,
+    metrics: Option<Arc<RuntimeMetrics>>,
+    cancel: CancellationToken,
+) -> TaskGroup {
+    let mut group = TaskGroup::new("threshold_refresh");
+    group.push(tokio::spawn(async move {
+        crate::thresholds::run_threshold_refresh(interval, external, metrics, cancel).await;
+        Ok(())
+    }));
+    group
+}
+
 /// Spawn the periodic provider-window refresh task（S2-M3b，daemon）——规格经
 /// `provider_refresh::take_specs()` 取出（bootstrap 注册）；空规格 = 空任务组。
 pub(super) fn spawn_provider_refresh_task(
