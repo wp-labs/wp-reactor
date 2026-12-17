@@ -4,6 +4,23 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.20.0] — 2026-12-17
+
+### Added
+
+- **规则 `meta` 元数据保留至运行期**：`RulePlan` 新增 `meta` 键值映射，普通 / stats /
+  pipeline 规则编译时保留规则级 `meta { ... }`（如 `description`、`mitre`、
+  `contract_version`），供控制面与治理工具查询。
+- **运行期规则目录查询**：`RuntimeControlHandle::rules()` 返回当前生效规则清单
+  （名称、kind、输入/输出窗口、`yield_version`、`meta`、`rule_shards` 及
+  `matches_total` / `instances` / `memory_bytes` / `emitted_total` 运行统计摘要）；
+  热重载成功后自动刷新。新增的累计统计不随周期指标 drain，查询结果稳定。
+
+### Changed
+
+- **明确 `prometheus_listen` 仅作保留字段**：启动日志、`--metrics-listen` 帮助与文档统一说明
+  当前不会监听 HTTP `/metrics` 端口，指标通过 `[metrics.monitor]` sink 导出，避免日志误导。
+
 ## [2.19.0] — 2026-12-17
 
 ### Added
