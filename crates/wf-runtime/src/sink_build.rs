@@ -61,6 +61,11 @@ impl SinkFactoryRegistry {
         self.factories.get(kind)
     }
 
+    /// Whether a factory for `kind` has been registered.
+    pub fn contains_kind(&self, kind: &str) -> bool {
+        self.factories.contains_key(kind)
+    }
+
     /// Declare whether a sink kind may own one independent handle per parallel
     /// writer. Overrides the built-in allowlist; assembly code should set this
     /// for custom connectors whose parallel safety is known.

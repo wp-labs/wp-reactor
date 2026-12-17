@@ -9,6 +9,7 @@ use wp_core_connectors::sinks::blackhole_factory::BlackHoleFactory;
 use wp_core_connectors::sinks::file_factory::FileFactory;
 use wp_core_connectors::sinks::syslog::SyslogFactory;
 use wp_core_connectors::sinks::tcp::TcpFactory;
+use wp_core_connectors::sinks::udp::UdpFactory;
 
 use wf_config::ConfigVarContext;
 use wf_config::FusionConfig;
@@ -37,6 +38,18 @@ const ENGINE_PG_PROVIDER: &str = "engine_pg";
 // ---------------------------------------------------------------------------
 // Phase 1: load_and_compile — pure data transforms + async sink build
 // ---------------------------------------------------------------------------
+
+/// Register sink factories shipped inside `wp-core-connectors`.
+///
+/// External connector factories are imported from the global registry
+/// afterwards (imported entries override built-ins of the same kind).
+pub(super) fn register_builtin_sink_factories(registry: &mut SinkFactoryRegistry) {
+    registry.register(Arc::new(FileFactory));
+    registry.register(Arc::new(SyslogFactory));
+    registry.register(Arc::new(TcpFactory));
+    registry.register(Arc::new(UdpFactory));
+    registry.register(Arc::new(BlackHoleFactory));
+}
 
 /// Load schemas, compile rules, validate config, build engines and sink dispatcher.
 pub(super) async fn load_and_compile(
@@ -174,10 +187,7 @@ pub(super) async fn load_and_compile(
         wf_config::sink::load_sink_config_with_context(&sinks_dir, &bundle_ctx, Some(base_dir))
             .source_err(RuntimeReason::core_conf(), "load sink config")?;
     let mut factory_registry = SinkFactoryRegistry::new();
-    factory_registry.register(Arc::new(FileFactory));
-    factory_registry.register(Arc::new(SyslogFactory));
-    factory_registry.register(Arc::new(TcpFactory));
-    factory_registry.register(Arc::new(BlackHoleFactory));
+    register_builtin_sink_factories(&mut factory_registry);
     factory_registry.import_from_global_registry();
     let window_names: Vec<String> = config.windows.iter().map(|w| w.name.clone()).collect();
     let dispatcher = Arc::new(
@@ -1160,6 +1170,18 @@ mod tests {
 
     /// KnowDB 原生值 → 引擎值：**DDL 类型化的整数按类型精确保留**（不再经
     /// 「Display 文本 → f64」往返，≥2^53 会被量化）；文本仍走逐单元推断。
+    #[test]
+    fn builtin_sink_factories_include_core_udp() {
+        let mut registry = SinkFactoryRegistry::new();
+        register_builtin_sink_factories(&mut registry);
+        for kind in ["file", "syslog", "tcp", "udp", "blackhole"] {
+            assert!(
+                registry.contains_kind(kind),
+                "builtin sink factory missing kind {kind}"
+            );
+        }
+    }
+
     #[test]
     fn engine_value_from_knowdb_value_keeps_typed_integers_exact() {
         use wp_model_core::model::Value as ModelValue;
