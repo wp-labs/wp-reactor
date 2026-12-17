@@ -4,6 +4,36 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.19.0] — 2026-12-17
+
+### Added
+
+- **动态阈值支持后台定时刷新**（`[runtime] thresholds_refresh`）。daemon 模式下按配置周期
+  （带 ±10% 抖动、单 key 失败退避）异步刷新外部存储中的阈值，修改 Redis 阈值后无需重启
+  `wfusion` 即可在一个刷新周期内生效（含 `hysteresis` 派生恢复线）。刷新失败或返回非法值时
+  保留上次有效阈值并输出告警与 `threshold_refresh_total{label=ok|err}` 指标；使用
+  `thresholds_snapshot` 或 `batch/replay` 时保持离线确定性，不启动后台刷新。热重载应用后
+  会同步刷新表达式集合并对既有槽位做一次增量刷新。
+- **并行 sink 按 worker 独立连接并发写出**。配置为 `parallel` 的可并发 sink（TCP / Syslog /
+  Kafka / HTTP 等）现在为每个消费 worker 建立独立句柄，避免所有外部 I/O 串行在单个锁后面；
+  文件等串行 sink 仍保持单共享句柄与最后一个 worker 退出时才停止的语义。组级限流按句柄数均分。
+
+### Fixed
+
+- **零方差基线不再吞掉突增**（`baseline_dev`）：历史基线 σ≈0 时，若当前值偏离 μ 会按
+  `baseline_history_sigma_floor`（默认 `1e-9`，可配置）给出非零 z-score，不再静默返回 0。
+  同时支持 `baseline_dev(entity, metric, value, event_time)` 显式时间表达式，3 参形态按窗口
+  schema 声明的时间字段做相位折桶；开启相位但窗口未声明时间字段时启动期输出 `WARN`。
+- **回看窗口历史不再早于 `over` 被静默截断**：`Inner`/`Anti` join 右窗与 `window.has()`
+  目标窗会注册回看保护，容量驱逐保留 `over` 范围内的已 ack 历史。全局 `max_total_bytes`
+  压力下如需强制截断，会按窗口与受影响规则输出 `WARN` 并计入
+  `window_lookup_truncated_total`；显式保留 pin 的数据仍受保护。
+
+### Changed
+
+- `[runtime] executor_parallelism` 现为废弃兼容键：配置时输出迁移告警并被忽略，请使用
+  `rule_shards`；`[runtime]` 表启用未知键拒绝，拼写错误会在启动/校验阶段明确报错。
+
 ## [2.18.0] — 2026-12-17
 
 ### Added
