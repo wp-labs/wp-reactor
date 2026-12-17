@@ -206,6 +206,7 @@ impl SinkFanout {
 /// alert backlog can't extend graceful shutdown indefinitely (the
 /// wait_grace_down_with_timeout pattern).
 pub(crate) async fn run_sink_consumer(
+    worker: usize,
     mut rx: mpsc::Receiver<AlertBatch>,
     sink: Arc<SinkRuntime>,
     error_txs: Arc<Vec<mpsc::Sender<AlertBatch>>>,
@@ -234,7 +235,7 @@ pub(crate) async fn run_sink_consumer(
                     }
                     match rx.recv().await {
                         Some(batch) => {
-                            dispatch_batch(&sink, &error_txs, &metrics, batch).await;
+                            dispatch_batch(worker, &sink, &error_txs, &metrics, batch).await;
                         }
                         // All producers dropped the channel: graceful end.
                         None => break,
@@ -256,14 +257,14 @@ pub(crate) async fn run_sink_consumer(
                     if let Some(metrics) = &metrics {
                         metrics.set_alert_channel_depth(rx.len() as u64);
                     }
-                    dispatch_batch(&sink, &error_txs, &metrics, batch).await;
+                    dispatch_batch(worker, &sink, &error_txs, &metrics, batch).await;
                 }
                 // Channel closed (all producers dropped): stop the sink.
                 None => break,
             },
         }
     }
-    let _ = sink.stop().await;
+    let _ = sink.stop_worker(worker).await;
 }
 
 /// Send one alert batch to a sink, escalating failures to the error sinks.
@@ -271,6 +272,7 @@ pub(crate) async fn run_sink_consumer(
 /// stays on the rule worker (see [`AlertBatch`] — cross-thread record drops
 /// cost more than the conversion itself under mimalloc).
 async fn dispatch_batch(
+    worker: usize,
     sink: &Arc<SinkRuntime>,
     error_txs: &Arc<Vec<mpsc::Sender<AlertBatch>>>,
     metrics: &Option<Arc<RuntimeMetrics>>,
@@ -287,8 +289,8 @@ async fn dispatch_batch(
     }
     let dispatch_started = Instant::now();
     let send_result = match &batch {
-        AlertBatch::Rows(rows) => sink.send_records(rows).await,
-        AlertBatch::Columns(cols) => sink.send_column_batch(cols).await,
+        AlertBatch::Rows(rows) => sink.send_records_on(worker, rows).await,
+        AlertBatch::Columns(cols) => sink.send_column_batch_on(worker, cols).await,
     };
     if let Err(e) = send_result {
         log::warn!("sink {:?} dispatch error: {e}", sink.name);

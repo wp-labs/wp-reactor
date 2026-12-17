@@ -96,7 +96,7 @@ pub(super) fn spawn_alert_task(
         let metrics = metrics.clone();
         let cancel = cancel.child_token();
         group.push(tokio::spawn(async move {
-            alert_task::run_sink_consumer(rx, sink, Arc::new(Vec::new()), metrics, cancel).await;
+            alert_task::run_sink_consumer(0, rx, sink, Arc::new(Vec::new()), metrics, cancel).await;
             Ok(())
         }));
     }
@@ -123,7 +123,7 @@ pub(super) fn spawn_alert_task(
         // consumer draining every record serially.
         let writers = sink.parallel.max(1);
         let mut senders = Vec::with_capacity(writers);
-        for _ in 0..writers {
+        for worker in 0..writers {
             let (tx, rx) =
                 mpsc::channel::<alert_task::AlertBatch>(alert_task::SINK_CHANNEL_CAPACITY);
             senders.push(tx);
@@ -132,7 +132,7 @@ pub(super) fn spawn_alert_task(
             let metrics = metrics.clone();
             let cancel = cancel.child_token();
             group.push(tokio::spawn(async move {
-                alert_task::run_sink_consumer(rx, sink, error_txs, metrics, cancel).await;
+                alert_task::run_sink_consumer(worker, rx, sink, error_txs, metrics, cancel).await;
                 Ok(())
             }));
         }

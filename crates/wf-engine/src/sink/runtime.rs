@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use orion_error::conversion::{SourceErr, ToStructError};
 use tokio::sync::Mutex;
@@ -52,7 +53,17 @@ impl std::fmt::Debug for WfMetaDisableMatcher {
 pub struct SinkRuntime {
     pub name: String,
     pub spec: ResolvedSinkSpec,
-    pub handle: Mutex<SinkHandle>,
+    /// One handle per sink writer for parallel-capable sinks; a single shared
+    /// handle for sinks that must serialize writes (e.g. file append). Workers
+    /// index into this list, so each parallel writer owns its own connection
+    /// and external I/O is no longer serialized behind one global mutex.
+    pub handles: Vec<Mutex<SinkHandle>>,
+    /// Number of consumer workers that still use each handle. Independent
+    /// handles start at 1; a shared handle starts at the configured worker
+    /// count. `stop_worker` stops the underlying sink only when its last
+    /// consumer exits, so one finishing worker cannot close a shared handle
+    /// (e.g. file append) while its peers are still draining.
+    pub live_workers: Vec<AtomicUsize>,
     pub tags: Vec<String>,
     pub output_fields: Option<Vec<String>>,
     pub wf_meta_disable: Vec<String>,
@@ -104,7 +115,7 @@ impl SinkRuntime {
                 ))
                 .err();
         }
-        let mut handle = self.handle.lock().await;
+        let mut handle = self.handles[0].lock().await;
         handle.sink.sink_str(data).await.source_err(
             CoreReason::Sink,
             format!("sink {:?} send string", self.name),
@@ -130,7 +141,7 @@ impl SinkRuntime {
             filtered = mark_wf_meta_fields_ignored(data, &self.wf_meta_disable_matcher);
             &filtered
         };
-        let mut handle = self.handle.lock().await;
+        let mut handle = self.handles[0].lock().await;
         handle.sink.sink_record(data).await.source_err(
             CoreReason::Sink,
             format!("sink {:?} send record", self.name),
@@ -148,6 +159,18 @@ impl SinkRuntime {
     /// write, and touching the sink would create empty files / spurious
     /// commits.
     pub async fn send_records(&self, records: &[Arc<DataRecord>]) -> CoreResult<()> {
+        self.send_records_on(0, records).await
+    }
+
+    /// Send a batch of structured records using the handle owned by `worker`.
+    ///
+    /// Alert consumers pass their worker index so parallel sinks perform
+    /// external I/O concurrently instead of queueing on one mutex.
+    pub async fn send_records_on(
+        &self,
+        worker: usize,
+        records: &[Arc<DataRecord>],
+    ) -> CoreResult<()> {
         let mut batch: Vec<Arc<DataRecord>> = Vec::with_capacity(records.len());
         for record in records {
             if !self.accepts(record) {
@@ -174,7 +197,7 @@ impl SinkRuntime {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut handle = self.handle.lock().await;
+        let mut handle = self.worker_handle(worker).lock().await;
         handle.sink.sink_records(batch).await.source_err(
             CoreReason::Sink,
             format!("sink {:?} send records", self.name),
@@ -186,6 +209,15 @@ impl SinkRuntime {
     /// column batch's row view (same field order as `to_data_record`) and
     /// take the existing [`Self::send_records`] path.
     pub async fn send_column_batch(&self, batch: &AlertColumnBatch) -> CoreResult<()> {
+        self.send_column_batch_on(0, batch).await
+    }
+
+    /// Send a columnar batch using the handle owned by `worker`.
+    pub async fn send_column_batch_on(
+        &self,
+        worker: usize,
+        batch: &AlertColumnBatch,
+    ) -> CoreResult<()> {
         if self.payload_blind {
             return Ok(());
         }
@@ -195,12 +227,63 @@ impl SinkRuntime {
             .into_iter()
             .map(Arc::new)
             .collect();
-        self.send_records(&records).await
+        self.send_records_on(worker, &records).await
     }
 
-    /// Gracefully stop the sink.
+    /// Select the handle for a given consumer worker.
+    ///
+    /// Parallel-capable sinks have one handle per worker; serial sinks keep a
+    /// single shared handle that every worker contends on.
+    #[inline]
+    fn worker_handle_index(&self, worker: usize) -> usize {
+        if self.handles.len() <= 1 {
+            0
+        } else {
+            worker % self.handles.len()
+        }
+    }
+
+    #[inline]
+    fn worker_handle(&self, worker: usize) -> &Mutex<SinkHandle> {
+        &self.handles[self.worker_handle_index(worker)]
+    }
+
+    /// Gracefully stop every sink handle (used by dispatcher shutdown).
     pub async fn stop(&self) -> CoreResult<()> {
-        let mut handle = self.handle.lock().await;
+        let mut first_err = None;
+        for handle in &self.handles {
+            let mut handle = handle.lock().await;
+            if let Err(e) = handle
+                .sink
+                .stop()
+                .await
+                .source_err(CoreReason::Sink, format!("sink {:?} stop", self.name))
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Gracefully stop the handle owned by a consumer worker.
+    ///
+    /// Consumers call this when their channel drains. Independent handles are
+    /// stopped immediately (each worker owns one); a shared serial handle is
+    /// stopped only after its last consumer exits, so a finishing worker cannot
+    /// close the sink while its peers are still flushing.
+    pub async fn stop_worker(&self, worker: usize) -> CoreResult<()> {
+        let index = self.worker_handle_index(worker);
+        let remaining = self.live_workers[index]
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .unwrap_or(0);
+        if remaining > 1 {
+            return Ok(());
+        }
+        let mut handle = self.handles[index].lock().await;
         handle
             .sink
             .stop()
@@ -219,6 +302,7 @@ impl std::fmt::Debug for SinkRuntime {
             .field("wf_meta_disable", &self.wf_meta_disable)
             .field("filter", &self.filter.is_some())
             .field("filter_expect", &self.filter_expect)
+            .field("handles", &self.handles.len())
             .finish_non_exhaustive()
     }
 }
@@ -365,7 +449,8 @@ mod tests {
                 params: Default::default(),
                 filter: None,
             },
-            handle: Mutex::new(SinkHandle::new(Box::new(sink))),
+            handles: vec![Mutex::new(SinkHandle::new(Box::new(sink)))],
+            live_workers: vec![AtomicUsize::new(1)],
             tags: Vec::new(),
             output_fields,
             wf_meta_disable: wf_meta_disable.clone(),
@@ -734,6 +819,200 @@ mod tests {
 
         block_on(runtime.send_record(&record_with_status("firing"))).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Sink that blocks until all expected concurrent callers reach the
+    /// barrier — proves `sink_records().await` runs concurrently across
+    /// per-worker handles (a shared mutex would deadlock until the timeout).
+    struct BarrierSink {
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncCtrl for BarrierSink {
+        async fn stop(&mut self) -> SinkResult<()> {
+            Ok(())
+        }
+
+        async fn reconnect(&mut self) -> SinkResult<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncRawDataSink for BarrierSink {
+        async fn sink_str(&mut self, _data: &str) -> SinkResult<()> {
+            Ok(())
+        }
+
+        async fn sink_bytes(&mut self, _data: &[u8]) -> SinkResult<()> {
+            Ok(())
+        }
+
+        async fn sink_str_batch(&mut self, _data: Vec<&str>) -> SinkResult<()> {
+            Ok(())
+        }
+
+        async fn sink_bytes_batch(&mut self, _data: Vec<&[u8]>) -> SinkResult<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncRecordSink for BarrierSink {
+        async fn sink_record(&mut self, _data: &DataRecord) -> SinkResult<()> {
+            self.barrier.wait().await;
+            Ok(())
+        }
+
+        async fn sink_records(&mut self, _data: Vec<Arc<DataRecord>>) -> SinkResult<()> {
+            self.barrier.wait().await;
+            Ok(())
+        }
+    }
+
+    struct CountingStopSink {
+        stops: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncCtrl for CountingStopSink {
+        async fn stop(&mut self) -> SinkResult<()> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn reconnect(&mut self) -> SinkResult<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncRawDataSink for CountingStopSink {
+        async fn sink_str(&mut self, _data: &str) -> SinkResult<()> {
+            Ok(())
+        }
+        async fn sink_bytes(&mut self, _data: &[u8]) -> SinkResult<()> {
+            Ok(())
+        }
+        async fn sink_str_batch(&mut self, _data: Vec<&str>) -> SinkResult<()> {
+            Ok(())
+        }
+        async fn sink_bytes_batch(&mut self, _data: Vec<&[u8]>) -> SinkResult<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncRecordSink for CountingStopSink {
+        async fn sink_record(&mut self, _data: &DataRecord) -> SinkResult<()> {
+            Ok(())
+        }
+        async fn sink_records(&mut self, _data: Vec<Arc<DataRecord>>) -> SinkResult<()> {
+            Ok(())
+        }
+    }
+
+    fn stop_runtime(handles: usize, live_workers: Vec<usize>, stops: &Arc<AtomicUsize>) -> SinkRuntime {
+        SinkRuntime {
+            name: "stop".to_string(),
+            spec: ResolvedSinkSpec {
+                group: "test".to_string(),
+                name: "stop".to_string(),
+                kind: "file".to_string(),
+                connector_id: "file".to_string(),
+                params: Default::default(),
+                filter: None,
+            },
+            handles: (0..handles)
+                .map(|_| {
+                    Mutex::new(SinkHandle::new(Box::new(CountingStopSink {
+                        stops: Arc::clone(stops),
+                    })))
+                })
+                .collect(),
+            live_workers: live_workers.into_iter().map(AtomicUsize::new).collect(),
+            tags: Vec::new(),
+            output_fields: None,
+            wf_meta_disable: Vec::new(),
+            wf_meta_disable_matcher: WfMetaDisableMatcher::new(&[]),
+            parallel: handles,
+            payload_blind: false,
+            filter: None,
+            filter_expect: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_handle_stops_only_after_last_worker() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let runtime = stop_runtime(1, vec![2], &stops);
+        runtime.stop_worker(0).await.unwrap();
+        assert_eq!(stops.load(Ordering::SeqCst), 0, "first worker must not stop shared handle");
+        runtime.stop_worker(1).await.unwrap();
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "last worker stops shared handle");
+    }
+
+    #[tokio::test]
+    async fn parallel_handles_stop_independently_and_stop_stops_all() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let runtime = stop_runtime(2, vec![1, 1], &stops);
+        runtime.stop_worker(0).await.unwrap();
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        runtime.stop_worker(1).await.unwrap();
+        assert_eq!(stops.load(Ordering::SeqCst), 2);
+        runtime.stop().await.unwrap();
+        assert_eq!(stops.load(Ordering::SeqCst), 4, "stop() stops every handle");
+    }
+
+    #[tokio::test]
+    async fn parallel_handles_run_external_io_concurrently() {
+        const WORKERS: usize = 4;
+        let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+        let handles = (0..WORKERS)
+            .map(|_| {
+                Mutex::new(SinkHandle::new(Box::new(BarrierSink {
+                    barrier: Arc::clone(&barrier),
+                })))
+            })
+            .collect();
+        let runtime = Arc::new(SinkRuntime {
+            name: "parallel".to_string(),
+            spec: ResolvedSinkSpec {
+                group: "test".to_string(),
+                name: "parallel".to_string(),
+                kind: "tcp".to_string(),
+                connector_id: "tcp".to_string(),
+                params: Default::default(),
+                filter: None,
+            },
+            handles,
+            live_workers: (0..WORKERS).map(|_| AtomicUsize::new(1)).collect(),
+            tags: Vec::new(),
+            output_fields: None,
+            wf_meta_disable: Vec::new(),
+            wf_meta_disable_matcher: WfMetaDisableMatcher::new(&[]),
+            parallel: WORKERS,
+            payload_blind: false,
+            filter: None,
+            filter_expect: true,
+        });
+        let record = Arc::new(record_with_status("firing"));
+        let mut tasks = Vec::new();
+        for worker in 0..WORKERS {
+            let runtime = Arc::clone(&runtime);
+            let record = Arc::clone(&record);
+            tasks.push(tokio::spawn(async move {
+                runtime.send_records_on(worker, &[record]).await
+            }));
+        }
+        for task in tasks {
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .expect("parallel workers must not serialize on one handle mutex")
+                .expect("join")
+                .expect("send");
+        }
     }
 
     #[test]

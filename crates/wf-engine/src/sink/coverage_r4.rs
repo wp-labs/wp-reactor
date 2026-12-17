@@ -7,6 +7,7 @@
 //!
 //! Only test code lives here — no production logic is modified.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::Mutex;
@@ -132,7 +133,10 @@ fn capture_runtime(
     SinkRuntime {
         name: "capture".to_string(),
         spec: sink_spec("capture"),
-        handle: Mutex::new(SinkHandle::new(Box::new(CaptureSink { record: captured }))),
+        handles: vec![Mutex::new(SinkHandle::new(Box::new(CaptureSink {
+            record: captured,
+        })))],
+        live_workers: vec![AtomicUsize::new(1)],
         tags: Vec::new(),
         output_fields,
         wf_meta_disable: wf_meta_disable.clone(),
@@ -148,7 +152,8 @@ fn failing_runtime(name: &str) -> SinkRuntime {
     SinkRuntime {
         name: name.to_string(),
         spec: sink_spec(name),
-        handle: Mutex::new(SinkHandle::new(Box::new(FailingSink))),
+        handles: vec![Mutex::new(SinkHandle::new(Box::new(FailingSink)))],
+        live_workers: vec![AtomicUsize::new(1)],
         tags: Vec::new(),
         output_fields: None,
         wf_meta_disable: Vec::new(),
