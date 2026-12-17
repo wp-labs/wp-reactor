@@ -109,7 +109,7 @@ framing = "len"
 data_format = "arrow_framed"
 
 [runtime]
-rule_shards = 1          # 规则并行分片（旧 executor_parallelism 键已移除）
+rule_shards = 1          # 规则并行分片（旧 executor_parallelism 已废弃，配置时告警并忽略）
 rule_exec_timeout = "30s"
 schemas = "schemas/*.wfs"
 rules   = "rules/*.wfl"

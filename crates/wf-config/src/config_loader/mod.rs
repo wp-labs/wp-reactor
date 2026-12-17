@@ -7,5 +7,7 @@ pub use fusion::{FusionConfig, FusionMode};
 pub use loader::{
     FusionConfigLoader, RawFusionConfigChange, RawFusionConfigTree, ResolvedConfigVar,
 };
-pub use runtime::{RuntimeConfig, resolve_glob};
+pub use runtime::{
+    RuntimeConfig, resolve_glob, runtime_deprecated_warnings, validate_runtime_table,
+};
 pub use validate::validate_over_vs_over_cap;

@@ -4,6 +4,7 @@ use crate::source::SourceConfig;
 use crate::types::{ByteSize, DistMode, EvictPolicy, HumanDuration, LatePolicy};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -239,6 +240,106 @@ rules = "rules/*.wfl"
 fn reject_invalid_tcp_source_listen() {
     let toml = FULL_TOML.replace("tcp://127.0.0.1:9800", "http://bad");
     assert!(try_load_with_windows(&toml, WINDOWS_TOML).is_err());
+}
+
+struct CaptureLogger;
+
+static CAPTURE_LOGGER: CaptureLogger = CaptureLogger;
+static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+impl log::Log for CaptureLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            CAPTURED_LOGS
+                .lock()
+                .expect("log capture mutex poisoned")
+                .push(format!("{}", record.args()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn init_capture_logger() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = log::set_logger(&CAPTURE_LOGGER);
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+}
+
+#[test]
+fn deprecated_executor_parallelism_emits_warning_log() {
+    init_capture_logger();
+    CAPTURED_LOGS.lock().unwrap().clear();
+
+    let toml = FULL_TOML.replace(
+        "parse_parallelism = 2",
+        "parse_parallelism = 2\nexecutor_parallelism = 4",
+    );
+    let _cfg = try_load_with_windows(&toml, WINDOWS_TOML).expect("deprecated key must load");
+
+    let logs = CAPTURED_LOGS.lock().unwrap();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("executor_parallelism") && line.contains("rule_shards")),
+        "missing deprecation warning log: {logs:?}"
+    );
+}
+
+#[test]
+fn deprecated_executor_parallelism_does_not_override_rule_shards() {
+    let toml = FULL_TOML.replace(
+        "parse_parallelism = 2",
+        "parse_parallelism = 2\nexecutor_parallelism = 4\nrule_shards = 2",
+    );
+    let cfg = try_load_with_windows(&toml, WINDOWS_TOML).expect("config must load");
+    assert_eq!(cfg.runtime.rule_shards, 2);
+    assert_eq!(cfg.runtime.executor_parallelism, Some(4));
+}
+
+#[test]
+fn rule_parallelism_alias_loads_without_deprecation_warning() {
+    let toml = FULL_TOML.replace(
+        "parse_parallelism = 2",
+        "parse_parallelism = 2\nrule_parallelism = 3",
+    );
+    let cfg = try_load_with_windows(&toml, WINDOWS_TOML).expect("alias must load");
+    assert_eq!(cfg.runtime.rule_shards, 3);
+    let warnings = crate::config_loader::runtime::runtime_deprecated_warnings(&cfg.runtime);
+    assert!(warnings.is_empty(), "alias must not warn: {warnings:?}");
+}
+
+#[test]
+fn deprecated_executor_parallelism_warns_and_ignored() {
+    let toml = FULL_TOML.replace(
+        "parse_parallelism = 2",
+        "parse_parallelism = 2\nexecutor_parallelism = 4",
+    );
+    let cfg = try_load_with_windows(&toml, WINDOWS_TOML).expect("deprecated key must load");
+    assert_eq!(cfg.runtime.executor_parallelism, Some(4));
+    assert_eq!(cfg.runtime.rule_shards, 1);
+    let warnings = crate::config_loader::runtime::runtime_deprecated_warnings(&cfg.runtime);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("executor_parallelism") && w.contains("rule_shards")),
+        "unexpected warnings: {warnings:?}"
+    );
+}
+
+#[test]
+fn unknown_runtime_key_is_rejected() {
+    let toml = FULL_TOML.replace(
+        "rules   = \"rules/*.wfl\"",
+        "rules   = \"rules/*.wfl\"\nrule_shard = 4",
+    );
+    let err = try_load_with_windows(&toml, WINDOWS_TOML).unwrap_err();
+    assert!(err.to_string().contains("rule_shard"), "got: {err}");
 }
 
 #[test]

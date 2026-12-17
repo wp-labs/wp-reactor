@@ -20,7 +20,8 @@ pub use change::{
 };
 pub use config_loader::{
     FusionConfig, FusionConfigLoader, FusionMode, RawFusionConfigChange, RawFusionConfigTree,
-    ResolvedConfigVar, RuntimeConfig, resolve_glob, validate_over_vs_over_cap,
+    ResolvedConfigVar, RuntimeConfig, resolve_glob, runtime_deprecated_warnings,
+    validate_over_vs_over_cap, validate_runtime_table,
 };
 pub use error::{ConfigError, ConfigReason, ConfigResult};
 pub use logging_metrics::{

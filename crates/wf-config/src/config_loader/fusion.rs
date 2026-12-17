@@ -149,8 +149,12 @@ impl FusionConfig {
         reject_invalid_source_fields(&expanded)?;
         let expanded_toml = toml::to_string(&expanded)
             .source_raw_err(ConfigReason::Parse, "serialize expanded fusion TOML")?;
-        let mut raw: FusionConfigRaw = toml::from_str(&expanded_toml)
-            .source_raw_err(ConfigReason::Parse, "parse expanded fusion TOML")?;
+        let mut raw: FusionConfigRaw = match toml::from_str(&expanded_toml) {
+            Ok(raw) => raw,
+            Err(e) => {
+                return ConfigReason::Parse.fail(format!("parse expanded fusion TOML: {e}"));
+            }
+        };
         raw.vars = ctx.materialize_vars(&raw.vars);
 
         // Load window config from external file (if specified).

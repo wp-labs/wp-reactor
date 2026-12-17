@@ -5,6 +5,7 @@ use std::time::Duration;
 use orion_error::conversion::SourceErr;
 
 use crate::config_loader::fusion::{FusionConfig, FusionMode};
+use crate::config_loader::runtime::runtime_deprecated_warnings;
 use crate::error::{ConfigReason, ConfigResult};
 use crate::logging_metrics::MetricsMonitorConfig;
 use crate::output::OutputTimeZone;
@@ -13,6 +14,10 @@ use crate::window::WindowConfig;
 /// Internal validation, called automatically during `FusionConfig::from_str` / `load`.
 pub(crate) fn validate(config: &FusionConfig) -> ConfigResult<()> {
     validate_output_config(config)?;
+
+    for warning in runtime_deprecated_warnings(&config.runtime) {
+        log::warn!("{warning}");
+    }
 
     // Each window's max_window_bytes ≤ window_defaults.max_total_bytes
     let max_total = config.window_defaults.max_total_bytes.as_bytes();
@@ -339,6 +344,7 @@ mod tests {
             runtime: crate::config_loader::runtime::RuntimeConfig {
                 parse_parallelism: 2,
                 rule_shards: 1,
+                executor_parallelism: None,
                 rule_exec_timeout: "30s".parse().unwrap(),
                 max_ingest_rate: None,
                 parse_buffer_bytes: 128 * 1024 * 1024,
@@ -636,6 +642,40 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("file stream_tag must be non-empty")
+        );
+    }
+
+    #[test]
+    fn runtime_table_reports_deprecated_and_unknown_keys() {
+        let deprecated: toml::Value = toml::from_str("executor_parallelism = 4").unwrap();
+        let warnings = crate::config_loader::runtime::validate_runtime_table(&deprecated)
+            .expect("deprecated table accepted");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("executor_parallelism"));
+        assert!(warnings[0].contains("rule_shards"));
+
+        let unknown: toml::Value = toml::from_str("rule_shard = 4").unwrap();
+        let err = crate::config_loader::runtime::validate_runtime_table(&unknown)
+            .expect_err("unknown key rejected");
+        assert!(err.to_string().contains("rule_shard"), "got: {err}");
+        assert!(err.to_string().contains("unknown field"), "got: {err}");
+
+        let alias: toml::Value = toml::from_str("rule_parallelism = 2").unwrap();
+        let warnings = crate::config_loader::runtime::validate_runtime_table(&alias)
+            .expect("rule_parallelism alias accepted");
+        assert!(warnings.is_empty(), "alias must not warn: {warnings:?}");
+
+        let non_table: toml::Value = toml::Value::String("bad".into());
+        let err = crate::config_loader::runtime::validate_runtime_table(&non_table)
+            .expect_err("non-table runtime rejected");
+        assert!(err.to_string().contains("TOML table"), "got: {err}");
+
+        let wrong_type: toml::Value = toml::from_str("executor_parallelism = \"4\"").unwrap();
+        let err = crate::config_loader::runtime::validate_runtime_table(&wrong_type)
+            .expect_err("wrong-typed deprecated key rejected");
+        assert!(
+            err.to_string().contains("executor_parallelism"),
+            "got: {err}"
         );
     }
 

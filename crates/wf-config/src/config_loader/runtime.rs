@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::HumanDuration;
 
-#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 #[jumo(kind = "struct", domain = "Config", module = "Config.FusionConfig")]
 pub struct RuntimeConfig {
     /// **Deprecated, ignored**（decode-route-merge 2026-08-31）：parse worker
@@ -30,6 +31,10 @@ pub struct RuntimeConfig {
     /// 并行」旋钮（「分片」的命名只对 match/stats 的 key 分片直观）。
     #[serde(default = "default_rule_shards", alias = "rule_parallelism")]
     pub rule_shards: usize,
+    /// **Deprecated, ignored**: use `rule_shards`. Kept so old configs still
+    /// load; config validation emits a migration warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_parallelism: Option<usize>,
     /// Single rule execution timeout.
     pub rule_exec_timeout: HumanDuration,
     /// Optional engine-side ingest rate cap (events/sec). When set, the source
@@ -90,6 +95,8 @@ pub struct RuntimeConfig {
     pub thresholds_refresh: Option<HumanDuration>,
 }
 
+impl Eq for RuntimeConfig {}
+
 fn default_parse_parallelism() -> usize {
     1
 }
@@ -112,6 +119,48 @@ fn default_baseline_k() -> usize {
 
 fn default_true() -> bool {
     true
+}
+
+/// Warnings for deprecated `[runtime]` keys that are still accepted for
+/// backward compatibility.
+pub fn runtime_deprecated_warnings(runtime: &RuntimeConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(value) = runtime.executor_parallelism {
+        warnings.push(format!(
+            "[runtime] `executor_parallelism = {value}` is deprecated and ignored; use `rule_shards` instead"
+        ));
+    }
+    warnings
+}
+
+/// Validate a raw `[runtime]` TOML table without requiring the full config
+/// (used by `wfadm check` on partial-scope projects). Missing required fields
+/// are filled with placeholders so only key/value validity is checked.
+/// Returns deprecation warnings; unknown keys and invalid values are errors.
+pub fn validate_runtime_table(runtime: &toml::Value) -> ConfigResult<Vec<String>> {
+    let Some(table) = runtime.as_table() else {
+        return ConfigReason::Validation.fail("[runtime] must be a TOML table");
+    };
+    let mut probe = table.clone();
+    for (key, placeholder) in [
+        ("rule_exec_timeout", "30s"),
+        ("schemas", "schemas/*.wfs"),
+        ("rules", "rules/*.wfl"),
+    ] {
+        if !probe.contains_key(key) {
+            probe.insert(
+                key.to_string(),
+                toml::Value::String(placeholder.to_string()),
+            );
+        }
+    }
+    let text = toml::to_string(&toml::Value::Table(probe))
+        .source_raw_err(ConfigReason::Parse, "serialize [runtime] for validation")?;
+    let cfg: RuntimeConfig = match toml::from_str(&text) {
+        Ok(cfg) => cfg,
+        Err(e) => return ConfigReason::Validation.fail(format!("invalid [runtime] config: {e}")),
+    };
+    Ok(runtime_deprecated_warnings(&cfg))
 }
 
 /// Expand a glob `pattern` relative to `base_dir` and return matched paths

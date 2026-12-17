@@ -79,7 +79,7 @@ name = "ingress_tcp"
 listen = "tcp://127.0.0.1:9800"
 
 [runtime]
-executor_parallelism = 2
+rule_shards = 1
 rule_exec_timeout = "30s"
 schemas = "schemas/*.wfs"
 rules   = "rules/*.wfl"
@@ -110,7 +110,7 @@ path = "data/events.arrowf"
 data_format = "arrow_framed"
 
 [runtime]
-executor_parallelism = 2
+rule_shards = 1
 rule_exec_timeout = "30s"
 schemas = "schemas/*.wfs"
 rules   = "rules/*.wfl"
