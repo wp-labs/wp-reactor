@@ -206,6 +206,7 @@ fn make_deferred_join_task_with_over(
         },
     };
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q9_deferred_e2e".into(),
         binds: vec![BindPlan {

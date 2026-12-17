@@ -93,7 +93,7 @@ enum Commands {
         /// Override metrics report interval (e.g. "2s", "30s", "1m")
         #[arg(long)]
         metrics_interval: Option<String>,
-        /// Override metrics listen address for /metrics endpoint
+        /// Reserved metrics listen address (no HTTP /metrics listener is started)
         #[arg(long)]
         metrics_listen: Option<String>,
     },
@@ -304,8 +304,8 @@ async fn run_engine(
         tracing::info!(
             domain = "res",
             interval = %metrics_interval,
-            listen = %metrics_listen,
-            "runtime metrics enabled"
+            prometheus_listen = %metrics_listen,
+            "runtime metrics enabled (prometheus_listen is reserved: no HTTP /metrics listener is started)"
         );
     }
 

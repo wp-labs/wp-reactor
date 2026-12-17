@@ -43,6 +43,7 @@ fn make_intermediate_each_task() -> (
     let source_notify = router.registry().get_notifier(source_name).unwrap();
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "intermediate_each".into(),
         binds: vec![BindPlan {
@@ -175,6 +176,7 @@ fn make_intermediate_each_task_with_explicit_time() -> (
     let source_notify = router.registry().get_notifier(source_name).unwrap();
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "intermediate_each_explicit_time".into(),
         binds: vec![BindPlan {

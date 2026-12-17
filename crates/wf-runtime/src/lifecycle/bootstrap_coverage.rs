@@ -130,6 +130,7 @@ fn build_router_with_window(name: &str) -> Arc<Router> {
 
 fn plan_with_join(right_window: &str, right_field: &str) -> wf_lang::plan::RulePlan {
     wf_lang::plan::RulePlan {
+        meta: Default::default(),
         name: "join_rule".into(),
         binds: vec![BindPlan {
             alias: "b".into(),

@@ -84,6 +84,7 @@ fn assert_batches_equal_rows(
 /// 左窗 b.auction + 右窗 auction_events.category。
 fn q20_shape_executor() -> RuleExecutor {
     let plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q20_shape".into(),
         binds: vec![BindPlan {
@@ -184,6 +185,7 @@ fn q20_shape_executor() -> RuleExecutor {
 /// 恒等——2026-08-25 q13b 列式化）。
 fn q13b_shape_executor() -> RuleExecutor {
     let plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q13b_shape".into(),
         binds: vec![BindPlan {

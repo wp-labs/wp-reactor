@@ -87,6 +87,10 @@ window security_alerts {
 
     const BRUTE_FORCE_RULE: &str = r#"
 rule brute_force_then_scan {
+  meta {
+    description = "brute force detection"
+    mitre = "T1110"
+  }
   events {
     fail : auth_events && action == "failed"
   }
@@ -115,6 +119,10 @@ rule brute_force_then_scan {
     /// `Ready` because neither the schema set nor the window layout changes.
     const BRUTE_FORCE_RULE_V2: &str = r#"
 rule brute_force_then_scan {
+  meta {
+    description = "brute force detection v2"
+    mitre = "T1110"
+  }
   events {
     fail : auth_events && action == "failed"
   }
@@ -294,6 +302,50 @@ file = "metrics.ndjson"
             .await
             .expect("reactor start");
         (root, reactor)
+    }
+
+    #[tokio::test]
+    async fn control_handle_rules_exposes_meta_and_reload_updates_catalog() {
+        let (root, mut reactor) = bootstrap_reactor(BRUTE_FORCE_RULE).await;
+        let control = reactor.control_handle();
+        let rules = control.rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].name, "brute_force_then_scan");
+        assert_eq!(rules[0].kind, "match");
+        assert_eq!(rules[0].input_windows, vec!["auth_events".to_string()]);
+        assert_eq!(rules[0].output_window, "security_alerts");
+        assert_eq!(rules[0].rule_shards, 1);
+        assert_eq!(
+            rules[0].meta.get("description").map(String::as_str),
+            Some("brute force detection")
+        );
+        assert_eq!(
+            rules[0].meta.get("mitre").map(String::as_str),
+            Some("T1110")
+        );
+
+        write_file(&root.join("rules/brute_force.wfl"), BRUTE_FORCE_RULE_V2);
+        let ctx = ConfigVarContext::new();
+        let cfg_path = root.join("wfusion.toml");
+        let loader = FusionConfigLoader::new(&cfg_path, &[], &ctx, Some(&root));
+        let next_raw = loader.load_raw().expect("load next raw");
+        let next_config = loader.load().expect("load next config");
+        let outcome = reactor
+            .apply_reload(next_raw, next_config)
+            .await
+            .expect("apply reload");
+        assert!(matches!(outcome, ReloadOutcome::Applied(_)));
+
+        let rules = control.rules();
+        assert_eq!(
+            rules[0].meta.get("description").map(String::as_str),
+            Some("brute force detection v2"),
+            "reload must refresh the rule catalog metadata"
+        );
+
+        reactor.shutdown();
+        reactor.wait().await.expect("clean shutdown");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

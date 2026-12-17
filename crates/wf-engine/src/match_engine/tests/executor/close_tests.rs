@@ -424,6 +424,7 @@ fn q12_like_plan() -> wf_lang::plan::RulePlan {
     use wf_lang::plan::{BindPlan, EntityPlan, ScorePlan, YieldField, YieldPlan};
 
     wf_lang::plan::RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q12_test".to_string(),
         binds: vec![BindPlan {

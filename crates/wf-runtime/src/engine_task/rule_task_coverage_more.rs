@@ -59,6 +59,7 @@ fn empty_router() -> Arc<Router> {
 
 fn minimal_plan() -> RulePlan {
     RulePlan {
+        meta: Default::default(),
         name: "coverage_more_rule".into(),
         binds: vec![],
         lets: vec![],

@@ -149,6 +149,7 @@ mod tests {
         entity_id_expr: Expr,
     ) -> RulePlan {
         RulePlan {
+            meta: Default::default(),
             conv_window: None,
             name: name.to_string(),
             binds: vec![BindPlan {

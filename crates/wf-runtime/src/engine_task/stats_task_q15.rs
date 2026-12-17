@@ -179,6 +179,7 @@ fn q15_rule_plan() -> wf_lang::plan::RulePlan {
         fmt_args.push(stat_value(label));
     }
     wf_lang::plan::RulePlan {
+        meta: Default::default(),
         name: "q15_stats".into(),
         binds: vec![BindPlan {
             alias: "b".into(),

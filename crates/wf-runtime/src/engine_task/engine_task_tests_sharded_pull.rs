@@ -208,6 +208,7 @@ fn make_sharded_match_tasks(
             trigger_event_needed: false,
         };
         let rule_plan = RulePlan {
+            meta: Default::default(),
             conv_window: None,
             name: "sharded_match".into(),
             binds: vec![BindPlan {
@@ -381,6 +382,7 @@ async fn round_robin_pulls_whole_batch_despite_foreign_window_sharding() {
 
     // q1 形态 on-each 直通任务：每行一条输出（entity = sip）。
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "rr_whole_batch".into(),
         binds: vec![BindPlan {
@@ -520,6 +522,7 @@ async fn round_robin_shard_acks_processed_not_read_position() {
     );
     // q1 形态 on-each 直通任务（同 round_robin_pulls_whole_batch_despite_foreign_window_sharding）。
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "rr_ack".into(),
         binds: vec![BindPlan {

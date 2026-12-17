@@ -50,6 +50,7 @@ fn stats_plan() -> StatsPlan {
 
 fn stats_rule_plan() -> wf_lang::plan::RulePlan {
     wf_lang::plan::RulePlan {
+        meta: Default::default(),
         name: "stats_r4_rule".into(),
         binds: vec![BindPlan {
             alias: "b".into(),

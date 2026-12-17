@@ -367,6 +367,7 @@ mod tests {
 
     fn make_rule(binds: Vec<BindPlan>, match_plan: MatchPlan) -> RulePlan {
         RulePlan {
+            meta: Default::default(),
             conv_window: None,
             name: "t".into(),
             binds,

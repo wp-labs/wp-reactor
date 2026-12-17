@@ -214,12 +214,14 @@ impl RuntimeMetrics {
             router_source_route_errors_total: source_map("router", "route_errors_total"),
             rule_events_total: rule_map("rule", "events_total"),
             rule_matches_total: rule_map_all("rule", "matches_total"),
+            rule_matches_cumulative_total: rule_map_all("rule", "matches_total"),
             rule_instances: rule_map_i64_all("rule", "instances"),
             rule_memory_bytes: rule_map_i64("rule", "memory_bytes"),
             rule_instances_rejected: rule_map_i64("rule", "instances_rejected_total"),
             rule_cursor_gap_total: gap_map,
             rule_stats_over_limit_total: rule_map("rule", "stats_over_limit_total"),
             alert_emitted_total: rule_map_all("alert", "emitted_total"),
+            alert_emitted_cumulative_total: rule_map_all("alert", "emitted_total"),
             alert_resolved_total: rule_map("alert", "resolved_total"),
             alert_episodes_dropped_total: rule_map_i64("alert", "episodes_dropped_total"),
             alert_emitted_detail_shards: (0..ALERT_DETAIL_SHARDS)
@@ -392,6 +394,9 @@ impl RuntimeMetrics {
         if let Some(v) = self.rule_matches_total.get(rule) {
             v.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(v) = self.rule_matches_cumulative_total.get(rule) {
+            v.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Adjust the `rule_instances` gauge by a signed delta.
@@ -446,6 +451,9 @@ impl RuntimeMetrics {
     /// Cheap exact total: one relaxed atomic increment, no allocation.
     pub fn inc_alert_emitted_total(&self, rule: &str) {
         if let Some(v) = self.alert_emitted_total.get(rule) {
+            v.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(v) = self.alert_emitted_cumulative_total.get(rule) {
             v.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -652,6 +660,24 @@ impl RuntimeMetrics {
             hist.observe_duration(elapsed);
         }
     }
+    /// Non-draining per-rule stats snapshot for read-only admin queries.
+    pub(crate) fn rule_runtime_stats(&self) -> BTreeMap<String, RuleRuntimeStats> {
+        let mut out: BTreeMap<String, RuleRuntimeStats> = BTreeMap::new();
+        for (rule, value) in &self.rule_matches_cumulative_total {
+            out.entry(rule.clone()).or_default().matches_total = value.load(Ordering::Relaxed);
+        }
+        for (rule, value) in &self.rule_instances {
+            out.entry(rule.clone()).or_default().instances = value.load(Ordering::Relaxed);
+        }
+        for (rule, value) in &self.rule_memory_bytes {
+            out.entry(rule.clone()).or_default().memory_bytes = value.load(Ordering::Relaxed);
+        }
+        for (rule, value) in &self.alert_emitted_cumulative_total {
+            out.entry(rule.clone()).or_default().emitted_total = value.load(Ordering::Relaxed);
+        }
+        out
+    }
+
     pub(crate) fn snapshot(&self) -> MetricsSnapshot {
         let source_types = self.source_types.clone();
         MetricsSnapshot {

@@ -485,3 +485,23 @@ fn window_memory_accounting_gauges_are_exported() {
         "mailbox 预算容量必须导出（已用/容量成对才可判断是否为约束）"
     );
 }
+
+#[test]
+fn rule_runtime_stats_survive_metrics_snapshot_drain() {
+    let metrics = RuntimeMetrics::new(&["r1".to_string()], &[], &[], BTreeMap::new());
+    metrics.inc_rule_match("r1");
+    metrics.inc_rule_match("r1");
+    metrics.inc_alert_emitted_total("r1");
+    // Interval export drains the deltas used for metrics records; the admin
+    // stats view must still report cumulative totals afterwards.
+    let snap = metrics.snapshot();
+    assert_eq!(snap.rule_matches.get("r1"), Some(&2));
+    assert_eq!(snap.alert_emitted.get("r1"), Some(&1));
+    let stats = metrics.rule_runtime_stats();
+    assert_eq!(stats["r1"].matches_total, 2);
+    assert_eq!(stats["r1"].emitted_total, 1);
+    // A second snapshot sees zero interval delta but cumulative stays.
+    let snap2 = metrics.snapshot();
+    assert_eq!(snap2.rule_matches.get("r1"), Some(&0));
+    assert_eq!(metrics.rule_runtime_stats()["r1"].matches_total, 2);
+}

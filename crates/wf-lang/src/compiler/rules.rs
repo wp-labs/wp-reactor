@@ -43,6 +43,18 @@ pub(super) fn compile_rule(
     Ok(compile_pipeline_rule(rule, file, schemas))
 }
 
+fn compile_meta(rule: &RuleDecl) -> std::collections::BTreeMap<String, String> {
+    rule.meta
+        .as_ref()
+        .map(|meta| {
+            meta.entries
+                .iter()
+                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------
 // Stats rule compilation（P1 步骤②）
 // ---------------------------------------------------------------------------
@@ -162,6 +174,7 @@ fn compile_stats_rule(
     };
 
     RulePlan {
+        meta: compile_meta(rule),
         name: rule.name.clone(),
         binds: compile_binds(&rule.events, &rule.lets),
         lets: rule
@@ -423,6 +436,7 @@ fn compile_regular_rule(rule: &RuleDecl, file: &WflFile, schemas: &[WindowSchema
         });
 
     RulePlan {
+        meta: compile_meta(rule),
         name: rule.name.clone(),
         binds,
         lets: rule
@@ -566,6 +580,7 @@ fn compile_pipeline_rule(
         );
 
         plans.push(RulePlan {
+            meta: compile_meta(rule),
             name,
             binds,
             lets: Vec::new(), // pipeline stages: `let` bindings not supported on stage chains (v1)

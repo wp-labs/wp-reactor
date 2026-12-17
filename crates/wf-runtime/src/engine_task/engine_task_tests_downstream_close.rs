@@ -72,6 +72,7 @@ fn make_intermediate_score_tasks() -> (
     let intermediate_notify = router.registry().get_notifier(target_name).unwrap();
 
     let upstream_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "semantic_project".into(),
         binds: vec![BindPlan {
@@ -219,6 +220,7 @@ fn make_intermediate_score_tasks() -> (
     };
 
     let downstream_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "window_risk".into(),
         binds: vec![BindPlan {
@@ -349,6 +351,7 @@ fn make_intermediate_score_band_tasks() -> (
     let intermediate_notify = router.registry().get_notifier(target_name).unwrap();
 
     let upstream_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "semantic_project".into(),
         binds: vec![BindPlan {
@@ -496,6 +499,7 @@ fn make_intermediate_score_band_tasks() -> (
     };
 
     let downstream_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "window_risk".into(),
         binds: vec![
@@ -711,6 +715,7 @@ fn make_filtered_bind_alias_match_task() -> (
     };
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "bind_alias_match".into(),
         binds: vec![

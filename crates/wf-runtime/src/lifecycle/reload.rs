@@ -50,10 +50,15 @@ impl Reactor {
                     .map(|rule| rule.executor.plan().clone())
                     .collect();
                 let snapshot_mode = ready.next_config.runtime.thresholds_snapshot.is_some();
+                let next_rule_catalog = crate::lifecycle::types::rule_catalog_from_rules(
+                    &ready.next_rules,
+                    ready.next_config.runtime.rule_shards,
+                );
                 let next_rules = ready.next_rules;
                 let next_intermediate_targets = ready.next_intermediate_targets.clone();
                 self.swap_rule_tasks(next_rules, next_intermediate_targets)
                     .await?;
+                *self.rule_catalog.write().unwrap_or_else(|e| e.into_inner()) = next_rule_catalog;
                 // 动态阈值：新规则生效后同步后台刷新表达式集合，并对既有槽位做
                 // 一次增量刷新（失败保留旧值，不阻断已应用的重载）。
                 crate::thresholds::sync_refreshable_thresholds(&threshold_plans);

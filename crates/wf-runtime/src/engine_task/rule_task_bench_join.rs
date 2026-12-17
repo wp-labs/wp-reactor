@@ -20,6 +20,7 @@ fn q13b_production_path_bench() {
 
     // q13b 形状：on-each + snapshot join（side_input）+ yield detail=fmt
     let mut plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q13b_bench_row".into(),
         binds: vec![BindPlan {
@@ -351,6 +352,7 @@ fn q13b_concurrent_lock_bench() {
     let mut execs = Vec::new();
     for _ in 0..THREADS {
         let mut plan = RulePlan {
+            meta: Default::default(),
             conv_window: None,
             name: "q13b_conc".into(),
             binds: vec![BindPlan {

@@ -171,6 +171,7 @@ fn bare_config(push_rx: mpsc::Receiver<RulePush>) -> RuleTaskConfig {
 
 fn bare_plan() -> wf_lang::plan::RulePlan {
     wf_lang::plan::RulePlan {
+        meta: Default::default(),
         name: "bare_rule".into(),
         binds: vec![],
         lets: vec![],

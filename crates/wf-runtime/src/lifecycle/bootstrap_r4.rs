@@ -460,6 +460,7 @@ fn base_plan() -> wf_lang::plan::RulePlan {
         BindPlan, EntityPlan, MatchPlan, RulePlan, ScorePlan, WindowSpec, YieldPlan,
     };
     RulePlan {
+        meta: Default::default(),
         name: "r4".into(),
         binds: vec![BindPlan {
             alias: "b".into(),

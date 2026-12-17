@@ -26,6 +26,9 @@ pub type ExprPlan = Expr;
 #[jumo(kind = "struct", domain = "Lang", module = "Lang.LangCompile")]
 pub struct RulePlan {
     pub name: String,
+    /// Compiled rule-level `meta { key = "value" }` metadata, preserved from
+    /// the AST so runtime/admin tooling can introspect loaded rules.
+    pub meta: std::collections::BTreeMap<String, String>,
     pub binds: Vec<BindPlan>,
     /// Per-event `let` bindings: evaluated once per event (on-each path), the
     /// bound value injected into the event's field map under `name`.

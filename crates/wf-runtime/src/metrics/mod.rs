@@ -126,6 +126,15 @@ struct HistogramSnapshot {
     sum_seconds: f64,
 }
 
+/// Non-draining per-rule runtime statistics for admin/control-plane queries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleRuntimeStats {
+    pub matches_total: u64,
+    pub instances: i64,
+    pub memory_bytes: i64,
+    pub emitted_total: u64,
+}
+
 /// A single metrics data point — lightweight key-value pairs for sink transport.
 #[derive(Debug, Clone, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Runtime", module = "Runtime.Metrics")]
@@ -485,6 +494,9 @@ pub struct RuntimeMetrics {
 
     rule_events_total: BTreeMap<String, AtomicU64>,
     rule_matches_total: BTreeMap<String, AtomicU64>,
+    /// Cumulative rule match count for non-draining admin queries (not exported
+    /// to the interval metrics snapshot).
+    rule_matches_cumulative_total: BTreeMap<String, AtomicU64>,
     /// Gauge, summed across a rule's shards via delta reports (P2b).
     rule_instances: BTreeMap<String, AtomicI64>,
     /// Gauge of estimated live-instance memory（`limits.max_memory` 会计值），
@@ -497,6 +509,8 @@ pub struct RuntimeMetrics {
     rule_stats_over_limit_total: BTreeMap<String, AtomicU64>,
 
     alert_emitted_total: BTreeMap<String, AtomicU64>,
+    /// Cumulative emitted-alert count for non-draining admin queries.
+    alert_emitted_cumulative_total: BTreeMap<String, AtomicU64>,
     /// 告警生命周期恢复事件发射数（`__wfu_status="resolved"` 的记录）。
     /// 是 `emitted_total` 的子集（resolved 也计入 emitted_total），单独导出便于
     /// 观察恢复率；未写 `resolve` 的规则恒为 0。

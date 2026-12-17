@@ -1454,9 +1454,8 @@ mod tests {
             )
             .unwrap()
         };
-        let one_batch_size = wf_engine::window::content_bytes(
-            &batch_for(1_000_000_000, "10.0.0.1", 80),
-        );
+        let one_batch_size =
+            wf_engine::window::content_bytes(&batch_for(1_000_000_000, "10.0.0.1", 80));
         let mut cfg = test_config();
         // 允许 2 批驻留（不是 usize::MAX），制造 max_window_bytes 驱逐压力。
         cfg.max_window_bytes = (one_batch_size * 2).into();
@@ -1517,11 +1516,7 @@ mod tests {
             .route("feed", batch_for(20_000_000_000, "10.0.0.4", 99))
             .await
             .unwrap();
-        assert_eq!(
-            win.batch_count(),
-            2,
-            "超出 over 的旧历史应重新可被内存驱逐"
-        );
+        assert_eq!(win.batch_count(), 2, "超出 over 的旧历史应重新可被内存驱逐");
         assert!(
             lookup
                 .join_lookup("lookback_tgt", "ip", &Value::Str("10.0.0.1".into()))

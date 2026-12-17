@@ -859,6 +859,7 @@ fn execute_close_yield_resolves_tracked_bind_alias_field() {
     match_plan.tracked_bind_aliases = HashSet::from(["c".into()]);
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "port_scan".into(),
         binds: vec![BindPlan {

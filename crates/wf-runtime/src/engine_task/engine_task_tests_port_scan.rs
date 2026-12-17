@@ -123,6 +123,7 @@ async fn port_scan_rule_triggers_close_alert() {
     };
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "port_scan".into(),
         binds: vec![BindPlan {

@@ -129,6 +129,7 @@ fn make_provider_join_task(
     let source_notify = router.registry().get_notifier(driver).unwrap();
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q13_provider_e2e".into(),
         binds: vec![BindPlan {
@@ -336,6 +337,7 @@ fn snapshot_join_buffer_target_gets_retention_pin() {
 
     // Q20 形状：bid 驱动 ⋈ auction 实体表 snapshot join。
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "snap_pin_e2e".into(),
         binds: vec![BindPlan {

@@ -53,6 +53,7 @@ fn make_conv_sink_task() -> (
         trigger_event_needed: false,
     };
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "conv_sink_rule".into(),
         binds: vec![BindPlan {
@@ -240,6 +241,7 @@ async fn conv_stage_emits_sealed_close_to_sink() {
         trigger_event_needed: false,
     };
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "conv_stage_rule".into(),
         binds: vec![],
@@ -387,6 +389,7 @@ fn conv_stage_test_executor() -> RuleExecutor {
         trigger_event_needed: false,
     };
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "conv_stage_rule".into(),
         binds: vec![],

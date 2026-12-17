@@ -747,6 +747,7 @@ fn stats_close_columnar_resolves_key_fields_in_entity_and_yield() {
     );
     // q18/q19 形态：match_plan.keys = []（stats 规则），键在 stats_plan.keys。
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q18_last_bid_stats".into(),
         binds: vec![BindPlan {

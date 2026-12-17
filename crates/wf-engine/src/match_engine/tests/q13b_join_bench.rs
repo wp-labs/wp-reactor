@@ -62,6 +62,7 @@ fn simple_match_plan() -> MatchPlan {
 /// detail=side_input.value（右窗富化）/ request_count 常量）。
 fn q13b_plan_rule(with_join: bool) -> RuleExecutor {
     let mut plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q13b_bench".into(),
         binds: vec![BindPlan {

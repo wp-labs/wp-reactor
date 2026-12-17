@@ -286,6 +286,78 @@ pub(crate) struct RunRule {
 }
 
 // ---------------------------------------------------------------------------
+// RuleCatalogEntry — runtime rule metadata exposed to admin API
+// ---------------------------------------------------------------------------
+
+/// Snapshot of one loaded runtime rule for read-only control-plane queries.
+#[derive(::jumo_derive::Jumo, Debug, Clone, PartialEq, Eq, Default)]
+#[jumo(
+    kind = "struct",
+    domain = "Runtime",
+    module = "Runtime.ReactorLifecycle"
+)]
+pub struct RuleCatalogEntry {
+    pub name: String,
+    /// `match` / `each` / `stats`.
+    pub kind: String,
+    /// Input windows referenced by event binds and joins (deduplicated, order kept).
+    pub input_windows: Vec<String>,
+    /// Output/yield target window.
+    pub output_window: String,
+    /// `yield target@vN` version if declared.
+    pub yield_version: Option<u32>,
+    /// Rule-level `meta { key = "value" }` entries.
+    pub meta: std::collections::BTreeMap<String, String>,
+    /// Configured rule shard count.
+    pub rule_shards: usize,
+    /// Runtime stats snapshot (zeros until metrics record activity).
+    pub matches_total: u64,
+    pub instances: i64,
+    pub memory_bytes: i64,
+    pub emitted_total: u64,
+}
+
+pub(crate) fn rule_catalog_from_rules(
+    rules: &[RunRule],
+    rule_shards: usize,
+) -> Vec<RuleCatalogEntry> {
+    rules
+        .iter()
+        .map(|rule| {
+            let plan = rule.executor.plan();
+            let mut input_windows = Vec::new();
+            for bind in &plan.binds {
+                if !input_windows.contains(&bind.window) {
+                    input_windows.push(bind.window.clone());
+                }
+            }
+            for join in &plan.joins {
+                if !input_windows.contains(&join.right_window) {
+                    input_windows.push(join.right_window.clone());
+                }
+            }
+            let kind = if plan.stats_plan.is_some() {
+                "stats"
+            } else if plan.each_plan.is_some() {
+                "each"
+            } else {
+                "match"
+            };
+            RuleCatalogEntry {
+                name: plan.name.clone(),
+                kind: kind.to_string(),
+                input_windows,
+                output_window: plan.yield_plan.target.clone(),
+                yield_version: plan.yield_plan.version,
+                meta: plan.meta.clone(),
+                rule_shards,
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // BootstrapData — compiled artifacts from config-loading phase
 // ---------------------------------------------------------------------------
 

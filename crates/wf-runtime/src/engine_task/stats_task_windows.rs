@@ -318,6 +318,7 @@ fn make_q12_task_sharded(
     };
     // detail = fmt("{} {}", b.sip, stat.value(final(bid_count)))
     let rp = wf_lang::plan::RulePlan {
+        meta: Default::default(),
         name: "q12_stats".into(),
         binds: vec![BindPlan {
             alias: "b".into(),

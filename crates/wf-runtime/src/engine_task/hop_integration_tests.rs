@@ -170,6 +170,7 @@ fn make_hop_task(
     };
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "hop_rule".into(),
         binds: vec![BindPlan {

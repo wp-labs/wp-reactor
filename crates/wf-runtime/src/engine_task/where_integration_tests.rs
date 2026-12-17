@@ -156,6 +156,7 @@ fn make_join_where_task() -> (
     };
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "join_where".into(),
         binds: vec![BindPlan {
@@ -303,6 +304,7 @@ fn make_dual_join_task() -> (
         emit_at: None,
     };
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "dual_join".into(),
         binds: vec![BindPlan {
@@ -777,6 +779,7 @@ fn make_key_join_task() -> (
         trigger_event_needed: true,
     };
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "key_join_gate".into(),
         binds: vec![BindPlan {
@@ -986,6 +989,7 @@ fn make_each_join_where_task() -> (
     let source_notify = router.registry().get_notifier(driver).unwrap();
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "each_join_where".into(),
         binds: vec![BindPlan {
@@ -1157,6 +1161,7 @@ fn make_interval_join_task() -> (
     };
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "interval_join".into(),
         binds: vec![BindPlan {

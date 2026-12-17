@@ -67,6 +67,7 @@ fn empty_router() -> Arc<Router> {
 
 pub(super) fn minimal_plan() -> RulePlan {
     RulePlan {
+        meta: Default::default(),
         name: "r4_rule".into(),
         binds: vec![],
         lets: vec![],
@@ -280,6 +281,7 @@ pub(super) fn machine_rule() -> (RulePlan, CepStateMachine) {
         trigger_event_needed: false,
     };
     let plan = RulePlan {
+        meta: Default::default(),
         name: "r4_machine".into(),
         binds: vec![wf_lang::plan::BindPlan {
             alias: "fail".into(),

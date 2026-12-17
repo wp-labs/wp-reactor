@@ -16,9 +16,10 @@ pub async fn run_metrics_task(
 ) -> RuntimeResult<()> {
     wf_info!(
         sys,
-        listen = %config.prometheus_listen,
         interval = %config.report_interval,
-        "metrics exporter started"
+        prometheus_listen = %config.prometheus_listen,
+        "{}",
+        metrics_startup_notice()
     );
 
     metrics.sample_windows(&router);
@@ -108,4 +109,24 @@ pub async fn run_metrics_task(
         );
     }
     Ok(())
+}
+
+/// Startup log text for the metrics task. `prometheus_listen` is a reserved
+/// field: no HTTP `/metrics` listener is bound. Kept as a function so tests can
+/// assert the wording stays consistent with docs/behaviour.
+pub(crate) fn metrics_startup_notice() -> &'static str {
+    "metrics collector started (prometheus_listen is reserved: no HTTP /metrics listener is started; export metrics via [metrics.monitor] sinks)"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_notice_does_not_claim_prometheus_listening() {
+        let notice = metrics_startup_notice();
+        assert!(notice.contains("no HTTP /metrics listener is started"));
+        assert!(notice.contains("prometheus_listen is reserved"));
+        assert!(notice.contains("[metrics.monitor]"));
+    }
 }

@@ -126,6 +126,7 @@ fn metrics() -> Arc<RuntimeMetrics> {
 
 fn base_plan(name: &str) -> RulePlan {
     RulePlan {
+        meta: Default::default(),
         name: name.into(),
         binds: vec![BindPlan {
             alias: "b".into(),

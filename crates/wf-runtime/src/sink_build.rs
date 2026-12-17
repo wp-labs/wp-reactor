@@ -261,11 +261,7 @@ async fn build_sink_runtimes(
         let mut raw_handles = Vec::with_capacity(handle_count);
         for replica_idx in 0..handle_count {
             let mut build_ctx = if handle_count > 1 {
-                SinkBuildCtx::new_with_replica(
-                    ctx.work_root.clone(),
-                    replica_idx,
-                    handle_count,
-                )
+                SinkBuildCtx::new_with_replica(ctx.work_root.clone(), replica_idx, handle_count)
             } else {
                 ctx.clone()
             };
@@ -801,7 +797,9 @@ file = "resolved.jsonl"
             _spec: &wp_connector_api::SinkSpec,
             _ctx: &SinkBuildCtx,
         ) -> wp_connector_api::SinkResult<wp_connector_api::SinkHandle> {
-            let attempt = self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let attempt = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if attempt == self.fail_on {
                 return Err(wp_connector_api::SinkReason::sink("boom"));
             }

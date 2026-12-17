@@ -197,6 +197,7 @@ fn stats_row_fields_none_without_row_measures() {
 
 fn minimal_rule_plan(name: &str) -> RulePlan {
     RulePlan {
+        meta: Default::default(),
         name: name.into(),
         binds: vec![BindPlan {
             alias: "b".into(),

@@ -295,6 +295,7 @@ fn make_task_inner(
     };
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "test_rule".into(),
         binds: vec![BindPlan {
@@ -454,6 +455,7 @@ fn make_pipeline_stage_task_opts(
         trigger_event_needed: false,
     };
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "__wf_pipe_pipe_s1".into(),
         binds: vec![BindPlan {
@@ -544,6 +546,7 @@ fn make_each_task_with_bind_filter(
     let schema = test_schema();
     let (win_arc, notify_arc) = make_window("auth_events", &schema, usize::MAX);
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "each_rule".into(),
         binds: vec![BindPlan {

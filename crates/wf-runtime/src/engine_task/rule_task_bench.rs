@@ -79,6 +79,7 @@ fn bid_batch(n: usize) -> RecordBatch {
 /// bid_mod（5 个 Field + 1 个 mod BinOp））——executor 与边缘对拍共用。
 fn q13a_plan_rule_plan() -> RulePlan {
     RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q13a_bench".into(),
         binds: vec![BindPlan {

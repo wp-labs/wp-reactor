@@ -82,6 +82,7 @@ fn make_filtered_match_task() -> (
     };
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "filtered_match".into(),
         binds: vec![BindPlan {
@@ -165,6 +166,7 @@ fn make_filtered_each_task() -> (
     let schema = filtered_schema();
     let (win_arc, notify_arc) = make_window("auth_events", &schema, usize::MAX);
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "filtered_each".into(),
         binds: vec![BindPlan {
@@ -310,6 +312,7 @@ fn make_window_has_match_task() -> (
     };
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "window_has_match".into(),
         binds: vec![BindPlan {

@@ -90,6 +90,7 @@ fn make_filtered_close_config() -> (
     };
 
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "filtered_close".into(),
         binds: vec![BindPlan {

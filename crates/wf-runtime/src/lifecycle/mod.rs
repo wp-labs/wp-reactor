@@ -32,6 +32,7 @@ use crate::metrics::{MonitorFilter, RuntimeMetrics, maybe_build_metrics};
 // Re-export public API
 pub use crate::hot_reload::{PreparedRuleReload, ReloadPreparation, prepare_reload};
 pub use signal::{ShutdownTrigger, wait_for_signal};
+pub use types::RuleCatalogEntry;
 
 // `ReloadOutcome`, `ReloadRequest`, and `RuntimeControlHandle` are defined as
 // `pub` items in this module below; they are reachable from the crate root as
@@ -153,6 +154,10 @@ pub enum ReloadRequest {
 pub struct RuntimeControlHandle {
     tx: mpsc::Sender<ReloadRequest>,
     cancel: CancellationToken,
+    #[jumo(skip)]
+    rule_catalog: Arc<std::sync::RwLock<Vec<RuleCatalogEntry>>>,
+    #[jumo(skip)]
+    metrics: Option<Arc<RuntimeMetrics>>,
 }
 
 impl RuntimeControlHandle {
@@ -222,7 +227,34 @@ impl RuntimeControlHandle {
     /// Intended for tests and embedders that drive their own control loop.
     /// Normal callers obtain a handle via [`Reactor::control_handle`].
     pub fn new(tx: mpsc::Sender<ReloadRequest>, cancel: CancellationToken) -> Self {
-        Self { tx, cancel }
+        Self {
+            tx,
+            cancel,
+            rule_catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
+            metrics: None,
+        }
+    }
+
+    /// Current runtime rule catalog (read-only snapshot), including rule
+    /// metadata and non-draining runtime stats when metrics are enabled.
+    pub fn rules(&self) -> Vec<RuleCatalogEntry> {
+        let mut entries = self
+            .rule_catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(metrics) = &self.metrics {
+            let stats = metrics.rule_runtime_stats();
+            for entry in &mut entries {
+                if let Some(value) = stats.get(&entry.name) {
+                    entry.matches_total = value.matches_total;
+                    entry.instances = value.instances;
+                    entry.memory_bytes = value.memory_bytes;
+                    entry.emitted_total = value.emitted_total;
+                }
+            }
+        }
+        entries
     }
 }
 
@@ -291,6 +323,7 @@ pub struct Reactor {
     /// Sender half kept so [`control_handle`] can clone it on demand.
     control_tx: mpsc::Sender<ReloadRequest>,
     external_runtime: Option<std::sync::Arc<crate::external::ExternalRuntime>>,
+    pub(crate) rule_catalog: Arc<std::sync::RwLock<Vec<RuleCatalogEntry>>>,
 }
 
 impl Reactor {
@@ -471,6 +504,10 @@ impl Reactor {
         let plans: Vec<_> = data.rules.iter().map(|r| r.executor.plan()).collect();
         let pipe_registry = bootstrap::build_pipe_registry(&plans, &data.schemas);
 
+        let rule_catalog = Arc::new(std::sync::RwLock::new(types::rule_catalog_from_rules(
+            &data.rules,
+            config.runtime.rule_shards,
+        )));
         let rule_group = spawn_rule_tasks(
             data.rules,
             &data.router,
@@ -577,6 +614,7 @@ impl Reactor {
             control_rx,
             control_tx,
             external_runtime: data.external_runtime,
+            rule_catalog,
         })
     }
 
@@ -587,6 +625,8 @@ impl Reactor {
         RuntimeControlHandle {
             tx: self.control_tx.clone(),
             cancel: self.cancel.clone(),
+            rule_catalog: Arc::clone(&self.rule_catalog),
+            metrics: self.metrics.clone(),
         }
     }
 

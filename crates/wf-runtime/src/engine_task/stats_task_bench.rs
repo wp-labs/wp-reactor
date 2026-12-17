@@ -80,6 +80,7 @@ fn q17_stats_plan() -> StatsPlan {
 
 fn q17_rule_plan() -> wf_lang::plan::RulePlan {
     wf_lang::plan::RulePlan {
+        meta: Default::default(),
         name: "q17_framework_bench".into(),
         binds: vec![BindPlan {
             alias: "b".into(),

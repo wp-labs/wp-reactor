@@ -731,6 +731,7 @@ fn stats_close_rule_executor_const_detail() -> wf_engine::match_engine::RuleExec
     use wf_lang::ast::MatchMode;
     use wf_lang::plan::{BindPlan, EntityPlan, MatchPlan, ScorePlan, YieldField, YieldPlan};
     let plan = wf_lang::plan::RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q18_last_bid_stats".into(),
         binds: vec![BindPlan {
@@ -833,6 +834,7 @@ fn stats_close_rule_executor() -> wf_engine::match_engine::RuleExecutor {
     use wf_lang::ast::MatchMode;
     use wf_lang::plan::{BindPlan, EntityPlan, MatchPlan, ScorePlan, YieldField, YieldPlan};
     let plan = wf_lang::plan::RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q18_last_bid_stats".into(),
         binds: vec![BindPlan {

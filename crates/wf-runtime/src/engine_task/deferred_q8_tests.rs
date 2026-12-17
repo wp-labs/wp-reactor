@@ -97,6 +97,7 @@ fn make_q8_task() -> (
         args: vec![arg, Expr::Number(10.0)],
     };
     let rule_plan = RulePlan {
+        meta: Default::default(),
         conv_window: None,
         name: "q8_deferred_e2e".into(),
         binds: vec![BindPlan {

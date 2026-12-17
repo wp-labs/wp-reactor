@@ -1712,6 +1712,7 @@ mod tests {
             tracked_bind_fields: HashMap::new(),
         };
         let plan = super::RulePlan {
+            meta: Default::default(),
             name: "q18".into(),
             binds: vec![BindPlan {
                 alias: "b".into(),

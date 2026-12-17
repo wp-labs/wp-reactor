@@ -1239,6 +1239,7 @@ mod tests {
 
     fn minimal_plan(name: &str, target: &str) -> RulePlan {
         RulePlan {
+            meta: Default::default(),
             conv_window: None,
             name: name.into(),
             binds: vec![],

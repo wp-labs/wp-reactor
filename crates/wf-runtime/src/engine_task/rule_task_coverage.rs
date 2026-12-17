@@ -384,6 +384,7 @@ fn alias_accepts_uses_columnar_mask() {
 
 fn minimal_plan() -> wf_lang::plan::RulePlan {
     wf_lang::plan::RulePlan {
+        meta: Default::default(),
         name: "coverage_rule".into(),
         binds: vec![],
         lets: vec![],
