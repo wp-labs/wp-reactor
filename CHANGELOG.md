@@ -4,6 +4,21 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.21.0] — 2026-12-17
+
+### Added
+
+- **内置 UDP sink 支持**：升级 `wp-core-connectors 0.13`，迁入自有 UDP 输出
+  （`kind = "udp"`，支持 `addr` / `port` / `fmt` / `send_buffer_size`）。每条记录发送一个
+  独立 datagram，与 `tcp` / `syslog` / `file` 一致追加 `wp_oml_name` 元字段；运行期引擎与
+  连接器模板生成均已注册。
+
+### Changed
+
+- **TCP/TLS sink 连接可靠性提升**：新增 `max_connection_age_secs` 按连接寿命主动重建连接
+  （TLS sink 默认 24 小时、纯文本默认关闭），对端断链后自动退避重连，并启用 TCP keepalive
+  缩短半开连接发现窗口。
+
 ## [2.20.0] — 2026-12-17
 
 ### Added
