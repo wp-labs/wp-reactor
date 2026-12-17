@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn expand_string_resolves_sec_vars_from_context() {
+    let mut explicit = std::collections::HashMap::new();
+    explicit.insert("SEC_WP_GIT_USER".to_string(), "ci-user".to_string());
+    let ctx = ConfigVarContext::from_explicit_vars(explicit);
+    let expanded = expand_string("https://${SEC_WP_GIT_USER}@git.example.com/repo.git", &ctx)
+        .expect("expand sec var");
+    assert_eq!(expanded, "https://ci-user@git.example.com/repo.git");
+}
+
+#[test]
 fn simple_expand_and_resolve_apis_return_plain_values() {
     let value: TomlValue = toml::from_str(
         r#"

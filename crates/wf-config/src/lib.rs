@@ -34,5 +34,6 @@ pub use source::SourceConfig;
 pub use types::{ByteSize, DistMode, EvictPolicy, HumanDuration, LatePolicy};
 pub use vars::{
     ConfigVarContext, ExpandedToml, SourceAtom, TracedValue, VarsError, VarsReason, VarsResult,
+    expand_string,
 };
 pub use window::WindowConfig;

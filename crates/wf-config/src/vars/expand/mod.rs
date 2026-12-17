@@ -52,6 +52,11 @@ pub fn expand_value(value: &TomlValue, ctx: &ConfigVarContext) -> VarsResult<Tom
     Ok(expanded)
 }
 
+/// Expand `${VAR}` / `${VAR:default}` placeholders in a single string.
+pub fn expand_string(input: &str, ctx: &ConfigVarContext) -> VarsResult<String> {
+    expand_template(input, |ident| Ok(ctx.resolve_external_var(ident)))
+}
+
 pub fn expand_toml(source: &str, ctx: &ConfigVarContext, strip_vars: bool) -> VarsResult<String> {
     preprocess_toml(source, ctx, strip_vars)
 }

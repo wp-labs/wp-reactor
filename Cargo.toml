@@ -38,6 +38,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 tracing-appender = "0.2"
 orion-error = { version = "0.9", features = ["derive", "serde_json", "toml", "tracing"] }
+orion-sec = "0.7"
 derive_more = { version = "2.1", features = ["from"] }
 thiserror = "2.0"
 sha2 = "0.11"
