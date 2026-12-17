@@ -4,6 +4,18 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.18.0] — 2026-12-17
+
+### Added
+
+- **`[project_remote]` 支持私有 HTTP(S) 仓库认证**：可配置 `username` 与 `password`
+  （Gitea access token 可作为 password，`token` 为别名）；双仓库模式下 `models` /
+  `infra` 组可逐字段覆盖顶层凭据。凭据只通过 git2 凭据回调传递，不会写入 remote URL、
+  序列化输出或 `Debug` 日志；配置中的 `${SEC_*}` 占位符可通过受保护的
+  `.wfusion/sec_key.toml`（兼容 `.warp_parse/sec_key.toml`）注入。
+- `ConfigVarContext` 加载 orion-sec 受保护字典，并为 `Debug` 输出增加 `SEC_*`
+  与 URL 内嵌凭据脱敏；新增 `expand_string` 公共 API 用于单个字符串的变量展开。
+
 ## [2.17.1] — 2026-12-12
 
 ### 维护
