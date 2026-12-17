@@ -30,7 +30,7 @@ fn warm_loads_rows_into_store() {
     content.push_str("t_ok_b,qps,0,60000000000,1.0,10.0,100.0\n");
     let rel = write_csv(&dir, &content);
 
-    let r = warm_baseline_history(Some(&rel), 8, true, None, &dir);
+    let r = warm_baseline_history(Some(&rel), 8, true, None, 1e-9, &dir);
     assert!(r.is_ok(), "warm 应成功: {r:?}");
     let st = wf_engine::baseline::store();
     assert_eq!(st.window_count("t_ok_a", "qps"), 2);
@@ -46,7 +46,7 @@ fn warm_missing_required_column_errors() {
     let content = "entity,metric,win_start,win_end,n,sum\nsvc_a,qps,0,1,1.0,2.0\n";
     let rel = write_csv(&dir, content);
     assert!(
-        warm_baseline_history(Some(&rel), 8, true, None, &dir).is_err(),
+        warm_baseline_history(Some(&rel), 8, true, None, 1e-9, &dir).is_err(),
         "缺 sum_sq 列应报错（防静默空历史）"
     );
 }
@@ -59,7 +59,7 @@ fn warm_skips_empty_key_rows_and_accepts_bom() {
         header = header()
     );
     let rel = write_csv(&dir, &content);
-    assert!(warm_baseline_history(Some(&rel), 8, true, None, &dir).is_ok());
+    assert!(warm_baseline_history(Some(&rel), 8, true, None, 1e-9, &dir).is_ok());
     let st = wf_engine::baseline::store();
     assert_eq!(st.window_count("t_emp_a", "qps"), 1, "BOM 头仍应解析");
     assert_eq!(st.window_count("", ""), 0, "空键行应跳过");
@@ -67,7 +67,7 @@ fn warm_skips_empty_key_rows_and_accepts_bom() {
 
 #[test]
 fn warm_none_path_is_noop() {
-    assert!(warm_baseline_history(None, 8, true, None, Path::new(".")).is_ok());
+    assert!(warm_baseline_history(None, 8, true, None, 1e-9, Path::new(".")).is_ok());
 }
 
 // ---- resolve_baseline_phase（相位配置校验，纯函数，无全局副作用） -----------
@@ -123,4 +123,13 @@ fn resolve_phase_allows_period_equals_bucket() {
     let p = resolve_baseline_phase(&Some(hd(60)), &Some(hd(60))).expect("period==bucket 合法");
     let ph = p.expect("单格周期");
     assert_eq!(ph.period_nanos, ph.bucket_nanos);
+}
+
+#[test]
+fn resolve_sigma_floor_accepts_positive_and_rejects_invalid() {
+    assert!((resolve_baseline_sigma_floor(0.5).expect("positive ok") - 0.5).abs() < 1e-12);
+    assert!(resolve_baseline_sigma_floor(0.0).is_err());
+    assert!(resolve_baseline_sigma_floor(-1.0).is_err());
+    assert!(resolve_baseline_sigma_floor(f64::NAN).is_err());
+    assert!(resolve_baseline_sigma_floor(f64::INFINITY).is_err());
 }

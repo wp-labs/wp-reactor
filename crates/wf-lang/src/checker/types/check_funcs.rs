@@ -1570,24 +1570,40 @@ fn check_misc_func(
             }
         }
         "baseline_dev" => {
-            // 近端 B judge：baseline_dev(entity, metric, value) → z-score。
-            // 参数 0/1 为隔离键字段（Chars/可转字符串），参数 2 数值。
-            if args.len() != 3 {
+            // 近端 B judge：baseline_dev(entity, metric, value[, event_time]) → z-score。
+            // 参数 0/1 为隔离键字段（Chars/可转字符串），参数 2 数值；
+            // 可选第 4 参为相位折桶用事件时间表达式（数值 / time 字段）。
+            if !(3..=4).contains(&args.len()) {
                 errors.push(rule_error(
                     rule_name,
-                    "baseline_dev() requires exactly 3 arguments: (entity, metric, value)"
+                    "baseline_dev() requires 3 or 4 arguments: (entity, metric, value[, event_time])"
                         .to_string(),
                 ));
-            } else if let Some(t) = infer_type(&args[2], scope)
-                && !is_numeric(&t)
-            {
-                errors.push(rule_error(
-                    rule_name,
-                    format!(
-                        "baseline_dev() third argument (value) must be numeric, got {:?}",
-                        t
-                    ),
-                ));
+            } else {
+                if let Some(t) = infer_type(&args[2], scope)
+                    && !is_numeric(&t)
+                {
+                    errors.push(rule_error(
+                        rule_name,
+                        format!(
+                            "baseline_dev() third argument (value) must be numeric, got {:?}",
+                            t
+                        ),
+                    ));
+                }
+                if args.len() == 4
+                    && let Some(t) = infer_type(&args[3], scope)
+                    && !is_numeric(&t)
+                    && !matches!(t, ValType::Base(BaseType::Time))
+                {
+                    errors.push(rule_error(
+                        rule_name,
+                        format!(
+                            "baseline_dev() fourth argument (event_time) must be numeric or time, got {:?}",
+                            t
+                        ),
+                    ));
+                }
             }
         }
         "coalesce" => {

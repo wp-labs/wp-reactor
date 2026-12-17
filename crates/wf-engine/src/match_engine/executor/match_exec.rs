@@ -8,6 +8,7 @@ use crate::alert::{
     OutputRecord,
 };
 use crate::error::CoreResult;
+use crate::match_engine::cep::eval::with_eval_event_time_nanos;
 use crate::match_engine::cep::{
     Event, FieldSource, MatchedContext, Value, WindowLookup, eval_field_value, field_ref_name,
     value_to_string,
@@ -153,7 +154,7 @@ impl RuleExecutor {
         }
         // Post-join `where`: strict — false/None (e.g. join miss leaves the
         // joined field absent) suppresses the output (INNER JOIN semantics).
-        if !self.where_ok(&ctx) {
+        if !with_eval_event_time_nanos(Some(matched.event_time_nanos), || self.where_ok(&ctx)) {
             return Ok(None);
         }
         self.build_match_alert(matched, &ctx, emit_time_nanos)

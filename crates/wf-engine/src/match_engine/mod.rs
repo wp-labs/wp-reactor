@@ -30,7 +30,9 @@ pub(crate) mod cep {
     };
     pub(crate) mod eval {
         #[allow(unused_imports)]
-        pub(crate) use wf_cep::cep::eval::{eval_expr, eval_expr_ext, values_equal};
+        pub(crate) use wf_cep::cep::eval::{
+            eval_expr, eval_expr_ext, values_equal, with_eval_event_time_nanos,
+        };
         pub(crate) mod cmp {
             pub(crate) use wf_cep::cep::eval::cmp::{apply_fmt_template, timestamp_nanos_to_utc};
         }

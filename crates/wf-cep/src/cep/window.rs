@@ -18,6 +18,7 @@ use wf_lang::ast::{CloseMode, FiringEmit};
 use wf_lang::plan::{ExceedAction, LimitsPlan, MatchPlan, WindowSpec};
 
 use super::close::evidence_time_range;
+use super::eval::with_eval_event_time_nanos;
 use super::key::{InstanceKey, ScopeKey, flatten_scope_values};
 use super::seq::{SeqRuntime, consec_broken, scan_negations};
 use super::state::{AliasState, Instance, snapshot_bind_data};
@@ -995,6 +996,9 @@ impl CepStateMachine {
             Some(ws) => InstanceKey::fixed(skey, ws),
             None => InstanceKey::sliding(skey),
         };
+        // 相位折桶用事件时间：仅在窗口 schema 声明了 time 字段时注入（未声明 → 交给
+        // baseline_dev 的 event_time 兼容回退 / 全桶并集，不把 0 当成合法时间）。
+        let eval_event_time = self.time_field.is_some().then_some(now_nanos);
         // 2. Get or create instance (with limits check)
         let is_new = !self.instances.contains_key(&instance_key);
         // N1: 本次调用是否持有共享实例槽位（见 `admit_new_instance`）——推进期
@@ -1083,75 +1087,83 @@ impl CepStateMachine {
             episodes_dropped: &mut self.episodes_dropped,
         };
         // 2b. Chain semantics: negation scan + strict adjacency.
-        if let Some(result) = chain_break_phase(
-            &mut view,
-            instance,
-            self.seq_meta.as_ref(),
-            plan,
-            alias,
-            event,
-            now_nanos,
-            windows,
-            row,
-            masks,
-            window_start,
-            &instance_key,
-        ) {
+        if let Some(result) = with_eval_event_time_nanos(eval_event_time, || {
+            chain_break_phase(
+                &mut view,
+                instance,
+                self.seq_meta.as_ref(),
+                plan,
+                alias,
+                event,
+                now_nanos,
+                windows,
+                row,
+                masks,
+                window_start,
+                &instance_key,
+            )
+        }) {
             return step_outcome(result, None);
         }
         // 3. Accumulate close steps (if any) — happens on every event
         if !plan.close_steps.is_empty() {
-            accumulate_close_steps(
-                alias,
-                event,
-                now_nanos,
-                plan,
-                &mut instance.close_step_states,
-                windows,
-                &mut instance.baselines,
-                row,
-                masks,
-            );
+            with_eval_event_time_nanos(eval_event_time, || {
+                accumulate_close_steps(
+                    alias,
+                    event,
+                    now_nanos,
+                    plan,
+                    &mut instance.close_step_states,
+                    windows,
+                    &mut instance.baselines,
+                    row,
+                    masks,
+                )
+            });
         }
         // 3b. Any-mode (unordered co-occurrence): evaluate all steps in parallel and
         // fire once every step has satisfied its threshold, regardless of order.
         if plan.match_mode == wf_lang::ast::MatchMode::Any {
             return step_outcome(
-                advance_any_mode(
-                    &mut view,
-                    instance,
-                    alias,
-                    event,
-                    now_nanos,
-                    windows,
-                    row,
-                    masks,
-                    skey,
-                    &instance_key,
-                    window_start,
-                    trigger,
-                ),
+                with_eval_event_time_nanos(eval_event_time, || {
+                    advance_any_mode(
+                        &mut view,
+                        instance,
+                        alias,
+                        event,
+                        now_nanos,
+                        windows,
+                        row,
+                        masks,
+                        skey,
+                        &instance_key,
+                        window_start,
+                        trigger,
+                    )
+                }),
                 None,
             );
         }
 
         let mut progress = None;
-        let result = match step_phase(
-            &mut view,
-            instance,
-            alias,
-            event,
-            now_nanos,
-            windows,
-            row,
-            masks,
-            skey,
-            capture_progress,
-            self.seq_meta.as_ref(),
-            window_start,
-            &instance_key,
-            &mut progress,
-        ) {
+        let result = match with_eval_event_time_nanos(eval_event_time, || {
+            step_phase(
+                &mut view,
+                instance,
+                alias,
+                event,
+                now_nanos,
+                windows,
+                row,
+                masks,
+                skey,
+                capture_progress,
+                self.seq_meta.as_ref(),
+                window_start,
+                &instance_key,
+                &mut progress,
+            )
+        }) {
             Some(result) => result,
             None => emit_phase(
                 &mut view,

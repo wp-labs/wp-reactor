@@ -83,6 +83,11 @@ pub struct RuntimeConfig {
     /// 近端 B 相位桶宽（须 ≤ period 且 >0；与 `baseline_history_phase_period` 成对）。
     #[serde(default)]
     pub baseline_history_phase_bucket: Option<HumanDuration>,
+    /// 近端 B：零方差突增时的最小标准差下界（默认 1e-9；须有限且 >0）。
+    /// 历史基线 σ≈0 且 `value != μ` 时用 `(value - μ) / sigma_floor` 作为偏离，
+    /// 避免将稀疏零基线突增静默判为 0 偏离（issue #33）。
+    #[serde(default = "default_baseline_sigma_floor")]
+    pub baseline_history_sigma_floor: f64,
     /// 运行期阈值快照（`docs/design/dynamic-thresholds.md` §6）：
     /// `{"<service>|<arg>": <number>}`。给出时**不再**访问后端，全部动态阈值都从
     /// 文件取；缺 key 即启动失败（不做静默回退，否则对拍会“看起来通过”）。
@@ -115,6 +120,10 @@ fn default_rule_shards() -> usize {
 
 fn default_baseline_k() -> usize {
     8
+}
+
+fn default_baseline_sigma_floor() -> f64 {
+    1e-9
 }
 
 fn default_true() -> bool {

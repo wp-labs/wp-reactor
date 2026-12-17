@@ -22,6 +22,12 @@ use std::sync::{Mutex, OnceLock};
 /// 默认每键保留窗口数。
 pub const DEFAULT_K: usize = 8;
 
+/// 默认最小标准差下界（零方差突增时作为分母，避免除零与静默漏报）。
+pub const DEFAULT_SIGMA_FLOOR: f64 = 1e-9;
+
+/// 零方差判定的数值容差（`sigma <= EPS` 或 `|value - μ| <= EPS` 视为相等）。
+const ZERO_SIGMA_EPS: f64 = 1e-9;
+
 /// 相位折叠参数：`phase(ts) = (ts mod period) div bucket`（epoch 折叠，无时区）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Phase {
@@ -77,6 +83,9 @@ pub struct BaselineStore {
     k: usize,
     decay: bool,
     phase: Option<Phase>,
+    /// 零方差（`sigma <= 1e-9`）但 `value != μ` 时使用的分母下界。
+    /// 配置非法（非有限 / ≤0）时回退 [`DEFAULT_SIGMA_FLOOR`]。
+    sigma_floor: f64,
     inner: Mutex<EntityMap>,
 }
 
@@ -94,6 +103,7 @@ impl BaselineStore {
             k: k.max(1),
             decay: false,
             phase: None,
+            sigma_floor: DEFAULT_SIGMA_FLOOR,
             inner: Mutex::new(HashMap::new()),
         }
     }
@@ -104,6 +114,7 @@ impl BaselineStore {
             k: k.max(1),
             decay: true,
             phase: None,
+            sigma_floor: DEFAULT_SIGMA_FLOOR,
             inner: Mutex::new(HashMap::new()),
         }
     }
@@ -119,8 +130,20 @@ impl BaselineStore {
             k: k.max(1),
             decay,
             phase,
+            sigma_floor: DEFAULT_SIGMA_FLOOR,
             inner: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 配置零方差突增时的最小标准差下界（非法值回退默认）。
+    pub fn with_sigma_floor(mut self, sigma_floor: f64) -> Self {
+        self.sigma_floor = sanitize_sigma_floor(sigma_floor);
+        self
+    }
+
+    /// 当前使用的 `sigma_floor`（诊断/单测）。
+    pub fn sigma_floor(&self) -> f64 {
+        self.sigma_floor
     }
 
     /// 当前每键窗口容量（诊断/单测）。
@@ -304,7 +327,11 @@ impl BaselineStore {
     }
 
     /// z-score：`value` 相对该键（`at` 折叠相位）基线（μ/σ）的偏离。
-    /// 无基线 → None；非有限值 → None；σ≈0 → 0.0（无离散时不判离群，防除零）。
+    /// 无基线 → None；非有限值 → None。
+    ///
+    /// 零方差语义（issue #33）：`sigma <= 1e-9` 时
+    /// - `|value - μ| <= 1e-9`（无变化）→ `0.0`；
+    /// - 否则（零基线突增/突降）→ `(value - μ) / sigma_floor`，不再静默返回 `0.0`。
     pub fn deviation_at(
         &self,
         entity: &str,
@@ -316,15 +343,27 @@ impl BaselineStore {
             return None;
         }
         let (_, mu, sigma) = self.summary_at(entity, metric, at)?;
-        if sigma <= 1e-9 {
-            return Some(0.0);
+        let diff = value - mu;
+        if sigma <= ZERO_SIGMA_EPS {
+            if diff.abs() <= ZERO_SIGMA_EPS {
+                return Some(0.0);
+            }
+            return Some(diff / self.sigma_floor);
         }
-        Some((value - mu) / sigma)
+        Some(diff / sigma.max(self.sigma_floor))
     }
 
     /// 相位关闭时的便捷形态（等价 `deviation_at(.., None)`）。
     pub fn deviation(&self, entity: &str, metric: &str, value: f64) -> Option<f64> {
         self.deviation_at(entity, metric, value, None)
+    }
+}
+
+fn sanitize_sigma_floor(sigma_floor: f64) -> f64 {
+    if sigma_floor.is_finite() && sigma_floor > 0.0 {
+        sigma_floor
+    } else {
+        DEFAULT_SIGMA_FLOOR
     }
 }
 
@@ -338,17 +377,34 @@ static STORE: OnceLock<BaselineStore> = OnceLock::new();
 /// 窗口容量 K 与是否半衰期加权合并）。若已被使用（测试先初始化）返回 false，
 /// 保持既有实例。
 pub fn install(k: usize, decay: bool) -> bool {
+    install_with_sigma_floor(k, decay, DEFAULT_SIGMA_FLOOR)
+}
+
+/// 安装无相位共享 store 并配置零方差 `sigma_floor`。
+pub fn install_with_sigma_floor(k: usize, decay: bool, sigma_floor: f64) -> bool {
     let store = if decay {
-        BaselineStore::decaying(k)
+        BaselineStore::decaying(k).with_sigma_floor(sigma_floor)
     } else {
-        BaselineStore::new(k)
+        BaselineStore::new(k).with_sigma_floor(sigma_floor)
     };
     STORE.set(store).is_ok()
 }
 
 /// 安装带相位的共享 store（见 [`Phase`]；`install` 的无相位特例）。
 pub fn install_phased(k: usize, decay: bool, phase: Phase) -> bool {
-    STORE.set(BaselineStore::phased(k, decay, phase)).is_ok()
+    install_phased_with_sigma_floor(k, decay, phase, DEFAULT_SIGMA_FLOOR)
+}
+
+/// 安装带相位的共享 store 并配置零方差 `sigma_floor`。
+pub fn install_phased_with_sigma_floor(
+    k: usize,
+    decay: bool,
+    phase: Phase,
+    sigma_floor: f64,
+) -> bool {
+    STORE
+        .set(BaselineStore::phased(k, decay, phase).with_sigma_floor(sigma_floor))
+        .is_ok()
 }
 
 /// 获取全局 store（未安装 → 默认等权 K）。
@@ -423,6 +479,54 @@ mod tests {
         assert_eq!(s.deviation("e", "m", 5.0), Some(0.0));
         s.append("e", "m", win(60, 2.0, 10.0, 50.0));
         assert_eq!(s.deviation("e", "m", 5.0), Some(0.0));
+    }
+
+    #[test]
+    fn zero_sigma_spike_reports_positive_deviation_with_floor() {
+        // 稀疏零基线：μ=0、σ=0；value==μ 仍为 0，突增不再静默返回 0。
+        let s = BaselineStore::new(4);
+        s.append("e", "m", win(0, 8.0, 0.0, 0.0));
+        s.append("e", "m", win(60, 8.0, 0.0, 0.0));
+        assert_eq!(s.deviation("e", "m", 0.0), Some(0.0));
+        assert_eq!(
+            s.deviation("e", "m", 5e-10),
+            Some(0.0),
+            "|value - μ| <= 1e-9 视为无变化"
+        );
+        assert_eq!(
+            s.deviation("e", "m", 5.0),
+            Some(5.0 / DEFAULT_SIGMA_FLOOR),
+            "零方差突增应产生正偏离而非 0.0"
+        );
+        assert!(s.deviation("e", "m", 5.0).unwrap() > 3.0);
+        // 可配置最小标准差下界：自定义 floor 直接作为分母。
+        let tuned = BaselineStore::new(4).with_sigma_floor(0.5);
+        tuned.append("e", "m", win(0, 8.0, 0.0, 0.0));
+        assert_eq!(tuned.deviation("e", "m", 5.0), Some(10.0));
+        assert!((tuned.sigma_floor() - 0.5).abs() < 1e-12);
+        // 非法 floor 回退默认值。
+        assert_eq!(
+            BaselineStore::new(1).with_sigma_floor(0.0).sigma_floor(),
+            DEFAULT_SIGMA_FLOOR
+        );
+        assert_eq!(
+            BaselineStore::new(1)
+                .with_sigma_floor(f64::NAN)
+                .sigma_floor(),
+            DEFAULT_SIGMA_FLOOR
+        );
+        // 反方向零基线骤降也给出可区分负偏离。
+        assert_eq!(
+            s.deviation("e", "m", -5.0),
+            Some(-5.0 / DEFAULT_SIGMA_FLOOR)
+        );
+        // 极小但非零 σ 也受 sigma_floor 下界约束：
+        // [9.9, 10.1] → μ=10, σ=0.1；floor=0.5 时分母用 0.5。
+        let tiny = BaselineStore::new(4).with_sigma_floor(0.5);
+        tiny.append("e", "m", win(0, 2.0, 20.0, 200.02));
+        let (_, mu, sigma) = tiny.summary("e", "m").unwrap();
+        assert!((mu - 10.0).abs() < 1e-9 && (sigma - 0.1).abs() < 1e-9);
+        assert_eq!(tiny.deviation("e", "m", 11.0), Some(2.0));
     }
 
     #[test]
@@ -589,14 +693,18 @@ mod tests {
         // 桶0 有一次异常高历史（μ=1000）
         s.append("e", "m", win(0, 1.0, 1000.0, 1_000_000.0));
 
-        // 桶1 时刻：σ≈0 → deviation 0（不判离群），而非被桶0 的高基线污染
+        // 桶1 时刻：σ≈0 且 value != μ → 按 sigma_floor 给出正偏离，
+        // 且只受同相位（桶1）基线影响，不被桶0 的高基线污染。
         assert_eq!(
             s.deviation_at("e", "m", 1000.0, Some(15_000_000_000)),
-            Some(0.0),
+            Some(990.0 / DEFAULT_SIGMA_FLOOR),
             "同相位（桶1）基线与异相位（桶0）隔离"
         );
-        // 桶0 时刻：μ=1000 σ≈0 → value=1100 → 0
-        assert_eq!(s.deviation_at("e", "m", 1100.0, Some(0)), Some(0.0));
+        // 桶0 时刻：μ=1000 σ≈0，value=1100 → 同相位零方差正偏离。
+        assert_eq!(
+            s.deviation_at("e", "m", 1100.0, Some(0)),
+            Some(100.0 / DEFAULT_SIGMA_FLOOR)
+        );
     }
 
     #[test]

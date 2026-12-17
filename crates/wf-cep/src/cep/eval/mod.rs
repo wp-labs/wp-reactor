@@ -31,6 +31,26 @@ pub(super) use cmp::{try_eval_expr_to_f64, try_eval_expr_to_value};
 thread_local! {
     pub(super) static EVAL_TIME_NANOS: Cell<Option<i64>> = const { Cell::new(None) };
     static EVAL_TIME_SCOPE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// 当前求值事件的纳秒时间戳（由 CEP 状态机按窗口 schema 声明的 time 字段
+    /// 提取后注入）。`baseline_dev()` 3 参形态据此折叠相位桶。
+    static EVAL_EVENT_TIME_NANOS: Cell<Option<i64>> = const { Cell::new(None) };
+}
+
+/// 在当前作用域内提供求值事件时间（`baseline_dev` 相位折桶用）。
+pub fn with_eval_event_time_nanos<T>(nanos: Option<i64>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<i64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EVAL_EVENT_TIME_NANOS.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = EVAL_EVENT_TIME_NANOS.with(|slot| slot.replace(nanos));
+    let _restore = Restore(prev);
+    f()
+}
+
+pub(super) fn current_eval_event_time_nanos() -> Option<i64> {
+    EVAL_EVENT_TIME_NANOS.with(|slot| slot.get())
 }
 
 struct EvalTimeScope;

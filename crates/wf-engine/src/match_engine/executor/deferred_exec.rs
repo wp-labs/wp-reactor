@@ -15,6 +15,7 @@ use wf_lang::plan::JoinCondPlan;
 
 use crate::alert::{AlertOrigin, OutputRecord};
 use crate::error::CoreResult;
+use crate::match_engine::cep::eval::with_eval_event_time_nanos;
 use crate::match_engine::cep::{
     EngineHashMap, Event, Value, WindowLookup, eval_expr, field_ref_name,
 };
@@ -265,7 +266,10 @@ impl RuleExecutor {
         }
 
         // Post-join `where`：strict——false/None 抑制输出
-        if !self.where_ok(&out_ctx) {
+        if !with_eval_event_time_nanos(
+            (pending.expiry_nanos != 0).then_some(pending.expiry_nanos),
+            || self.where_ok(&out_ctx),
+        ) {
             return Ok(None);
         }
 

@@ -639,10 +639,11 @@ CSV 装载为**启动一次性**；定期推进 = 导出侧重建 CSV + reload�
 
 ```toml
 [runtime]
-baseline_history_k           = 8        # 每相位桶保留窗口数
-baseline_history_decay       = true     # 半衰期加权合并
-baseline_history_phase_period = "240s" # 对比周期（如 7d/24h；示例=小周期演示）
-baseline_history_phase_bucket = "15s"  # 相位桶宽（须 ≤ period；与窗宽同格推荐）
+baseline_history_k             = 8        # 每相位桶保留窗口数
+baseline_history_decay         = true     # 半衰期加权合并
+baseline_history_phase_period  = "240s"   # 对比周期（如 7d/24h；示例=小周期演示）
+baseline_history_phase_bucket  = "15s"    # 相位桶宽（须 ≤ period；与窗宽同格推荐）
+baseline_history_sigma_floor   = 1e-9     # 零方差突增的偏离分母下界（须有限且 >0）
 ```
 
 **语义**：
@@ -651,8 +652,17 @@ baseline_history_phase_bucket = "15s"  # 相位桶宽（须 ≤ period；与窗�
   相位位置随时间推进自然循环，无需外部刷新）。store 键从 `(entity, metric)` 扩展为
   `(entity, metric, phase_bucket)`，每桶独立保留最近 K 窗；`append` 按 `win_start`
   折桶、幂等 upsert。
-- **判定**：`baseline_dev` 取事件 `event_time` 字段折桶，只合并**同桶**窗口得 μ/σ
-  再算 z；事件缺 `event_time` → 全桶并集（保守回退，仅无时间来源的诊断场景）。
+- **判定**：`baseline_dev` 只合并**同桶**窗口得 μ/σ 再算偏离。事件时间解析顺序：
+  1. 4 参显式时间表达式 `baseline_dev(entity, metric, value, event_time)`（适合
+     `occur_time` 等自定义时间列或 yield/score 等无法自动取得窗口时间的上下文）；
+  2. 3 参形态优先使用当前窗口 **schema 声明的 time 字段**（CEP 状态机按该字段
+     提取事件时间并在求值作用域注入，不再硬编码字段名 `event_time`）；
+  3. 兼容回退：事件上的 `event_time` 字段；仍无时间来源 → 全桶并集（保守回退，
+     仅无时间来源的诊断场景）。开启相位时若规则输入窗口 schema 未声明 `time`
+     字段，启动期输出明确 `WARN`。
+- **零方差语义（issue #33）**：`sigma <= 1e-9` 时，若 `|value - μ| <= 1e-9` 返回
+  `0.0`；否则返回 `(value - μ) / sigma_floor`（分母下界可配置，默认 `1e-9`），
+  零基线突增/突降不再静默返回 `0.0`。
 - **使用约束（粒度自洽）**：收盘窗宽 = 相位桶宽的**整数倍或相等**时，每周期每桶
   只有 1 个窗口（跨期对比干净）；若桶宽显著大于窗宽，单桶内每周期多窗会先占满
   K → 跨期历史被当日多窗挤掉，相位对比退化为日内滚动。演示配置取**桶宽=窗宽**。
@@ -664,8 +674,12 @@ baseline_history_phase_bucket = "15s"  # 相位桶宽（须 ≤ period；与窗�
 **落地**：
 
 - `wf-cep/src/baseline.rs`：`Phase{period_nanos,bucket_nanos}` + `install_phased` +
-  `summary_at/deviation_at(.., at)`；单元测试锁定分桶/同相位过滤/相位下 decay/非法参数回退。
-- `wf-config runtime`：`baseline_history_phase_period/bucket` 两字段（成对校验在 bootstrap）。
+  `summary_at/deviation_at(.., at)` + `with_sigma_floor`/`install_*_with_sigma_floor`；
+  单元测试锁定分桶/同相位过滤/相位下 decay/零方差突增（`sigma_floor`）/非法参数回退。
+- `wf-cep/src/cep/eval/funcs_baseline.rs`：`baseline_dev` 事件时间解析（4 参显式 /
+  窗口 schema time 字段作用域注入 / `event_time` 兼容回退）。
+- `wf-config runtime`：`baseline_history_phase_period/bucket`（成对校验在 bootstrap）
+  与 `baseline_history_sigma_floor`（默认 `1e-9`，须有限且 >0）。
 - `wf-runtime bootstrap`：`resolve_baseline_phase`（成对 + `0<桶≤周期`）→ `install_baseline_store`
   （幂等，参数不符提示用既有实例）→ warm 沿用同相位分桶装载。
 - 引擎 e2e：wf-examples/baseline `conf/loop.phase.wfusion.toml` + `scripts/run_phase.sh`——

@@ -58,16 +58,19 @@ pub(super) async fn load_and_compile(
         &config.runtime.baseline_history_phase_period,
         &config.runtime.baseline_history_phase_bucket,
     )?;
+    let sigma_floor = resolve_baseline_sigma_floor(config.runtime.baseline_history_sigma_floor)?;
     install_baseline_store(
         config.runtime.baseline_history_k,
         config.runtime.baseline_history_decay,
         phase,
+        sigma_floor,
     );
     warm_baseline_history(
         config.runtime.baseline_history.as_deref(),
         config.runtime.baseline_history_k,
         config.runtime.baseline_history_decay,
         phase,
+        sigma_floor,
         base_dir,
     )?;
 
@@ -75,6 +78,7 @@ pub(super) async fn load_and_compile(
     let var_ctx = build_runtime_var_context(config, base_dir);
     let (all_rule_plans, effective_schemas) =
         compile_rules(&config.runtime.rules, base_dir, &var_ctx, &all_schemas)?;
+    warn_unresolved_baseline_time_fields(phase, &all_rule_plans, &effective_schemas);
     let intermediate_targets = collect_intermediate_targets(&all_rule_plans);
     let (pipeline_schemas, pipeline_window_configs) = build_pipeline_internal_windows(
         &all_rule_plans,
@@ -882,23 +886,82 @@ fn resolve_baseline_phase(
     }
 }
 
+/// 解析零方差 `sigma_floor`：须为有限正数（默认 1e-9）。
+fn resolve_baseline_sigma_floor(sigma_floor: f64) -> RuntimeResult<f64> {
+    if sigma_floor.is_finite() && sigma_floor > 0.0 {
+        Ok(sigma_floor)
+    } else {
+        RuntimeReason::core_conf()
+            .to_err()
+            .with_detail(
+                "baseline_history_sigma_floor 须为有限正数（零方差突增的分母下界）".to_string(),
+            )
+            .err()
+    }
+}
+
 /// 按 runtime 配置安装共享 BaselineStore（幂等：被占用且参数一致 → 静默空转；
-/// 参数不符 → 提示用既有实例）。无 warm 的 judge 也需要正确 k/decay/相位。
-fn install_baseline_store(k: usize, decay: bool, phase: Option<wf_engine::baseline::Phase>) {
+/// 参数不符 → 提示用既有实例）。无 warm 的 judge 也需要正确 k/decay/相位/下界。
+fn install_baseline_store(
+    k: usize,
+    decay: bool,
+    phase: Option<wf_engine::baseline::Phase>,
+    sigma_floor: f64,
+) {
     let installed_ok = match phase {
-        Some(ph) => wf_engine::baseline::install_phased(k, decay, ph),
-        None => wf_engine::baseline::install(k, decay),
+        Some(ph) => wf_engine::baseline::install_phased_with_sigma_floor(k, decay, ph, sigma_floor),
+        None => wf_engine::baseline::install_with_sigma_floor(k, decay, sigma_floor),
     };
     let store = wf_engine::baseline::store();
-    if !installed_ok || store.k() != k || store.decayed() != decay || store.phase() != phase {
+    if !installed_ok
+        || store.k() != k
+        || store.decayed() != decay
+        || store.phase() != phase
+        || (store.sigma_floor() - sigma_floor).abs() > f64::EPSILON
+    {
         wf_warn!(
             conf,
             k,
             decay,
+            sigma_floor,
             phase_period_ns = phase.map(|p| p.period_nanos),
             phase_bucket_ns = phase.map(|p| p.bucket_nanos),
             "baseline store 已被占用或参数不符，使用既有实例（append/warm 照常写入）"
         );
+    }
+}
+
+/// 启动期告警（issue #33）：开启相位分桶时，若规则输入窗口的 schema 未声明
+/// `time` 字段，`baseline_dev()` 无法从 schema 解析事件时间（只能回退事件上的
+/// `event_time` 字段或全桶并集）。按窗口去重输出明确 WARN。
+fn warn_unresolved_baseline_time_fields(
+    phase: Option<wf_engine::baseline::Phase>,
+    plans: &[wf_lang::plan::RulePlan],
+    schemas: &[wf_lang::WindowSchema],
+) {
+    if phase.is_none() {
+        return;
+    }
+    let mut warned: Vec<&str> = Vec::new();
+    for plan in plans {
+        for bind in &plan.binds {
+            if warned.contains(&bind.window.as_str()) {
+                continue;
+            }
+            let Some(ws) = schemas.iter().find(|ws| ws.name == bind.window) else {
+                continue;
+            };
+            if ws.time_field.is_none() {
+                warned.push(ws.name.as_str());
+                wf_warn!(
+                    conf,
+                    rule = %plan.name,
+                    window = %ws.name,
+                    alias = %bind.alias,
+                    "baseline_history_phase 已开启，但窗口 schema 未声明 time 字段：baseline_dev() 3 参形态无法解析事件时间，将回退读取事件上的 event_time 字段；仍缺失则退化为全桶并集（请在 .wfs 声明 time 字段或使用 4 参 baseline_dev(entity, metric, value, event_time)）"
+                );
+            }
+        }
     }
 }
 
@@ -910,13 +973,14 @@ fn warm_baseline_history(
     k: usize,
     decay: bool,
     phase: Option<wf_engine::baseline::Phase>,
+    sigma_floor: f64,
     base_dir: &Path,
 ) -> RuntimeResult<()> {
     let Some(rel) = path else {
         return Ok(());
     };
     // 兼容直接单测/独立调用：先确保 store 参数正确（load_and_compile 已装 → 幂等空转）。
-    install_baseline_store(k, decay, phase);
+    install_baseline_store(k, decay, phase, sigma_floor);
     let full = base_dir.join(rel);
     let content = std::fs::read_to_string(&full).source_err(
         RuntimeReason::Bootstrap,

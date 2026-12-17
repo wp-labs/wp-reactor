@@ -30,7 +30,7 @@ rule r {
     assert_has_error(
         input,
         &[auth_events_window(), output_window()],
-        "baseline_dev() requires exactly 3 arguments: (entity, metric, value)",
+        "baseline_dev() requires 3 or 4 arguments: (entity, metric, value[, event_time])",
     );
 }
 
@@ -48,6 +48,36 @@ rule r {
         input,
         &[auth_events_window(), output_window()],
         "baseline_dev() third argument (value) must be numeric",
+    );
+}
+
+#[test]
+fn baseline_dev_valid_with_explicit_event_time() {
+    let input = r#"
+rule r {
+    events { a : auth_events }
+    on each a where baseline_dev(a.sip, a.user, a.count, a.event_time) > 3.0 -> score(50.0)
+    entity(ip, a.sip)
+    yield out (x = a.sip, y = a.user, n = 1)
+}
+"#;
+    assert_no_errors(input, &[auth_events_window(), output_window()]);
+}
+
+#[test]
+fn baseline_dev_fourth_argument_must_be_numeric_or_time() {
+    let input = r#"
+rule r {
+    events { a : auth_events }
+    on each a where baseline_dev(a.sip, a.user, a.count, a.user) > 3.0 -> score(50.0)
+    entity(ip, a.sip)
+    yield out (x = a.sip, y = a.user, n = 1)
+}
+"#;
+    assert_has_error(
+        input,
+        &[auth_events_window(), output_window()],
+        "baseline_dev() fourth argument (event_time) must be numeric or time",
     );
 }
 

@@ -5,6 +5,7 @@
 use std::cell::Cell;
 
 use crate::error::{CoreReason, CoreResult};
+use crate::match_engine::cep::eval::with_eval_event_time_nanos;
 use crate::match_engine::cep::{
     EngineHashMap, FieldSource, Value, WindowLookup, compare_values, eval_expr, eval_expr_ext,
     eval_field_value_src, value_to_string, values_equal,
@@ -180,11 +181,15 @@ pub(super) fn eval_yield_expr_with_meta(
     ctx: &dyn FieldSource,
     meta: YieldMeta,
 ) -> Option<Value> {
-    // For yield expressions, fall back to empty string when a field is missing
-    // (e.g., join window fields not available in test runner)
-    with_yield_eval_scope(|| match eval_expr_with_l3(expr, ctx, meta) {
-        None => Some(Value::Str(String::new().into())),
-        val => val,
+    // yield 求值也注入事件时间（meta 携带的 event time；0/缺失视为未知）。
+    let event_time_nanos = meta.event_first_time_nanos.filter(|&t| t != 0);
+    with_eval_event_time_nanos(event_time_nanos, || {
+        // For yield expressions, fall back to empty string when a field is missing
+        // (e.g., join window fields not available in test runner)
+        with_yield_eval_scope(|| match eval_expr_with_l3(expr, ctx, meta) {
+            None => Some(Value::Str(String::new().into())),
+            val => val,
+        })
     })
 }
 
@@ -193,6 +198,15 @@ pub(super) fn eval_bool_expr(expr: &wf_lang::ast::Expr, ctx: &dyn FieldSource) -
         Some(Value::Bool(result)) => Some(result),
         _ => None,
     }
+}
+
+/// `eval_bool_expr` with an event-time scope (baseline_dev phase bucketing).
+pub(super) fn eval_bool_expr_at(
+    expr: &wf_lang::ast::Expr,
+    ctx: &dyn FieldSource,
+    event_time_nanos: Option<i64>,
+) -> Option<bool> {
+    with_eval_event_time_nanos(event_time_nanos, || eval_bool_expr(expr, ctx))
 }
 
 pub(super) fn eval_bool_expr_with_lookup(

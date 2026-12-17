@@ -7,6 +7,7 @@ use crate::alert::{
     AlertColumnBuilder, AlertEvent, AlertLifecycle, AlertOrigin, AlertSeverity, OutputRecord,
 };
 use crate::error::CoreResult;
+use crate::match_engine::cep::eval::with_eval_event_time_nanos;
 use crate::match_engine::cep::{
     CloseOutput, CloseReason, Event, StepData, Value, WindowLookup, eval_field_value,
     field_ref_name, value_to_string,
@@ -204,7 +205,9 @@ impl RuleExecutor {
             return Ok(None);
         }
         // Post-join `where`: strict — false/None suppresses the output.
-        if !is_resolved && !self.where_ok(&ctx) {
+        if !is_resolved
+            && !with_eval_event_time_nanos(Some(close.last_event_nanos), || self.where_ok(&ctx))
+        {
             return Ok(None);
         }
         if let Some(t) = _t_ctx {

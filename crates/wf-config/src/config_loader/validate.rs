@@ -356,6 +356,7 @@ mod tests {
                 baseline_history_decay: true,
                 baseline_history_phase_period: None,
                 baseline_history_phase_bucket: None,
+                baseline_history_sigma_floor: 1e-9,
                 thresholds_snapshot: None,
                 thresholds_refresh: None,
             },

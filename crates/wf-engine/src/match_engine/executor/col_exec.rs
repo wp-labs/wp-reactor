@@ -439,13 +439,16 @@ impl RuleExecutor {
         let mut staged_rows: Vec<Vec<_>> = Vec::new();
 
         for (idx, (event, event_time_nanos)) in rows.iter().enumerate() {
+            let time_opt = (*event_time_nanos != 0).then_some(*event_time_nanos);
             // -- each filter（与行式 `passes_each_filter` 语义一致）--------
             // 列式掩码：null/非布尔 cell → 拒绝（行式 filter 求值 None → false）；
             // 掩码缺失（无 filter / 编译失败兜底行式）→ 解释逐行。
             let filter_pass = match (&each_plan.filter, &prepared.filter_cvec) {
                 (None, _) => true,
                 (Some(_), Some(cvec)) => cvec.bool_at(event.row()).unwrap_or(false),
-                (Some(_), None) => passes_each_filter(each_plan.filter.as_ref(), &event.to_event()),
+                (Some(_), None) => {
+                    passes_each_filter(each_plan.filter.as_ref(), &event.to_event(), time_opt)
+                }
             };
             if !filter_pass {
                 stats.rejected += 1;
@@ -891,13 +894,18 @@ impl RuleExecutor {
         let mut values: Vec<Option<Value>> = Vec::with_capacity(self.plan.yield_plan.fields.len());
         let mut entity_scratch = String::with_capacity(24);
         for (event, event_time_nanos) in rows {
+            let time_opt = (*event_time_nanos != 0).then_some(*event_time_nanos);
             // post-join `where`（P4 gap-3，2026-09-02，无 join 时仅驱动列）：
             // 与行式 `where_ok` 严格语义一致（false/缺失抑制输出）；掩码缺失
             // （无 where / 编译失败）→ 解释逐行 where_ok。
             let where_pass = match (&self.plan.r#where, &prepared.where_cvec) {
                 (None, _) => true,
                 (Some(_), Some(cvec)) => cvec.bool_at(event.row()).unwrap_or(false),
-                (Some(_), None) => self.where_ok(&event.to_event()),
+                (Some(_), None) => {
+                    crate::match_engine::cep::eval::with_eval_event_time_nanos(time_opt, || {
+                        self.where_ok(&event.to_event())
+                    })
+                }
             };
             if !where_pass {
                 stats.rejected += 1;

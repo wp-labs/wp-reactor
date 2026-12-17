@@ -13,7 +13,7 @@ use smol_str::SmolStr;
 
 use crate::match_engine::cep::{Event, Value};
 
-use super::eval::eval_bool_expr;
+use super::eval::eval_bool_expr_at;
 #[path = "col_exec.rs"]
 mod col_exec;
 #[path = "col_join.rs"]
@@ -33,8 +33,12 @@ pub(crate) use plan::{
     parse_each_join_columnar, score_is_general, score_shape,
 };
 
-fn passes_each_filter(filter: Option<&wf_lang::ast::Expr>, event: &Event) -> bool {
-    match filter.and_then(|expr| eval_bool_expr(expr, event)) {
+fn passes_each_filter(
+    filter: Option<&wf_lang::ast::Expr>,
+    event: &Event,
+    event_time_nanos: Option<i64>,
+) -> bool {
+    match filter.and_then(|expr| eval_bool_expr_at(expr, event, event_time_nanos)) {
         Some(result) => result,
         None => filter.is_none(),
     }

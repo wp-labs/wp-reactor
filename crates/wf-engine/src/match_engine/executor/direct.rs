@@ -23,6 +23,7 @@ use super::super::eval::{
     YieldMeta, eval_entity_id, eval_expr_with_l3, eval_score, eval_yield_expr_with_meta,
     with_yield_eval_scope,
 };
+use crate::match_engine::cep::eval::with_eval_event_time_nanos;
 
 use super::*;
 
@@ -51,7 +52,11 @@ impl RuleExecutor {
             return Err(orion_error::StructError::from(CoreReason::RuleExec)
                 .with_detail("execute_each called for non-`on each` rule"));
         };
-        if !passes_each_filter(each_plan.filter.as_ref(), event) {
+        if !passes_each_filter(
+            each_plan.filter.as_ref(),
+            event,
+            (event_time_nanos != 0).then_some(event_time_nanos),
+        ) {
             return Ok(None);
         }
         if self.plan.lets.is_empty() {
@@ -85,7 +90,11 @@ impl RuleExecutor {
             return Err(orion_error::StructError::from(CoreReason::RuleExec)
                 .with_detail("execute_each_with_joins called for non-`on each` rule"));
         };
-        if !passes_each_filter(each_plan.filter.as_ref(), event) {
+        if !passes_each_filter(
+            each_plan.filter.as_ref(),
+            event,
+            (event_time_nanos != 0).then_some(event_time_nanos),
+        ) {
             return Ok(None);
         }
         // Rules without joins or `let` bindings never mutate the event — skip
@@ -100,7 +109,9 @@ impl RuleExecutor {
             return Ok(None);
         }
         // Post-join `where`: strict — false/None suppresses the output.
-        if !self.where_ok(&ctx) {
+        if !with_eval_event_time_nanos((event_time_nanos != 0).then_some(event_time_nanos), || {
+            self.where_ok(&ctx)
+        }) {
             return Ok(None);
         }
         self.build_each_alert(&ctx, event_time_nanos, field_order, emit_time_nanos)
@@ -134,7 +145,11 @@ impl RuleExecutor {
             return Err(orion_error::StructError::from(CoreReason::RuleExec)
                 .with_detail("execute_each_direct called for non-`on each` rule"));
         };
-        if !passes_each_filter(each_plan.filter.as_ref(), event) {
+        if !passes_each_filter(
+            each_plan.filter.as_ref(),
+            event,
+            (event_time_nanos != 0).then_some(event_time_nanos),
+        ) {
             return Ok(false);
         }
         // Rules without joins or `let` bindings never mutate the event — skip
@@ -156,7 +171,9 @@ impl RuleExecutor {
             return Ok(false);
         }
         // Post-join `where`: strict — false/None suppresses the output.
-        if !self.where_ok(&ctx) {
+        if !with_eval_event_time_nanos((event_time_nanos != 0).then_some(event_time_nanos), || {
+            self.where_ok(&ctx)
+        }) {
             return Ok(false);
         }
         self.build_each_direct(
@@ -270,7 +287,8 @@ impl RuleExecutor {
         let mut wfx_scratch = String::new();
 
         for (idx, (event, event_time_nanos)) in rows.iter().enumerate() {
-            if !passes_each_filter(filter, event) {
+            let time_opt = (*event_time_nanos != 0).then_some(*event_time_nanos);
+            if !passes_each_filter(filter, event, time_opt) {
                 stats.rejected += 1;
                 continue;
             }
@@ -293,7 +311,7 @@ impl RuleExecutor {
                     continue;
                 }
                 // Post-join `where`: strict — false/None suppresses the row.
-                if !self.where_ok(ctx.to_mut()) {
+                if !with_eval_event_time_nanos(time_opt, || self.where_ok(ctx.to_mut())) {
                     stats.rejected += 1;
                     continue;
                 }
