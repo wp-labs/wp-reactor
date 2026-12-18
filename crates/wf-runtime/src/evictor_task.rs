@@ -45,13 +45,15 @@ pub(crate) async fn run_evictor(
                 for truncation in &report.lookback_truncations {
                     log::warn!("{}", lookback_truncation_warning(truncation));
                 }
-                if report.batches_time_evicted > 0
+                if report.batches_phase1_evicted() > 0
                     || report.batches_memory_evicted > 0
                     || !report.lookback_truncations.is_empty()
                 {
                     wf_debug!(res,
                         scanned = report.windows_scanned,
                         time_evicted = report.batches_time_evicted,
+                        ingest_fallback_evicted = report.batches_ingest_fallback_evicted,
+                        stateless_reclaimed = report.batches_stateless_reclaimed,
                         memory_evicted = report.batches_memory_evicted,
                         "evictor sweep"
                     );

@@ -4,6 +4,35 @@ use std::time::{Duration, Instant};
 use super::Window;
 use super::types::TimedBatch;
 
+/// Breakdown of batches reclaimed by one Phase-1 eviction sweep, by reason.
+///
+/// Kept distinct so [`crate::window::EvictReport`] and metrics never report
+/// ingestion-time fallback expiry or `over=0` ack-floor reclamation as pure
+/// event-time expiry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EvictExpiredCounts {
+    /// Batches whose valid event-time max was below the watermark cutoff.
+    pub(crate) event_time: usize,
+    /// Timeless batches (`event_time_range` is `None`, e.g. all-null time
+    /// column) reclaimed by the wall-clock `ingested_at + over` fallback.
+    pub(crate) ingest_fallback: usize,
+    /// Already-acked batches of a stateless (`over == 0`) consumed window.
+    pub(crate) stateless: usize,
+}
+
+impl EvictExpiredCounts {
+    pub(crate) fn total(&self) -> usize {
+        self.event_time + self.ingest_fallback + self.stateless
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvictReason {
+    EventTime,
+    IngestFallback,
+    Stateless,
+}
+
 impl Window {
     /// Remove front batches whose max event time is older than `now_nanos - over`.
     ///
@@ -18,13 +47,14 @@ impl Window {
     /// D4（2026-08-25 扩展）：**保留 pin 同样约束时间驱逐**（`retention_floor_ns`）
     /// ——deferred join 的挂起实例需要 `[lo, hi]` 内的右窗行，`over` 只是内存保留
     /// 参数，绝不能因调小 over 删掉评估还要用的行（100M q4 over=1h 精确 /
-    /// over=30m 欠发 6-9k 的根因，2026-08-25）。`pinned && event_time_range.1
-    /// ≥ retention_ns` 的批（可能含挂起实例需要的行）保留；只删整体在 pin 之
-    /// 前的批。与 `evict_oldest_acked` 的 D4 检查逐分支一致。
+    /// over=30m 欠发 6-9k 的根因，2026-08-25）。`pinned && retained_by_pin(
+    /// retention_ns)` 的批（可能含挂起实例需要的行，或无有效事件时间的
+    /// fail-safe 批）保留；只删整体在 pin 之前的批。与 `evict_oldest_acked`
+    /// 的 D4 检查逐分支一致。
     ///
     /// For unpinned windows with `time_col_index.is_some()` and `over > 0`, a
-    /// front batch lacking any valid event timestamp (`event_time_range.1 ==
-    /// i64::MAX`, e.g. all-null time column) falls back to ingestion-time expiry
+    /// front batch lacking any valid event timestamp (`event_time_range` is
+    /// `None`, e.g. all-null time column) falls back to ingestion-time expiry
     /// (`ingested_at + over`) so it neither stalls reclamation forever nor
     /// head-of-line blocks valid batches behind it.
     ///
@@ -36,7 +66,7 @@ impl Window {
     /// pull windows use [`Self::evict_expired_acked`] so a lagging rule task
     /// never loses unread batches.
     pub fn evict_expired(&self, now_nanos: i64) {
-        self.evict_expired_impl(now_nanos, u64::MAX, Instant::now())
+        self.evict_expired_impl(now_nanos, u64::MAX, Instant::now());
     }
 
     /// Time eviction gated on the consumption floor: only front batches whose
@@ -54,44 +84,55 @@ impl Window {
     /// is reclaimed silently in Phase 1 instead of accumulating until
     /// `max_window_bytes` triggers memory-eviction WARN spam.
     pub fn evict_expired_acked(&self, now_nanos: i64, acked_floor: u64) {
-        self.evict_expired_impl(now_nanos, acked_floor, Instant::now())
+        self.evict_expired_impl(now_nanos, acked_floor, Instant::now());
     }
 
     /// Internal variant accepting an explicit `now_instant` so [`crate::window::Evictor`]
     /// captures one clock reading per sweep and tests can advance ingestion time
-    /// deterministically without sleeping.
+    /// deterministically without sleeping. Returns the per-reason eviction
+    /// breakdown for reporting.
     pub(crate) fn evict_expired_acked_at(
         &self,
         now_nanos: i64,
         acked_floor: u64,
         now_instant: Instant,
-    ) {
+    ) -> EvictExpiredCounts {
         self.evict_expired_impl(now_nanos, acked_floor, now_instant)
     }
 
-    fn evict_expired_impl(&self, now_nanos: i64, acked_floor: u64, now_instant: Instant) {
-        // D4：保留 pin（deferred join 评估前沿 / issue #35 lookback 保护）同样挡住
-        // 定期驱逐——`i64::MAX` = 无 pin。
-        let retention_ns = self.retention_floor_ns();
-        let pinned = retention_ns != i64::MAX;
-
+    fn evict_expired_impl(
+        &self,
+        now_nanos: i64,
+        acked_floor: u64,
+        now_instant: Instant,
+    ) -> EvictExpiredCounts {
         // 无状态流式窗（`over == 0`）：只要存在已注册的活消费者（`acked_floor != u64::MAX`）
         // 且无回看/D4 保留 pin，已全量 ack 的前置批次不再有任意读者会回看，Phase 1 直接静音
         // 回收，避免堆满 `max_window_bytes` 后触发内存驱逐 WARN 刷屏。
         // 无消费者输出窗（`acked_floor == u64::MAX`）与 pinned/lookback 窗保持不驱逐。
         if self.over == Duration::ZERO {
-            if acked_floor == u64::MAX || pinned {
-                return;
+            if acked_floor == u64::MAX {
+                return EvictExpiredCounts::default();
             }
-            self.evict_front_while(|tb| tb.seq < acked_floor);
-            return;
+            // D4：保留 pin（deferred join 评估前沿 / issue #35 lookback 保护）
+            // 挡住定期驱逐——`i64::MAX` = 无 pin。
+            if self.retention_floor_ns() != i64::MAX {
+                return EvictExpiredCounts::default();
+            }
+            return self
+                .evict_front_while(|tb| (tb.seq < acked_floor).then_some(EvictReason::Stateless));
         }
 
         // `over > 0` 但无时间列（仅 Rust API 直接构造场景；`.wfs` 已强制要求 `time` 列）：
         // 保持原有 no-op 契约。
         if self.time_col_index.is_none() {
-            return;
+            return EvictExpiredCounts::default();
         }
+
+        // D4：保留 pin（deferred join 评估前沿 / issue #35 lookback 保护）同样挡住
+        // 定期驱逐——`i64::MAX` = 无 pin。
+        let retention_ns = self.retention_floor_ns();
+        let pinned = retention_ns != i64::MAX;
 
         let over_nanos = self.over.as_nanos() as i64;
         // Saturating: an uninitialized event-time watermark (i64::MIN, e.g.
@@ -100,37 +141,37 @@ impl Window {
         let cutoff = now_nanos.saturating_sub(over_nanos);
 
         self.evict_front_while(|tb| {
-            let expired = if tb.event_time_range.1 == i64::MAX {
-                // 声明了时间列但该批所有行时间值为空（哨兵 `i64::MAX`）：
-                // 事件时间水位线永远无法令 `i64::MAX < cutoff` 成立，既会令本窗
-                // 永不时间回收，也会队头阻塞其后的有效时间批次。未 pin 且已 ack 时
-                // 按摄入时间兜底过期；pinned/lookback 窗由下方 `!(pinned && ...)`
-                // 拦截（`i64::MAX >= retention_ns` 恒成立），维持 fail-safe 语义。
-                now_instant.saturating_duration_since(tb.ingested_at) >= self.over
-            } else {
-                tb.event_time_range.1 < cutoff
-            };
-            expired && tb.seq < acked_floor && !(pinned && tb.event_time_range.1 >= retention_ns)
-        });
+            if tb.seq >= acked_floor || (pinned && tb.retained_by_pin(retention_ns)) {
+                return None;
+            }
+            match tb.event_time_range {
+                // 声明了时间列但该批所有行时间值为空（`None`）：事件时间水位线
+                // 无法用于判定，未 pin 且已 ack 时按摄入时间兜底过期。
+                None => (now_instant.saturating_duration_since(tb.ingested_at) >= self.over)
+                    .then_some(EvictReason::IngestFallback),
+                Some((_, max)) => (max < cutoff).then_some(EvictReason::EventTime),
+            }
+        })
     }
 
-    fn evict_front_while<F>(&self, mut predicate: F)
+    fn evict_front_while<F>(&self, mut predicate: F) -> EvictExpiredCounts
     where
-        F: FnMut(&TimedBatch) -> bool,
+        F: FnMut(&TimedBatch) -> Option<EvictReason>,
     {
+        let mut counts = EvictExpiredCounts::default();
         let mut evicted = false;
         {
             let mut log = self.log.write().expect("window log lock poisoned");
             loop {
-                let removable = {
+                let reason = {
                     let Some((_, tb)) = log.first_key_value() else {
                         break;
                     };
                     predicate(tb)
                 };
-                if !removable {
+                let Some(reason) = reason else {
                     break;
-                }
+                };
                 let (_, tb) = log
                     .pop_first()
                     .expect("front vanished between check and remove");
@@ -146,6 +187,11 @@ impl Window {
                     .fetch_sub(alloc_size, Ordering::Relaxed);
                 self.total_rows.fetch_sub(row_count, Ordering::Relaxed);
                 self.batch_count.fetch_sub(1, Ordering::Relaxed);
+                match reason {
+                    EvictReason::EventTime => counts.event_time += 1,
+                    EvictReason::IngestFallback => counts.ingest_fallback += 1,
+                    EvictReason::Stateless => counts.stateless += 1,
+                }
                 evicted = true;
             }
         }
@@ -156,6 +202,7 @@ impl Window {
         if evicted {
             self.generation.fetch_add(1, Ordering::Relaxed);
         }
+        counts
     }
 
     /// Pop the oldest (front) batch, returning its byte size.
@@ -195,7 +242,7 @@ impl Window {
         }
         let log = self.log.read().expect("window log lock poisoned");
         match log.first_key_value() {
-            Some((_, tb)) => tb.event_time_range.1 >= retention_ns,
+            Some((_, tb)) => tb.retained_by_pin(retention_ns),
             None => false,
         }
     }
@@ -231,7 +278,7 @@ impl Window {
         let mut log = self.log.write().expect("window log lock poisoned");
         let removable = {
             let (_, tb) = log.first_key_value()?;
-            tb.seq < acked_floor && !(pinned && tb.event_time_range.1 >= retention_ns)
+            tb.seq < acked_floor && !(pinned && tb.retained_by_pin(retention_ns))
         };
         if !removable {
             return None;
@@ -276,11 +323,13 @@ impl Window {
         if tb.seq >= acked_floor {
             return None;
         }
-        if explicit_pinned && tb.event_time_range.1 >= explicit_ns {
+        if explicit_pinned && tb.retained_by_pin(explicit_ns) {
             return None;
         }
         // Truncation means dropping a batch the lookback horizon still covers.
-        if tb.event_time_range.1 < lookback_ns {
+        // A timeless batch (`None`) is not below the horizon, matching the
+        // pre-Option `i64::MAX < lookback_ns == false` behavior.
+        if tb.max_event_time().is_some_and(|m| m < lookback_ns) {
             return None;
         }
         Some((tb.byte_size, tb.row_count))
@@ -308,10 +357,10 @@ impl Window {
             if tb.seq >= acked_floor {
                 return None;
             }
-            if explicit_pinned && tb.event_time_range.1 >= explicit_ns {
+            if explicit_pinned && tb.retained_by_pin(explicit_ns) {
                 return None;
             }
-            if tb.event_time_range.1 < lookback_ns {
+            if tb.max_event_time().is_some_and(|m| m < lookback_ns) {
                 return None;
             }
             (tb.byte_size, tb.row_count)

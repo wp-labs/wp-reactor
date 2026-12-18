@@ -127,7 +127,9 @@ params.topic = "wf_metrics"
 | 指标 | 类型 | 说明 |
 |------|------|------|
 | `evictor_sweeps_total` | counter | 驱逐周期数 |
-| `evictor_time_evicted_total` | counter | 时间驱逐数 |
+| `evictor_time_evicted_total` | counter | 事件时间过期驱逐数（不含摄入时间兜底与 `over=0` ack 回收） |
+| `evictor_ingest_fallback_evicted_total` | counter | 无有效事件时间批次的摄入时间兜底驱逐数 |
+| `evictor_stateless_reclaimed_total` | counter | `over=0` 已消费窗的 Phase 1 静默回收数 |
 | `evictor_memory_evicted_total` | counter | 内存驱逐数 |
 
 **Window（窗口）** — per-window
@@ -136,6 +138,7 @@ params.topic = "wf_metrics"
 | `window_memory_bytes` | gauge | 内存占用 |
 | `window_rows` | gauge | 存储行数 |
 | `window_batches` | gauge | batch 数量 |
+| `window_missing_time_total` | counter | 声明了 `time` 列但批次无有效时间戳的次数 |
 
 ---
 

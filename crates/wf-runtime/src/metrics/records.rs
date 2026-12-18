@@ -111,6 +111,18 @@ impl MetricsSnapshot {
         ));
         out.push(metric(
             "evictor",
+            "ingest_fallback_evicted_total",
+            "",
+            self.evictor_ingest_fallback_evicted,
+        ));
+        out.push(metric(
+            "evictor",
+            "stateless_reclaimed_total",
+            "",
+            self.evictor_stateless_reclaimed,
+        ));
+        out.push(metric(
+            "evictor",
             "memory_evicted_total",
             "",
             self.evictor_memory_evicted,

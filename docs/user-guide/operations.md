@@ -282,8 +282,8 @@ report_interval = "15s"
 | `router` | `route_calls_total` / `delivered_total` / `dropped_late_total` / `skipped_non_local_total` | 路由与丢弃计数 |
 | `rule` | `events_total` / `matches_total` / `instances`（按 rule） | 规则事件/命中/实例数 |
 | `alert` | `dispatch_total` / `emitted_total` / `channel_send_failed_total` / `sink_dispatch_failed_total` / `channel_full_total` | 告警分发计数 |
-| `window` | `memory_bytes` / `window_capacity_bytes` / `rows` / `batches` / `append_total` / `evict_total` / `late_total`（按 window） | 窗口状态 |
-| `evictor` | `sweeps_total` / `time_evicted_total` / `memory_evicted_total` | 驱逐计数 |
+| `window` | `memory_bytes` / `window_capacity_bytes` / `rows` / `batches` / `append_total` / `evict_total` / `missing_time_total` / `late_total`（按 window） | 窗口状态 |
+| `evictor` | `sweeps_total` / `time_evicted_total` / `ingest_fallback_evicted_total` / `stateless_reclaimed_total` / `memory_evicted_total` | 驱逐计数（按原因拆分） |
 | 时延 | `rule.scan_timeout_seconds` / `rule.flush_seconds` / `receiver.decode_seconds` / `alert.dispatch_seconds` / `event.e2e_latency_seconds` | 直方图，按 `_p50` / `_p99` 两条记录导出 |
 
 ### 5.3 关闭时的 RunSummary

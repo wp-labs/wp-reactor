@@ -43,7 +43,8 @@
 - `wf_window_memory_bytes{window}`（Gauge）
 - `wf_window_rows{window}`（Gauge）
 - `wf_window_batches{window}`（Gauge）
-- `wf_evictor_time_evicted_total` / `wf_evictor_memory_evicted_total`
+- `wf_evictor_time_evicted_total` / `wf_evictor_ingest_fallback_evicted_total` / `wf_evictor_stateless_reclaimed_total` / `wf_evictor_memory_evicted_total`
+- `wf_window_missing_time_total{window}`：声明了时间列但批次无有效时间戳的次数
 - `wf_rule_instances{rule}`（Gauge，活跃状态机实例数）
 - `wf_rule_cursor_gap_total{rule,window}`（数据被 eviction 追越次数）
 

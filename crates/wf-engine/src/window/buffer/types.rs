@@ -41,10 +41,13 @@ pub struct WindowParams {
 #[jumo(kind = "struct", domain = "Engine", module = "Engine.WindowManager")]
 pub(in crate::window) struct TimedBatch {
     pub(super) batch: Arc<RecordBatch>,
-    /// (min, max) event time in nanoseconds.
-    pub(super) event_time_range: (i64, i64),
+    /// `(min, max)` event time in nanoseconds, or `None` when the batch
+    /// carries no valid event timestamp (no time column, non-timestamp
+    /// column, or an all-null time column). `None` is explicit so a legitimate
+    /// timestamp value of `i64::MAX` is never mistaken for "missing time".
+    pub(super) event_time_range: Option<(i64, i64)>,
     /// Wall-clock ingestion timestamp used as an expiration fallback when a
-    /// batch carries no valid event timestamp (`event_time_range.1 == i64::MAX`).
+    /// batch carries no valid event timestamp (`event_time_range.is_none()`).
     pub(super) ingested_at: Instant,
     pub(super) row_count: usize,
     pub(super) byte_size: usize,
@@ -78,6 +81,22 @@ pub(in crate::window) struct TimedBatch {
 }
 
 impl TimedBatch {
+    /// Maximum event timestamp, or `None` when this batch carries no valid
+    /// event timestamp.
+    pub(super) fn max_event_time(&self) -> Option<i64> {
+        self.event_time_range.map(|(_, max)| max)
+    }
+
+    /// Whether a live retention/lookback frontier at `retention_ns` requires
+    /// keeping this batch. Timeless batches are retained fail-safe while any
+    /// pin is live (they cannot be ordered against the frontier).
+    pub(super) fn retained_by_pin(&self, retention_ns: i64) -> bool {
+        match self.event_time_range {
+            None => true,
+            Some((_, max)) => max >= retention_ns,
+        }
+    }
+
     /// Full parsed events for this batch, parsed once and shared.
     ///
     /// `materialize` optionally restricts the field set per event (from

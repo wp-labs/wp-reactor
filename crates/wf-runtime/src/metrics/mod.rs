@@ -190,7 +190,12 @@ pub(crate) struct MetricsSnapshot {
     alert_escalate_failed: u64,
     alert_append_nanos: u64,
     evictor_sweeps: u64,
+    /// Pure event-time expired batches (Phase 1).
     evictor_time_evicted: u64,
+    /// Timeless batches reclaimed by ingestion-time fallback (Phase 1).
+    evictor_ingest_fallback_evicted: u64,
+    /// Already-acked batches reclaimed from stateless (`over = 0`) windows (Phase 1).
+    evictor_stateless_reclaimed: u64,
     evictor_memory_evicted: u64,
     threshold_refresh_ok: u64,
     threshold_refresh_err: u64,
@@ -535,6 +540,8 @@ pub struct RuntimeMetrics {
 
     evictor_sweeps_total: AtomicU64,
     evictor_time_evicted_total: AtomicU64,
+    evictor_ingest_fallback_evicted_total: AtomicU64,
+    evictor_stateless_reclaimed_total: AtomicU64,
     evictor_memory_evicted_total: AtomicU64,
     /// 动态阈值后台刷新计数（成功/失败表达式数，P1）。
     threshold_refresh_ok_total: AtomicU64,

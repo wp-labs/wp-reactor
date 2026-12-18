@@ -239,6 +239,8 @@ impl RuntimeMetrics {
             alert_append_nanos: AtomicU64::new(0),
             evictor_sweeps_total: AtomicU64::new(0),
             evictor_time_evicted_total: AtomicU64::new(0),
+            evictor_ingest_fallback_evicted_total: AtomicU64::new(0),
+            evictor_stateless_reclaimed_total: AtomicU64::new(0),
             evictor_memory_evicted_total: AtomicU64::new(0),
             threshold_refresh_ok_total: AtomicU64::new(0),
             threshold_refresh_err_total: AtomicU64::new(0),
@@ -728,6 +730,10 @@ impl RuntimeMetrics {
             alert_append_nanos: self.drain_counter(&self.alert_append_nanos),
             evictor_sweeps: self.drain_counter(&self.evictor_sweeps_total),
             evictor_time_evicted: self.drain_counter(&self.evictor_time_evicted_total),
+            evictor_ingest_fallback_evicted: self
+                .drain_counter(&self.evictor_ingest_fallback_evicted_total),
+            evictor_stateless_reclaimed: self
+                .drain_counter(&self.evictor_stateless_reclaimed_total),
             evictor_memory_evicted: self.drain_counter(&self.evictor_memory_evicted_total),
             threshold_refresh_ok: self.drain_counter(&self.threshold_refresh_ok_total),
             threshold_refresh_err: self.drain_counter(&self.threshold_refresh_err_total),
@@ -804,10 +810,16 @@ impl RuntimeMetrics {
         self.evictor_sweeps_total.fetch_add(1, Ordering::Relaxed);
         self.evictor_time_evicted_total
             .fetch_add(report.batches_time_evicted as u64, Ordering::Relaxed);
+        self.evictor_ingest_fallback_evicted_total.fetch_add(
+            report.batches_ingest_fallback_evicted as u64,
+            Ordering::Relaxed,
+        );
+        self.evictor_stateless_reclaimed_total
+            .fetch_add(report.batches_stateless_reclaimed as u64, Ordering::Relaxed);
         self.evictor_memory_evicted_total
             .fetch_add(report.batches_memory_evicted as u64, Ordering::Relaxed);
         for w in &report.per_window_evicted {
-            self.add_window_evict(&w.window_name, w.time_evicted as u64);
+            self.add_window_evict(&w.window_name, w.total() as u64);
         }
         for t in &report.lookback_truncations {
             self.add_window_lookup_truncated(&t.window_name, t.batches as u64);

@@ -184,16 +184,24 @@ fn add_evict_report_tracks_per_window_eviction() {
     let report = EvictReport {
         windows_scanned: 1,
         batches_time_evicted: 2,
+        batches_ingest_fallback_evicted: 1,
+        batches_stateless_reclaimed: 3,
         batches_memory_evicted: 1,
         per_window_evicted: vec![WindowEvictCount {
             window_name: "win_a".into(),
             time_evicted: 2,
+            ingest_fallback_evicted: 1,
+            stateless_reclaimed: 3,
         }],
         lookback_truncations: vec![],
         memory_pressure: false,
     };
     metrics.add_evict_report(&report);
-    assert_eq!(metrics.snapshot().window_evict.get("win_a"), Some(&2));
+    let snap = metrics.snapshot();
+    assert_eq!(snap.window_evict.get("win_a"), Some(&6));
+    assert_eq!(snap.evictor_time_evicted, 2);
+    assert_eq!(snap.evictor_ingest_fallback_evicted, 1);
+    assert_eq!(snap.evictor_stateless_reclaimed, 3);
 }
 
 #[test]
@@ -208,6 +216,8 @@ fn add_evict_report_tracks_lookback_truncation() {
     let report = EvictReport {
         windows_scanned: 1,
         batches_time_evicted: 0,
+        batches_ingest_fallback_evicted: 0,
+        batches_stateless_reclaimed: 0,
         batches_memory_evicted: 1,
         per_window_evicted: vec![],
         lookback_truncations: vec![LookbackTruncation {

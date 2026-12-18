@@ -10,12 +10,23 @@ use tokio::sync::Notify;
 // EvictReport
 // ---------------------------------------------------------------------------
 
-/// Per-window eviction counts.
+/// Per-window Phase-1 eviction counts, split by reason.
 #[derive(::jumo_derive::Jumo, Debug, Clone)]
 #[jumo(kind = "struct", domain = "Engine", module = "Engine.WindowEviction")]
 pub struct WindowEvictCount {
     pub window_name: String,
+    /// Event-time expired batches.
     pub time_evicted: usize,
+    /// Timeless batches reclaimed by ingestion-time fallback.
+    pub ingest_fallback_evicted: usize,
+    /// Already-acked batches reclaimed from a stateless (`over = 0`) window.
+    pub stateless_reclaimed: usize,
+}
+
+impl WindowEvictCount {
+    pub fn total(&self) -> usize {
+        self.time_evicted + self.ingest_fallback_evicted + self.stateless_reclaimed
+    }
 }
 
 /// Summary of a single [`Evictor::run_once`] call.
@@ -23,7 +34,14 @@ pub struct WindowEvictCount {
 #[jumo(kind = "struct", domain = "Engine", module = "Engine.WindowEviction")]
 pub struct EvictReport {
     pub windows_scanned: usize,
+    /// Phase-1 batches reclaimed by pure event-time expiry.
     pub batches_time_evicted: usize,
+    /// Phase-1 timeless batches reclaimed by ingestion-time fallback
+    /// (`ingested_at + over`) because their time column had no valid values.
+    pub batches_ingest_fallback_evicted: usize,
+    /// Phase-1 already-acked batches reclaimed from stateless (`over = 0`)
+    /// consumed windows.
+    pub batches_stateless_reclaimed: usize,
     pub batches_memory_evicted: usize,
     pub per_window_evicted: Vec<WindowEvictCount>,
     /// Lookback history forced out under global `max_total_bytes` pressure
@@ -37,6 +55,15 @@ pub struct EvictReport {
     /// appends) rather than let the evictor lose data a pull rule has not
     /// yet read.
     pub memory_pressure: bool,
+}
+
+impl EvictReport {
+    /// Total batches reclaimed in Phase 1 across all reasons.
+    pub fn batches_phase1_evicted(&self) -> usize {
+        self.batches_time_evicted
+            + self.batches_ingest_fallback_evicted
+            + self.batches_stateless_reclaimed
+    }
 }
 
 /// One window's forced lookback-history truncation during a global-memory
@@ -194,6 +221,8 @@ impl Evictor {
         let mut report = EvictReport {
             windows_scanned: 0,
             batches_time_evicted: 0,
+            batches_ingest_fallback_evicted: 0,
+            batches_stateless_reclaimed: 0,
             batches_memory_evicted: 0,
             per_window_evicted: Vec::new(),
             lookback_truncations: Vec::new(),
@@ -209,7 +238,6 @@ impl Evictor {
         for name in &names {
             report.windows_scanned += 1;
             let win = registry.get_window(name).unwrap();
-            let before = win.batch_count();
             // Time eviction must cut on the window's **event-time watermark**,
             // not wall clock. Nexmark event times are absolute (~2026-01-01),
             // so a wall-clock cutoff would treat every batch as expired on
@@ -219,13 +247,17 @@ impl Evictor {
                 .progress(name)
                 .map(|p| p.min_acked())
                 .unwrap_or(u64::MAX);
-            win.evict_expired_acked_at(win.watermark_nanos(), floor, now_instant);
-            let evicted = before - win.batch_count();
-            report.batches_time_evicted += evicted;
+            let counts = win.evict_expired_acked_at(win.watermark_nanos(), floor, now_instant);
+            let evicted = counts.total();
+            report.batches_time_evicted += counts.event_time;
+            report.batches_ingest_fallback_evicted += counts.ingest_fallback;
+            report.batches_stateless_reclaimed += counts.stateless;
             if evicted > 0 {
                 report.per_window_evicted.push(WindowEvictCount {
                     window_name: name.clone(),
-                    time_evicted: evicted,
+                    time_evicted: counts.event_time,
+                    ingest_fallback_evicted: counts.ingest_fallback,
+                    stateless_reclaimed: counts.stateless,
                 });
             }
         }
@@ -1643,6 +1675,9 @@ mod tests {
         out.append(make_null_ts(999)).unwrap();
 
         let mut total_phase1_evicted = 0usize;
+        let mut total_event_time = 0usize;
+        let mut total_ingest_fallback = 0usize;
+        let mut total_stateless = 0usize;
         let base = Instant::now();
         // 连续写入 10 批（远超 3 批的单窗 max_window_bytes），每批写入后消费者立即 ack，
         // 并在合成时钟推进 31s 后触发 Evictor 清扫：两张消费窗都不应触发任何内存驱逐。
@@ -1657,7 +1692,10 @@ mod tests {
                 report.batches_memory_evicted, 0,
                 "不应触发 Phase 2 内存驱逐"
             );
-            total_phase1_evicted += report.batches_time_evicted;
+            total_phase1_evicted += report.batches_phase1_evicted();
+            total_event_time += report.batches_time_evicted;
+            total_ingest_fallback += report.batches_ingest_fallback_evicted;
+            total_stateless += report.batches_stateless_reclaimed;
             assert!(gm.memory_usage() <= gm.max_window_bytes());
             assert!(sf.memory_usage() <= sf.max_window_bytes());
         }
@@ -1671,5 +1709,11 @@ mod tests {
         assert_eq!(sf.batch_count(), 0, "over=0 已消费流式窗应全部回收");
         assert_eq!(out.batch_count(), 1, "无消费者输出窗不得被 Phase 1 误删");
         assert_eq!(total_phase1_evicted, 20);
+        assert_eq!(
+            total_event_time, 0,
+            "无有效事件时间的批不得计为事件时间驱逐"
+        );
+        assert_eq!(total_ingest_fallback, 10);
+        assert_eq!(total_stateless, 10);
     }
 }

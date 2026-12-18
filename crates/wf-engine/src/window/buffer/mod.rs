@@ -504,16 +504,17 @@ pub struct Window {
     /// 每批 1 行时曾逐 append 打一条 WARN（~21ms 12 条刷屏）。现改为首条
     /// 驱逐详报 + 静默累计，达标（行数/时长）或 episode 结束时输出汇总。
     eviction_warn: std::sync::Mutex<EvictionWarnTracker>,
-    /// Number of non-empty batches appended via `append_with_watermark*` whose
-    /// declared time column contained no valid non-null timestamps (all-null
-    /// or non-timestamp array), preventing event-time watermark advancement.
+    /// Number of non-empty appended batches whose declared time column
+    /// contained no valid non-null timestamps (all-null or non-timestamp
+    /// array), preventing event-time watermark advancement. Counted for all
+    /// append paths (`append_with_watermark*` and direct `append*`).
     pub(super) missing_time_batches_total: AtomicU64,
     /// Unreported delta of [`Self::missing_time_batches_total`] drained by
     /// periodic metrics sampling (`window.missing_time_total`).
     pub(super) missing_time_batches_pending: AtomicU64,
-    /// One-shot guard so a window with a persistently missing/null time column
-    /// emits a single diagnostic WARN instead of spamming on every append.
-    pub(super) missing_time_warned: AtomicBool,
+    /// Throttled WARN state for missing-time batches (first occurrence + at
+    /// most one re-warning per [`MISSING_TIME_WARN_INTERVAL`]).
+    missing_time_warn: std::sync::Mutex<MissingTimeWarnTracker>,
 }
 
 // ---------------------------------------------------------------------------
@@ -634,6 +635,42 @@ fn eviction_ended_message(name: &str, max_bytes: usize, rollup: &EvictionWarnRol
     )
 }
 
+/// Minimum interval between missing-time WARNs for one window.
+const MISSING_TIME_WARN_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Throttled missing-time WARN state: warn on the first occurrence, suppress
+/// subsequent batches for [`MISSING_TIME_WARN_INTERVAL`], then warn again with
+/// the suppressed count so a recurring problem (e.g. after a hot reload or
+/// upstream regression) stays visible without per-append log spam.
+#[derive(Debug, Default)]
+struct MissingTimeWarnTracker {
+    last_warned: Option<Instant>,
+    suppressed: u64,
+}
+
+impl MissingTimeWarnTracker {
+    /// Returns `Some(suppressed_since_last)` when a warning should be emitted
+    /// at `now` (0 on the first warning), or `None` while throttled.
+    fn record(&mut self, now: Instant) -> Option<u64> {
+        match self.last_warned {
+            None => {
+                self.last_warned = Some(now);
+                Some(0)
+            }
+            Some(last) if now.saturating_duration_since(last) >= MISSING_TIME_WARN_INTERVAL => {
+                let suppressed = self.suppressed;
+                self.last_warned = Some(now);
+                self.suppressed = 0;
+                Some(suppressed)
+            }
+            Some(_) => {
+                self.suppressed += 1;
+                None
+            }
+        }
+    }
+}
+
 impl Window {
     /// Create a new empty window.
     pub fn new(params: WindowParams, config: WindowConfig) -> Self {
@@ -667,7 +704,7 @@ impl Window {
             eviction_warn: std::sync::Mutex::new(EvictionWarnTracker::default()),
             missing_time_batches_total: AtomicU64::new(0),
             missing_time_batches_pending: AtomicU64::new(0),
-            missing_time_warned: AtomicBool::new(false),
+            missing_time_warn: std::sync::Mutex::new(MissingTimeWarnTracker::default()),
         }
     }
 
@@ -681,6 +718,33 @@ impl Window {
     /// runtime metrics export (`window.missing_time_total`).
     pub fn take_missing_time_batches_delta(&self) -> u64 {
         self.missing_time_batches_pending.swap(0, Ordering::AcqRel)
+    }
+
+    /// Record one appended batch whose declared time column carried no valid
+    /// timestamp. Shared by all append paths; emits a throttled diagnostic WARN
+    /// (first occurrence, then at most one re-warning per
+    /// [`MISSING_TIME_WARN_INTERVAL`]) including the batch source when known.
+    pub(super) fn record_missing_time_batch(&self, source: Option<&str>) {
+        self.missing_time_batches_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.missing_time_batches_pending
+            .fetch_add(1, Ordering::Relaxed);
+        let warn = self
+            .missing_time_warn
+            .lock()
+            .expect("missing time warn lock poisoned")
+            .record(Instant::now());
+        if let Some(suppressed) = warn
+            && let Some(time_idx) = self.time_col_index
+        {
+            let col_name = self.schema.field(time_idx).name();
+            log::warn!(
+                "{}",
+                watermark::missing_time_warn_message(
+                    &self.name, col_name, self.over, source, suppressed
+                )
+            );
+        }
     }
 
     /// Mark whether this window's single-writer actor has finished its
@@ -988,7 +1052,7 @@ impl Window {
     /// schema does not match the window schema. After appending, memory
     /// eviction runs if `current_bytes > max_window_bytes`.
     pub fn append(&self, batch: RecordBatch) -> CoreResult<()> {
-        self.append_inner(batch, None, None, None).map(|_| ())
+        self.append_inner(batch, None, None, None, None).map(|_| ())
     }
 
     /// Append a RecordBatch whose events were already parsed *outside* the
@@ -999,7 +1063,7 @@ impl Window {
         batch: RecordBatch,
         parsed_events: Arc<Vec<Arc<Event>>>,
     ) -> CoreResult<()> {
-        self.append_inner(batch, Some(parsed_events), None, None)
+        self.append_inner(batch, Some(parsed_events), None, None, None)
             .map(|_| ())
     }
 
@@ -1014,7 +1078,13 @@ impl Window {
         byte_size: usize,
         shard_rows: Option<Arc<Vec<Vec<u32>>>>,
     ) -> CoreResult<u64> {
-        self.append_inner(batch, Some(parsed_events), Some(byte_size), shard_rows)
+        self.append_inner(
+            batch,
+            Some(parsed_events),
+            Some(byte_size),
+            shard_rows,
+            None,
+        )
     }
 
     /// Append a RecordBatch *without* pre-parsed events but *with* a
@@ -1033,7 +1103,7 @@ impl Window {
         byte_size: usize,
         shard_rows: Option<Arc<Vec<Vec<u32>>>>,
     ) -> CoreResult<u64> {
-        self.append_inner(batch, None, Some(byte_size), shard_rows)
+        self.append_inner(batch, None, Some(byte_size), shard_rows, None)
     }
 
     fn append_inner(
@@ -1042,6 +1112,7 @@ impl Window {
         parsed_events: Option<Arc<Vec<Arc<Event>>>>,
         byte_size: Option<usize>,
         shard_rows: Option<Arc<Vec<Vec<u32>>>>,
+        source: Option<&str>,
     ) -> CoreResult<u64> {
         if batch.num_rows() == 0 {
             return Ok(0);
@@ -1066,6 +1137,9 @@ impl Window {
         }
 
         let event_time_range = self.extract_time_range(&batch);
+        if self.time_col_index.is_some() && event_time_range.is_none() {
+            self.record_missing_time_batch(source);
+        }
         let row_count = batch.num_rows();
         // Account by *content* bytes, not Arrow buffer allocations: IPC decode
         // inflates `get_array_memory_size` with padding (~7x for decoded arrays),
@@ -1146,7 +1220,7 @@ impl Window {
                 }
                 // Pinned rows: this batch may still hold rows a join-target
                 // reader needs. Exceed the budget rather than lose them.
-                if pinned && tb.event_time_range.1 >= retention_ns {
+                if pinned && tb.retained_by_pin(retention_ns) {
                     break;
                 }
                 // `BTreeMap::remove` returns the owned value: dropping it
@@ -1356,19 +1430,17 @@ impl Window {
 
     // -- private helpers ----------------------------------------------------
 
-    /// Extract the (min, max) event-time range from a batch.
+    /// Extract the `(min, max)` event-time range from a batch.
     ///
-    /// Returns `(i64::MIN, i64::MAX)` sentinel when there is no time column,
-    /// the column cannot be downcast, or all values are null.
-    fn extract_time_range(&self, batch: &RecordBatch) -> (i64, i64) {
-        let Some(idx) = self.time_col_index else {
-            return (i64::MIN, i64::MAX);
-        };
+    /// Returns `None` when there is no time column, the column cannot be
+    /// downcast to `TimestampNanosecondArray`, or all values are null. Using
+    /// `Option` (rather than an `i64::MAX` sentinel) keeps a legitimate
+    /// timestamp value of `i64::MAX` distinguishable from a missing one.
+    fn extract_time_range(&self, batch: &RecordBatch) -> Option<(i64, i64)> {
+        let idx = self.time_col_index?;
 
         let col = batch.column(idx);
-        let Some(ts_array) = col.as_any().downcast_ref::<TimestampNanosecondArray>() else {
-            return (i64::MIN, i64::MAX);
-        };
+        let ts_array = col.as_any().downcast_ref::<TimestampNanosecondArray>()?;
 
         let mut min_val = i64::MAX;
         let mut max_val = i64::MIN;
@@ -1383,11 +1455,7 @@ impl Window {
             }
         }
 
-        if found {
-            (min_val, max_val)
-        } else {
-            (i64::MIN, i64::MAX)
-        }
+        found.then_some((min_val, max_val))
     }
 }
 
@@ -1787,5 +1855,21 @@ mod eviction_warn_tests {
         let ended = eviction_ended_message("sdm_event", 268_435_456, &rollup);
         assert!(ended.contains("episode ended"));
         assert!(ended.contains("16 row(s)"));
+    }
+
+    #[test]
+    fn missing_time_warn_tracker_throttles_and_rewarns_with_suppressed_count() {
+        let mut tracker = MissingTimeWarnTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(tracker.record(t0), Some(0), "首条立即告警");
+        assert_eq!(tracker.record(t0 + Duration::from_secs(1)), None);
+        assert_eq!(tracker.record(t0 + Duration::from_secs(2)), None);
+        // 超过节流间隔：再次告警并携带期间抑制条数（2 条）
+        assert_eq!(
+            tracker.record(t0 + MISSING_TIME_WARN_INTERVAL),
+            Some(2),
+            "超时后再次告警并汇总抑制数"
+        );
+        assert_eq!(tracker.record(t0 + MISSING_TIME_WARN_INTERVAL), None);
     }
 }

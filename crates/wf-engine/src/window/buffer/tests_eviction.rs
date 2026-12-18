@@ -381,7 +381,7 @@ fn evict_oldest_acked_respects_retention_pin() {
 /// D4（2026-08-25 闭环）：**时间驱逐同样尊重保留 pin**——deferred join 的
 /// 挂起实例需要 `[lo, hi]` 内的右行，`over` 只是内存参数，绝不能因调小 over
 /// 删掉评估还要用的行（100M q4 over=1h 精确 / over=30m 欠发 6-9k 的根因）。
-/// 只删整体在 pin 之前的批；`event_time_range.1 ≥ pin` 的批保留到评估后。
+/// 只删整体在 pin 之前的批；`retained_by_pin(pin)` 的批保留到评估后。
 #[test]
 fn evict_expired_respects_retention_pin() {
     let schema = test_schema();
@@ -750,12 +750,8 @@ fn lookback_floor_protects_over_history_under_memory_eviction() {
         .into_iter()
         .enumerate()
     {
-        win.append_with_watermark(make_batch(
-            win.schema(),
-            &[ts],
-            &[100 * (i as i64 + 1)],
-        ))
-        .unwrap();
+        win.append_with_watermark(make_batch(win.schema(), &[ts], &[100 * (i as i64 + 1)]))
+            .unwrap();
     }
     assert_eq!(
         win.batch_count(),
@@ -869,10 +865,23 @@ fn missing_time_batches_tracked_and_fallback_evicts_after_over() {
         test_config(usize::MAX),
     );
 
-    let msg = missing_time_warn_message("gateway_metrics", "ts", Duration::from_secs(30));
+    let msg = missing_time_warn_message(
+        "gateway_metrics",
+        "ts",
+        Duration::from_secs(30),
+        Some("kafka_metrics"),
+        0,
+    );
     assert!(msg.contains("gateway_metrics"));
     assert!(msg.contains("`ts`"));
     assert!(msg.contains("30s"));
+    assert!(
+        msg.contains("source `kafka_metrics`"),
+        "WARN 应包含批次来源便于定位上游"
+    );
+    let repeat =
+        missing_time_warn_message("gateway_metrics", "ts", Duration::from_secs(30), None, 7);
+    assert!(repeat.contains("7 additional missing-time batch(es) suppressed"));
 
     win.append_with_watermark(make_batch_nullable_time(&schema, &[None, None], &[1, 2]))
         .unwrap(); // seq 0
@@ -905,7 +914,7 @@ fn missing_time_batches_tracked_and_fallback_evicts_after_over() {
     assert_eq!(win.batch_count(), 0);
 }
 
-/// 混合窗口队头出现单批全空 `ts`（`event_time_range.1 == i64::MAX`）时：
+/// 混合窗口队头出现单批全空 `ts`（`event_time_range == None`）时：
 /// 旧实现会因 `i64::MAX < cutoff` 永假而永久阻塞后续有效时间批次的 Phase 1 回收；
 /// 引入摄入时间兜底后，队头无时间批超过 `over` 即弹出，并在同轮放行其后的过期有效批。
 #[test]
@@ -1051,4 +1060,103 @@ fn stateless_over_zero_window_reclaims_acked_only_when_consumed_and_unpinned() {
     win.register_lookback_reader("rule_has");
     win.evict_expired_acked(i64::MIN, 2);
     assert_eq!(win.batch_count(), 1);
+}
+
+/// 合法的 `Timestamp(Ns)` 值 `i64::MAX`（约 2262-04-11）不得被当作缺失时间哨兵：
+/// 不计入 missing_time，也不走摄入时间兜底驱逐。
+#[test]
+fn valid_i64_max_timestamp_is_not_treated_as_missing_time() {
+    use std::time::Instant;
+
+    let schema = test_schema_nullable_time();
+    let win = Window::new(
+        WindowParams {
+            name: "max_ts".into(),
+            schema: schema.clone(),
+            time_col_index: Some(0),
+            over: Duration::from_secs(30),
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        test_config(usize::MAX),
+    );
+    win.append_with_watermark(make_batch_nullable_time(&schema, &[Some(i64::MAX)], &[1]))
+        .unwrap();
+
+    assert_eq!(win.missing_time_batches_total(), 0);
+    assert_eq!(win.take_missing_time_batches_delta(), 0);
+    // watermark 按 max_event_time - delay(5s) 推进，而非停滞在 i64::MIN。
+    assert_eq!(win.watermark_nanos(), i64::MAX - 5_000_000_000);
+
+    let base = Instant::now();
+    win.evict_expired_acked_at(win.watermark_nanos(), 1, base + Duration::from_secs(60));
+    assert_eq!(
+        win.batch_count(),
+        1,
+        "合法 i64::MAX 事件时间不得被摄入时间兜底驱逐"
+    );
+}
+
+/// 直接 `append()` 路径同样计入 missing_time 计数（下沉到 `append_inner` 后
+/// 覆盖所有入窗路径，不再仅限 `append_with_watermark*`）。
+#[test]
+fn direct_append_tracks_missing_time_batches() {
+    let schema = test_schema_nullable_time();
+    let win = Window::new(
+        WindowParams {
+            name: "direct_null_ts".into(),
+            schema: schema.clone(),
+            time_col_index: Some(0),
+            over: Duration::from_secs(30),
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        test_config(usize::MAX),
+    );
+    win.append(make_batch_nullable_time(&schema, &[None], &[1]))
+        .unwrap();
+    assert_eq!(win.missing_time_batches_total(), 1);
+    assert_eq!(win.take_missing_time_batches_delta(), 1);
+}
+
+/// 多消费者场景：`over = 0` 窗只在**最慢消费者**都 ack 后（`min_acked` 推进到
+/// 该批之后）才回收已消费批次；带时间列的 `over = 0` 窗同样适用。
+#[test]
+fn stateless_over_zero_reclaims_at_min_consumer_floor() {
+    let schema = test_schema_nullable_time();
+    let progress = Arc::new(WindowProgress::new());
+    let fast = progress.register();
+    let slow = progress.register();
+    let win = Window::new(
+        WindowParams {
+            name: "stateless_two_consumers".into(),
+            schema: schema.clone(),
+            time_col_index: Some(0),
+            over: Duration::ZERO,
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        test_config(usize::MAX),
+    );
+    win.set_progress(Arc::clone(&progress));
+    win.append_with_watermark(make_batch_nullable_time(&schema, &[Some(1)], &[1]))
+        .unwrap(); // seq 0
+    win.append_with_watermark(make_batch_nullable_time(&schema, &[Some(2)], &[2]))
+        .unwrap(); // seq 1
+
+    // 只有快消费者 ack 到 seq 0：最慢消费者还在 0 → 不回收。
+    fast.store(1, Ordering::Release);
+    win.evict_expired_acked(0, progress.min_acked());
+    assert_eq!(win.batch_count(), 2);
+
+    // 两个消费者都 ack 到 seq 0：只回收 seq 0，保留未读 seq 1。
+    slow.store(1, Ordering::Release);
+    win.evict_expired_acked(0, progress.min_acked());
+    assert_eq!(win.batch_count(), 1);
+
+    // 两个消费者都 ack 到 seq 2：剩余批全部回收。
+    fast.store(2, Ordering::Release);
+    slow.store(2, Ordering::Release);
+    win.evict_expired_acked(0, progress.min_acked());
+    assert_eq!(win.batch_count(), 0);
 }

@@ -143,7 +143,9 @@ impl Window {
                 .err();
         }
 
-        let (min_event_time, max_event_time) = self.extract_time_range(&batch);
+        let event_time_range = self.extract_time_range(&batch);
+        let min_event_time = event_time_range.map(|(min, _)| min);
+        let max_event_time = event_time_range.map(|(_, max)| max);
 
         // Lateness check FIRST against the current watermark (before this batch
         // advances it). This ensures a batch cannot be rejected by its own
@@ -152,7 +154,9 @@ impl Window {
         // watermark after we read it, which only makes our check more lenient
         // (never falsely late) — source windows are single-writer (the ordered
         // commit task) in steady state anyway.
-        if self.time_col_index.is_some() && min_event_time != i64::MIN {
+        if self.time_col_index.is_some()
+            && let Some(min_event_time) = min_event_time
+        {
             let allowed = self.config.allowed_lateness.as_duration().as_nanos() as i64;
             let cutoff = self
                 .watermark_nanos
@@ -170,26 +174,31 @@ impl Window {
         }
 
         // Advance watermark AFTER lateness check (monotonic).
-        if self.time_col_index.is_some() && max_event_time != i64::MAX {
+        if self.time_col_index.is_some()
+            && let Some(max_event_time) = max_event_time
+        {
             let delay = self.config.watermark.as_duration().as_nanos() as i64;
             let candidate = max_event_time.saturating_sub(delay);
             self.watermark_nanos.fetch_max(candidate, Ordering::AcqRel);
         }
 
+        let source_ref = source.as_deref();
         let seq = match (parsed_events, byte_size) {
             (Some(events), Some(size)) => {
-                self.append_parsed_sized(batch, events, size, shard_rows)?
+                self.append_inner(batch, Some(events), Some(size), shard_rows, source_ref)?
             }
             (Some(events), None) => {
-                self.append_parsed(batch, events)?;
+                self.append_inner(batch, Some(events), None, shard_rows, source_ref)?;
                 0
             }
             // Columnar/deferred commit (pull-model sharded match rules):
             // events are `None` but `shard_rows` carries the precomputed
             // partition — must be persisted into the window log, not dropped.
-            (None, Some(size)) => self.append_sized(batch, size, shard_rows)?,
+            (None, Some(size)) => {
+                self.append_inner(batch, None, Some(size), shard_rows, source_ref)?
+            }
             (None, None) => {
-                self.append(batch)?;
+                self.append_inner(batch, None, None, shard_rows, source_ref)?;
                 0
             }
         };
@@ -201,32 +210,20 @@ impl Window {
         // → snapshot join 静默 miss（buffer 有行、索引没有；q3 丢 0~16 早期
         // auction，oracle 对拍定位）。推进时序与 per-source 提交前沿一致：只在
         // 真正 append 后记录，提交前沿永远不会领先索引内容。
-        if let Some(time_idx) = self.time_col_index {
-            if max_event_time == i64::MAX {
-                self.missing_time_batches_total
-                    .fetch_add(1, Ordering::Relaxed);
-                self.missing_time_batches_pending
-                    .fetch_add(1, Ordering::Relaxed);
-                if !self.missing_time_warned.swap(true, Ordering::AcqRel) {
-                    let col_name = self.schema.field(time_idx).name();
-                    log::warn!(
-                        "{}",
-                        missing_time_warn_message(&self.name, col_name, self.over)
-                    );
-                }
-            } else {
-                // Raw max event time (before the watermark delay) — the global data
-                // tail the rule task needs at flush (see `max_event_time_nanos`).
-                self.max_event_time_nanos
-                    .fetch_max(max_event_time, Ordering::AcqRel);
-            }
+        if self.time_col_index.is_some()
+            && let Some(max_event_time) = max_event_time
+        {
+            // Raw max event time (before the watermark delay) — the global data
+            // tail the rule task needs at flush (see `max_event_time_nanos`).
+            self.max_event_time_nanos
+                .fetch_max(max_event_time, Ordering::AcqRel);
         }
         // 2026-08-25（跨源提交乱序修复）：记录该 source 的已提交最大事件时间。
         // 只在真正 append（非 DroppedLate）后记录；无时间列窗口不推进 max，
         // 不记录（源路径不产生时间语义）。
         if let Some(src) = source
             && self.time_col_index.is_some()
-            && max_event_time != i64::MAX
+            && let Some(max_event_time) = max_event_time
         {
             self.per_source_max_event_time
                 .lock()
@@ -278,16 +275,31 @@ impl Window {
     }
 }
 
-/// Diagnostic WARN message emitted once per window when a batch arrives with
-/// no valid non-null timestamps in the declared `time` column.
-pub(super) fn missing_time_warn_message(name: &str, col_name: &str, over: Duration) -> String {
+/// Diagnostic WARN message emitted (throttled per window) when a batch arrives
+/// with no valid non-null timestamps in the declared `time` column.
+pub(super) fn missing_time_warn_message(
+    name: &str,
+    col_name: &str,
+    over: Duration,
+    source: Option<&str>,
+    suppressed: u64,
+) -> String {
+    let source_note = match source.filter(|s| !s.is_empty()) {
+        Some(src) => format!(" (source `{src}`)"),
+        None => String::new(),
+    };
+    let suppressed_note = if suppressed > 0 {
+        format!("; {suppressed} additional missing-time batch(es) suppressed since last warning")
+    } else {
+        String::new()
+    };
     if over > Duration::ZERO {
         format!(
-            "window `{name}` received a batch with no valid timestamps in declared time column `{col_name}` (over={over:?}); event-time watermark cannot advance from null/missing values — unpinned acked batches without event time will fall back to ingestion-time eviction after `over` (lookback/join-pinned windows remain retained)"
+            "window `{name}`{source_note} received a batch with no valid timestamps in declared time column `{col_name}` (over={over:?}){suppressed_note}; event-time watermark cannot advance from null/missing values — unpinned acked batches without event time will fall back to ingestion-time eviction after `over` (lookback/join-pinned windows remain retained)"
         )
     } else {
         format!(
-            "window `{name}` received a batch with no valid timestamps in declared time column `{col_name}` (over=0s); event-time watermark cannot advance from null/missing values"
+            "window `{name}`{source_note} received a batch with no valid timestamps in declared time column `{col_name}` (over=0s){suppressed_note}; event-time watermark cannot advance from null/missing values"
         )
     }
 }

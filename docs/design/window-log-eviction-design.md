@@ -67,7 +67,7 @@ commit 路径、metrics 并发读 atomic；改造成本（驱逐搬进 actor + i
 
 **代码**：`wf-engine/src/window/progress.rs`、`fanout/`、`evictor.rs`
 
-核心不变量：**batch 可驱逐 ⇔ 事件时间过期 && 所有消费者已 ack seq+1**
+核心不变量：**batch 可驱逐 ⇔ 所有消费者已 ack seq+1 &&（事件时间过期 | 无有效事件时间且摄入时间超过 over | over=0 无 pin）**；lookback/D4 retention pin 仍会 fail-safe 保留。
 
 - `RulePush` 消息携带 window seq；
 - 规则任务处理完该 seq 后 ack（`WindowProgress` 记录 per-consumer floor）;
