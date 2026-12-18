@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use arrow::record_batch::RecordBatch;
 use orion_error::conversion::ToStructError;
@@ -200,11 +201,25 @@ impl Window {
         // → snapshot join 静默 miss（buffer 有行、索引没有；q3 丢 0~16 早期
         // auction，oracle 对拍定位）。推进时序与 per-source 提交前沿一致：只在
         // 真正 append 后记录，提交前沿永远不会领先索引内容。
-        if self.time_col_index.is_some() && max_event_time != i64::MAX {
-            // Raw max event time (before the watermark delay) — the global data
-            // tail the rule task needs at flush (see `max_event_time_nanos`).
-            self.max_event_time_nanos
-                .fetch_max(max_event_time, Ordering::AcqRel);
+        if let Some(time_idx) = self.time_col_index {
+            if max_event_time == i64::MAX {
+                self.missing_time_batches_total
+                    .fetch_add(1, Ordering::Relaxed);
+                self.missing_time_batches_pending
+                    .fetch_add(1, Ordering::Relaxed);
+                if !self.missing_time_warned.swap(true, Ordering::AcqRel) {
+                    let col_name = self.schema.field(time_idx).name();
+                    log::warn!(
+                        "{}",
+                        missing_time_warn_message(&self.name, col_name, self.over)
+                    );
+                }
+            } else {
+                // Raw max event time (before the watermark delay) — the global data
+                // tail the rule task needs at flush (see `max_event_time_nanos`).
+                self.max_event_time_nanos
+                    .fetch_max(max_event_time, Ordering::AcqRel);
+            }
         }
         // 2026-08-25（跨源提交乱序修复）：记录该 source 的已提交最大事件时间。
         // 只在真正 append（非 DroppedLate）后记录；无时间列窗口不推进 max，
@@ -260,5 +275,19 @@ impl Window {
     pub(crate) fn set_watermark_for_test(&self, watermark_nanos: i64) {
         self.watermark_nanos
             .store(watermark_nanos, Ordering::Release);
+    }
+}
+
+/// Diagnostic WARN message emitted once per window when a batch arrives with
+/// no valid non-null timestamps in the declared `time` column.
+pub(super) fn missing_time_warn_message(name: &str, col_name: &str, over: Duration) -> String {
+    if over > Duration::ZERO {
+        format!(
+            "window `{name}` received a batch with no valid timestamps in declared time column `{col_name}` (over={over:?}); event-time watermark cannot advance from null/missing values — unpinned acked batches without event time will fall back to ingestion-time eviction after `over` (lookback/join-pinned windows remain retained)"
+        )
+    } else {
+        format!(
+            "window `{name}` received a batch with no valid timestamps in declared time column `{col_name}` (over=0s); event-time watermark cannot advance from null/missing values"
+        )
     }
 }

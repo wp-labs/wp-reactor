@@ -255,6 +255,7 @@ impl RuntimeMetrics {
             window_append_total: window_map("window", "append_total"),
             window_evict_total: window_map("window", "evict_total"),
             window_lookup_truncated_total: window_map("window", "lookup_truncated_total"),
+            window_missing_time_total: window_map("window", "missing_time_total"),
             window_late_total: window_map("window", "late_total"),
             receiver_decode_seconds: Histogram::from_seconds_bounds(
                 DEFAULT_HISTOGRAM_BUCKETS_SECONDS,
@@ -650,6 +651,14 @@ impl RuntimeMetrics {
             c.fetch_add(count, Ordering::Relaxed);
         }
     }
+    pub fn add_window_missing_time(&self, window: &str, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some(c) = self.window_missing_time_total.get(window) {
+            c.fetch_add(count, Ordering::Relaxed);
+        }
+    }
     pub fn add_window_late(&self, window: &str, count: u64) {
         if let Some(c) = self.window_late_total.get(window) {
             c.fetch_add(count, Ordering::Relaxed);
@@ -735,6 +744,7 @@ impl RuntimeMetrics {
             window_append: self.drain_map(&self.window_append_total),
             window_evict: self.drain_map(&self.window_evict_total),
             window_lookup_truncated: self.drain_map(&self.window_lookup_truncated_total),
+            window_missing_time: self.drain_map(&self.window_missing_time_total),
             window_late: self.drain_map(&self.window_late_total),
             receiver_decode_latency: self.receiver_decode_seconds.snapshot(),
             alert_dispatch_latency: self.alert_dispatch_seconds.snapshot(),

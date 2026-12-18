@@ -299,6 +299,9 @@ impl MetricsSnapshot {
         for (window, v) in &self.window_lookup_truncated {
             out.push(metric("window", "lookup_truncated_total", window, *v));
         }
+        for (window, v) in &self.window_missing_time {
+            out.push(metric("window", "missing_time_total", window, *v));
+        }
         for (window, v) in &self.window_late {
             out.push(metric("window", "late_total", window, *v));
         }

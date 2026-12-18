@@ -59,6 +59,7 @@ impl RuntimeMetrics {
                 .map(|p| p.completion_gap(win.next_seq()))
                 .unwrap_or(0);
             store_gauge(self.window_acked_lag.get(&window_name), gap);
+            self.add_window_missing_time(&window_name, win.take_missing_time_batches_delta());
         }
     }
 }
@@ -66,6 +67,14 @@ impl RuntimeMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{Int64Array, TimestampNanosecondArray};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use arrow::record_batch::RecordBatch;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use wf_config::{DistMode, EvictPolicy, LatePolicy, WindowConfig};
+    use wf_engine::window::{WindowDef, WindowParams, WindowRegistry};
 
     #[test]
     fn store_gauge_writes_and_ignores_absent_slot() {
@@ -75,5 +84,74 @@ mod tests {
         // 未注册槽（None）→ 无操作不 panic
         store_gauge(None, 7);
         assert_eq!(g.load(Ordering::Relaxed), 42);
+    }
+
+    #[test]
+    fn sample_windows_exports_and_drains_missing_time_total() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let reg = WindowRegistry::build(vec![WindowDef {
+            params: WindowParams {
+                name: "gateway_metrics".into(),
+                schema: schema.clone(),
+                time_col_index: Some(0),
+                over: Duration::from_secs(30),
+                materialize_fields: None,
+                defer_materialization: false,
+            },
+            streams: vec![],
+            config: WindowConfig {
+                name: "gateway_metrics".into(),
+                mode: DistMode::Local,
+                max_window_bytes: (1024 * 1024).into(),
+                over_cap: Duration::from_secs(30).into(),
+                evict_policy: EvictPolicy::TimeFirst,
+                watermark: Duration::from_secs(5).into(),
+                allowed_lateness: Duration::from_secs(0).into(),
+                late_policy: LatePolicy::Drop,
+                table: None,
+            },
+        }])
+        .unwrap();
+        let router = Router::new(reg);
+        let win = router.registry().get_window("gateway_metrics").unwrap();
+        let null_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(TimestampNanosecondArray::from(vec![None, None])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+            ],
+        )
+        .unwrap();
+        win.append_with_watermark(null_batch.clone()).unwrap();
+        win.append_with_watermark(null_batch).unwrap();
+
+        let metrics =
+            RuntimeMetrics::new(&[], &["gateway_metrics".to_string()], &[], BTreeMap::new());
+        metrics.sample_windows(&router);
+        let snap = metrics.snapshot();
+        assert_eq!(snap.window_missing_time.get("gateway_metrics"), Some(&2));
+        let recs = snap.to_records();
+        assert!(
+            recs.iter().any(|r| {
+                r.field_value("stage") == Some("window")
+                    && r.field_value("name") == Some("missing_time_total")
+                    && r.field_value("label") == Some("gateway_metrics")
+                    && r.field_value("value") == Some("2")
+            }),
+            "window.missing_time_total 指标记录必须导出"
+        );
+
+        // 下一次采样与快照无新增缺失批次 → 归零。
+        metrics.sample_windows(&router);
+        assert_eq!(
+            metrics
+                .snapshot()
+                .window_missing_time
+                .get("gateway_metrics"),
+            Some(&0)
+        );
     }
 }

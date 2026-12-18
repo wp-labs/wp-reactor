@@ -504,6 +504,16 @@ pub struct Window {
     /// 每批 1 行时曾逐 append 打一条 WARN（~21ms 12 条刷屏）。现改为首条
     /// 驱逐详报 + 静默累计，达标（行数/时长）或 episode 结束时输出汇总。
     eviction_warn: std::sync::Mutex<EvictionWarnTracker>,
+    /// Number of non-empty batches appended via `append_with_watermark*` whose
+    /// declared time column contained no valid non-null timestamps (all-null
+    /// or non-timestamp array), preventing event-time watermark advancement.
+    pub(super) missing_time_batches_total: AtomicU64,
+    /// Unreported delta of [`Self::missing_time_batches_total`] drained by
+    /// periodic metrics sampling (`window.missing_time_total`).
+    pub(super) missing_time_batches_pending: AtomicU64,
+    /// One-shot guard so a window with a persistently missing/null time column
+    /// emits a single diagnostic WARN instead of spamming on every append.
+    pub(super) missing_time_warned: AtomicBool,
 }
 
 // ---------------------------------------------------------------------------
@@ -655,7 +665,22 @@ impl Window {
             parked_pin: RwLock::new(None),
             actor_drained: AtomicBool::new(true),
             eviction_warn: std::sync::Mutex::new(EvictionWarnTracker::default()),
+            missing_time_batches_total: AtomicU64::new(0),
+            missing_time_batches_pending: AtomicU64::new(0),
+            missing_time_warned: AtomicBool::new(false),
         }
+    }
+
+    /// Cumulative count of non-empty batches whose declared `time` column had
+    /// no valid non-null timestamps (watermark could not advance from them).
+    pub fn missing_time_batches_total(&self) -> u64 {
+        self.missing_time_batches_total.load(Ordering::Relaxed)
+    }
+
+    /// Drain the unreported increment of missing-time batches for periodic
+    /// runtime metrics export (`window.missing_time_total`).
+    pub fn take_missing_time_batches_delta(&self) -> u64 {
+        self.missing_time_batches_pending.swap(0, Ordering::AcqRel)
     }
 
     /// Mark whether this window's single-writer actor has finished its
