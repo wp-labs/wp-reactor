@@ -43,7 +43,8 @@ pub(in crate::window) struct TimedBatch {
     pub(super) batch: Arc<RecordBatch>,
     /// (min, max) event time in nanoseconds.
     pub(super) event_time_range: (i64, i64),
-    #[allow(dead_code)]
+    /// Wall-clock ingestion timestamp used as an expiration fallback when a
+    /// batch carries no valid event timestamp (`event_time_range.1 == i64::MAX`).
     pub(super) ingested_at: Instant,
     pub(super) row_count: usize,
     pub(super) byte_size: usize,

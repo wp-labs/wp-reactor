@@ -172,6 +172,25 @@ impl Evictor {
     /// "evict oldest regardless of floor" backstop that broke pull-mode
     /// window delivery.
     pub fn run_once(&self, registry: &WindowRegistry, _now_nanos: i64) -> EvictReport {
+        self.run_once_inner(registry, _now_nanos, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_once_at(
+        &self,
+        registry: &WindowRegistry,
+        now_nanos: i64,
+        now_instant: Instant,
+    ) -> EvictReport {
+        self.run_once_inner(registry, now_nanos, now_instant)
+    }
+
+    fn run_once_inner(
+        &self,
+        registry: &WindowRegistry,
+        _now_nanos: i64,
+        now_instant: Instant,
+    ) -> EvictReport {
         let mut report = EvictReport {
             windows_scanned: 0,
             batches_time_evicted: 0,
@@ -200,7 +219,7 @@ impl Evictor {
                 .progress(name)
                 .map(|p| p.min_acked())
                 .unwrap_or(u64::MAX);
-            win.evict_expired_acked(win.watermark_nanos(), floor);
+            win.evict_expired_acked_at(win.watermark_nanos(), floor, now_instant);
             let evicted = before - win.batch_count();
             report.batches_time_evicted += evicted;
             if evicted > 0 {
@@ -1546,5 +1565,111 @@ mod tests {
 
         assert!(report.lookback_truncations.is_empty());
         assert_eq!(win.batch_count(), 2, "显式 D4 pin 的数据不得被强删");
+    }
+
+    /// 端到端复现 `gateway_metrics`（声明 `time = ts, over = 30s` 但报文中无顶层 `ts`）
+    /// 与 `over = 0` 无状态流式窗在 `Evictor` 周期清扫下的行为：
+    /// 只要消费者正常 ack，Phase 1 无损回收会持续释放旧批，不再撞满 `max_window_bytes`
+    /// 触发内存驱逐，且未注册消费者的无时间输出窗不受影响。
+    #[test]
+    fn evictor_reclaims_timeless_and_stateless_consumed_windows_without_memory_eviction() {
+        let nullable_schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let make_null_ts = |v: i64| {
+            RecordBatch::try_new(
+                nullable_schema.clone(),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(vec![None])),
+                    Arc::new(Int64Array::from(vec![v])),
+                ],
+            )
+            .unwrap()
+        };
+        let one_batch = content_bytes(&make_null_ts(1));
+        let mut tight_cfg = test_config();
+        tight_cfg.max_window_bytes = (one_batch * 3).into();
+
+        let reg = WindowRegistry::build(vec![
+            WindowDef {
+                params: WindowParams {
+                    name: "gateway_metrics".into(),
+                    schema: nullable_schema.clone(),
+                    time_col_index: Some(0),
+                    over: Duration::from_secs(30),
+                    materialize_fields: None,
+                    defer_materialization: false,
+                },
+                streams: vec![],
+                config: tight_cfg.clone(),
+            },
+            WindowDef {
+                params: WindowParams {
+                    name: "stateless_feed".into(),
+                    schema: nullable_schema.clone(),
+                    time_col_index: None,
+                    over: Duration::ZERO,
+                    materialize_fields: None,
+                    defer_materialization: false,
+                },
+                streams: vec![],
+                config: tight_cfg,
+            },
+            WindowDef {
+                params: WindowParams {
+                    name: "output_alert".into(),
+                    schema: nullable_schema.clone(),
+                    time_col_index: None,
+                    over: Duration::ZERO,
+                    materialize_fields: None,
+                    defer_materialization: false,
+                },
+                streams: vec![],
+                config: test_config(),
+            },
+        ])
+        .unwrap();
+
+        let gm_slot = reg.progress("gateway_metrics").unwrap().register();
+        let sf_slot = reg.progress("stateless_feed").unwrap().register();
+        // output_alert 不注册消费者，模拟输出窗。
+
+        let evictor = Evictor::new(Arc::new(EvictionGate::new(one_batch * 100)));
+        let gm = reg.get_window("gateway_metrics").unwrap();
+        let sf = reg.get_window("stateless_feed").unwrap();
+        let out = reg.get_window("output_alert").unwrap();
+
+        out.append(make_null_ts(999)).unwrap();
+
+        let mut total_phase1_evicted = 0usize;
+        let base = Instant::now();
+        // 连续写入 10 批（远超 3 批的单窗 max_window_bytes），每批写入后消费者立即 ack，
+        // 并在合成时钟推进 31s 后触发 Evictor 清扫：两张消费窗都不应触发任何内存驱逐。
+        for i in 0..10u64 {
+            gm.append_with_watermark(make_null_ts(i as i64)).unwrap();
+            sf.append_with_watermark(make_null_ts(i as i64)).unwrap();
+            gm_slot.store(i + 1, Ordering::Release);
+            sf_slot.store(i + 1, Ordering::Release);
+
+            let report = evictor.run_once_at(&reg, 0, base + Duration::from_secs(31 * (i + 1)));
+            assert_eq!(
+                report.batches_memory_evicted, 0,
+                "不应触发 Phase 2 内存驱逐"
+            );
+            total_phase1_evicted += report.batches_time_evicted;
+            assert!(gm.memory_usage() <= gm.max_window_bytes());
+            assert!(sf.memory_usage() <= sf.max_window_bytes());
+        }
+
+        assert_eq!(gm.missing_time_batches_total(), 10);
+        assert_eq!(
+            gm.batch_count(),
+            0,
+            "gateway_metrics 已消费且过 over 的批应全部回收"
+        );
+        assert_eq!(sf.batch_count(), 0, "over=0 已消费流式窗应全部回收");
+        assert_eq!(out.batch_count(), 1, "无消费者输出窗不得被 Phase 1 误删");
+        assert_eq!(total_phase1_evicted, 20);
     }
 }

@@ -823,3 +823,232 @@ fn lookback_floor_without_time_horizon_retains_all_and_gates_forced_truncation()
     assert!(win.can_force_truncate_lookback(2));
     assert!(win.evict_oldest_lookback_truncated(2).is_some());
 }
+
+fn test_schema_nullable_time() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+        Field::new("value", DataType::Int64, false),
+    ]))
+}
+
+fn make_batch_nullable_time(
+    schema: &SchemaRef,
+    times: &[Option<i64>],
+    values: &[i64],
+) -> RecordBatch {
+    RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(TimestampNanosecondArray::from(times.to_vec())),
+            Arc::new(Int64Array::from(values.to_vec())),
+        ],
+    )
+    .unwrap()
+}
+
+/// 声明了 `time = ts` + `over > 0` 但入窗批次 `ts` 全空（如 gateway_metrics v2 帧）：
+/// - 记录 `missing_time_batches_total` 与可 drain 的 delta；
+/// - 诊断 WARN 文案包含窗名、列名与 `over`；
+/// - 未 pin 且已 ack 的无时间批在超过 `over`（按摄入时间）后被 Phase 1 正常回收，
+///   未 ack 批仍受 `acked_floor` 保护。
+#[test]
+fn missing_time_batches_tracked_and_fallback_evicts_after_over() {
+    use crate::window::buffer::watermark::missing_time_warn_message;
+    use std::time::Instant;
+
+    let schema = test_schema_nullable_time();
+    let win = Window::new(
+        WindowParams {
+            name: "gateway_metrics".into(),
+            schema: schema.clone(),
+            time_col_index: Some(0),
+            over: Duration::from_secs(30),
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        test_config(usize::MAX),
+    );
+
+    let msg = missing_time_warn_message("gateway_metrics", "ts", Duration::from_secs(30));
+    assert!(msg.contains("gateway_metrics"));
+    assert!(msg.contains("`ts`"));
+    assert!(msg.contains("30s"));
+
+    win.append_with_watermark(make_batch_nullable_time(&schema, &[None, None], &[1, 2]))
+        .unwrap(); // seq 0
+    win.append_with_watermark(make_batch_nullable_time(&schema, &[None], &[3]))
+        .unwrap(); // seq 1
+
+    assert_eq!(win.watermark_nanos(), i64::MIN, "全空时间列不推进水位线");
+    assert_eq!(win.missing_time_batches_total(), 2);
+    assert_eq!(win.take_missing_time_batches_delta(), 2);
+    assert_eq!(win.take_missing_time_batches_delta(), 0, "delta 消费后归零");
+    assert_eq!(win.missing_time_batches_total(), 2, "累计值保持不变");
+
+    let base = Instant::now();
+    // 未超过 over=30s：即便全部 ack（floor=2）也不提前回收。
+    win.evict_expired_acked_at(win.watermark_nanos(), 2, base + Duration::from_secs(10));
+    assert_eq!(win.batch_count(), 2);
+
+    // 超过 over=30s，但消费者仅 ack 到 seq 0（floor=1）：只回收 seq 0，保留未读 seq 1。
+    let g_before = win.generation();
+    win.evict_expired_acked_at(win.watermark_nanos(), 1, base + Duration::from_secs(31));
+    assert_eq!(win.batch_count(), 1);
+    assert_eq!(win.total_rows(), 1);
+    assert!(
+        win.generation() > g_before,
+        "摄入时间兜底回收须推进 generation"
+    );
+
+    // 消费者 ack seq 1（floor=2）后全部回收。
+    win.evict_expired_acked_at(win.watermark_nanos(), 2, base + Duration::from_secs(31));
+    assert_eq!(win.batch_count(), 0);
+}
+
+/// 混合窗口队头出现单批全空 `ts`（`event_time_range.1 == i64::MAX`）时：
+/// 旧实现会因 `i64::MAX < cutoff` 永假而永久阻塞后续有效时间批次的 Phase 1 回收；
+/// 引入摄入时间兜底后，队头无时间批超过 `over` 即弹出，并在同轮放行其后的过期有效批。
+#[test]
+fn timeless_head_batch_does_not_block_valid_time_eviction() {
+    use std::time::Instant;
+
+    let schema = test_schema_nullable_time();
+    let win = Window::new(
+        WindowParams {
+            name: "mixed_ts".into(),
+            schema: schema.clone(),
+            time_col_index: Some(0),
+            over: Duration::from_secs(30),
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        test_config(usize::MAX),
+    );
+
+    // seq 0: 全空 ts；seq 1: 有效旧时间 1s；seq 2: 有效新时间 50s → watermark=45s, cutoff=15s。
+    win.append_with_watermark(make_batch_nullable_time(&schema, &[None], &[1]))
+        .unwrap();
+    win.append_with_watermark(make_batch_nullable_time(
+        &schema,
+        &[Some(1_000_000_000)],
+        &[2],
+    ))
+    .unwrap();
+    win.append_with_watermark(make_batch_nullable_time(
+        &schema,
+        &[Some(50_000_000_000)],
+        &[3],
+    ))
+    .unwrap();
+    assert_eq!(win.missing_time_batches_total(), 1);
+    assert_eq!(win.watermark_nanos(), 45_000_000_000);
+
+    let base = Instant::now();
+    // 队头无时间批未满 30s → 暂保留（seq 1 仍在其后）。
+    win.evict_expired_acked_at(win.watermark_nanos(), 3, base + Duration::from_secs(5));
+    assert_eq!(win.batch_count(), 3);
+
+    // 超过 over=30s：seq 0 按摄入时间过期、seq 1（1s < 15s）同轮按事件时间过期，仅留 seq 2（50s）。
+    win.evict_expired_acked_at(win.watermark_nanos(), 3, base + Duration::from_secs(31));
+    assert_eq!(win.batch_count(), 1);
+    assert_eq!(win.total_rows(), 1);
+}
+
+/// 回看保护窗（Issue #35）或显式 D4 retention pin 窗收到全空 `ts` 批次时，
+/// 摄入时间兜底不得绕过保留前沿，仍维持 fail-safe 全保留语义。
+#[test]
+fn pinned_or_lookback_window_retains_timeless_batches_fail_safe() {
+    use std::time::Instant;
+
+    let schema = test_schema_nullable_time();
+    let base = Instant::now();
+
+    // 1. lookback reader（Inner/Anti join 或 window.has）
+    let lb = Window::new(
+        WindowParams {
+            name: "lb_null_ts".into(),
+            schema: schema.clone(),
+            time_col_index: Some(0),
+            over: Duration::from_secs(10),
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        test_config(usize::MAX),
+    );
+    lb.register_lookback_reader("rule_has");
+    lb.append_with_watermark(make_batch_nullable_time(&schema, &[None], &[1]))
+        .unwrap();
+    lb.evict_expired_acked_at(lb.watermark_nanos(), 1, base + Duration::from_secs(60));
+    assert_eq!(
+        lb.batch_count(),
+        1,
+        "lookback 保护窗不得按摄入时间提前丢弃无时间批"
+    );
+
+    // 2. 显式 D4 retention pin（deferred/snapshot/asof join）
+    let pinned = Window::new(
+        WindowParams {
+            name: "pin_null_ts".into(),
+            schema: schema.clone(),
+            time_col_index: Some(0),
+            over: Duration::from_secs(10),
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        test_config(usize::MAX),
+    );
+    let progress = Arc::new(WindowProgress::new());
+    pinned.set_progress(Arc::clone(&progress));
+    let pin = progress.register_retention_pin();
+    pin.store(1_000_000_000, Ordering::Release);
+    pinned
+        .append_with_watermark(make_batch_nullable_time(&schema, &[None], &[1]))
+        .unwrap();
+    pinned.evict_expired_acked_at(pinned.watermark_nanos(), 1, base + Duration::from_secs(60));
+    assert_eq!(
+        pinned.batch_count(),
+        1,
+        "显式 D4 pin 窗不得提前丢弃无时间批"
+    );
+}
+
+/// 无状态流式窗（`over = 0`）：
+/// - 无消费者（`acked_floor == u64::MAX`，如输出窗）→ Phase 1 不驱逐；
+/// - 有消费者且未 pin → Phase 1 按 `acked_floor` 静音清理已消费批次，未读批保留；
+/// - 有 lookback/D4 pin → 仍保持 fail-safe 不驱逐。
+#[test]
+fn stateless_over_zero_window_reclaims_acked_only_when_consumed_and_unpinned() {
+    let schema = test_schema_no_time();
+    let win = Window::new(
+        WindowParams {
+            name: "stateless_inlet".into(),
+            schema: schema.clone(),
+            time_col_index: None,
+            over: Duration::ZERO,
+            materialize_fields: None,
+            defer_materialization: false,
+        },
+        test_config(usize::MAX),
+    );
+    win.append(make_batch_no_time(&schema, &[1])).unwrap(); // seq 0
+    win.append(make_batch_no_time(&schema, &[2])).unwrap(); // seq 1
+
+    // 无消费者（acked_floor = u64::MAX）：不驱逐（保持输出窗/单测兼容）。
+    win.evict_expired(i64::MAX);
+    assert_eq!(win.batch_count(), 2);
+
+    // 有消费者但尚未 ack（floor = 0）：未读批不得丢弃。
+    win.evict_expired_acked(i64::MIN, 0);
+    assert_eq!(win.batch_count(), 2);
+
+    // 消费者 ack seq 0（floor = 1）：静默回收 seq 0，保留未读 seq 1。
+    let g_before = win.generation();
+    win.evict_expired_acked(i64::MIN, 1);
+    assert_eq!(win.batch_count(), 1);
+    assert!(win.generation() > g_before);
+
+    // 注册 lookback 读者后即便 ack seq 1（floor = 2）也不得在 Phase 1 回收。
+    win.register_lookback_reader("rule_has");
+    win.evict_expired_acked(i64::MIN, 2);
+    assert_eq!(win.batch_count(), 1);
+}

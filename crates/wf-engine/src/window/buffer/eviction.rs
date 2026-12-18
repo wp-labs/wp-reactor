@@ -1,7 +1,8 @@
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Window;
+use super::types::TimedBatch;
 
 impl Window {
     /// Remove front batches whose max event time is older than `now_nanos - over`.
@@ -21,14 +22,21 @@ impl Window {
     /// ≥ retention_ns` 的批（可能含挂起实例需要的行）保留；只删整体在 pin 之
     /// 前的批。与 `evict_oldest_acked` 的 D4 检查逐分支一致。
     ///
-    /// No-op for windows without a time column or with `over == Duration::ZERO`.
+    /// For unpinned windows with `time_col_index.is_some()` and `over > 0`, a
+    /// front batch lacking any valid event timestamp (`event_time_range.1 ==
+    /// i64::MAX`, e.g. all-null time column) falls back to ingestion-time expiry
+    /// (`ingested_at + over`) so it neither stalls reclamation forever nor
+    /// head-of-line blocks valid batches behind it.
+    ///
+    /// No-op for windows without a time column or with `over == Duration::ZERO`
+    /// when there are no registered pull consumers (`acked_floor == u64::MAX`).
     ///
     /// This unfettered variant is used when the window has no pull consumers
     /// (push mode — the data was already broadcast before landing in the log);
     /// pull windows use [`Self::evict_expired_acked`] so a lagging rule task
     /// never loses unread batches.
     pub fn evict_expired(&self, now_nanos: i64) {
-        self.evict_expired_impl(now_nanos, u64::MAX)
+        self.evict_expired_impl(now_nanos, u64::MAX, Instant::now())
     }
 
     /// Time eviction gated on the consumption floor: only front batches whose
@@ -39,26 +47,77 @@ impl Window {
     /// up (the memory-pressure phase then reclaims them once acked). With no
     /// pull consumers the floor is `u64::MAX` and behaviour matches
     /// [`Self::evict_expired`] exactly.
+    ///
+    /// Additionally, for consumed stateless streaming windows (`over == 0`,
+    /// `acked_floor < u64::MAX`, and no lookback/D4 retention pin), every
+    /// front batch already acked by all live consumers (`seq < acked_floor`)
+    /// is reclaimed silently in Phase 1 instead of accumulating until
+    /// `max_window_bytes` triggers memory-eviction WARN spam.
     pub fn evict_expired_acked(&self, now_nanos: i64, acked_floor: u64) {
-        self.evict_expired_impl(now_nanos, acked_floor)
+        self.evict_expired_impl(now_nanos, acked_floor, Instant::now())
     }
 
-    fn evict_expired_impl(&self, now_nanos: i64, acked_floor: u64) {
-        if self.time_col_index.is_none() || self.over == Duration::ZERO {
+    /// Internal variant accepting an explicit `now_instant` so [`crate::window::Evictor`]
+    /// captures one clock reading per sweep and tests can advance ingestion time
+    /// deterministically without sleeping.
+    pub(crate) fn evict_expired_acked_at(
+        &self,
+        now_nanos: i64,
+        acked_floor: u64,
+        now_instant: Instant,
+    ) {
+        self.evict_expired_impl(now_nanos, acked_floor, now_instant)
+    }
+
+    fn evict_expired_impl(&self, now_nanos: i64, acked_floor: u64, now_instant: Instant) {
+        // D4：保留 pin（deferred join 评估前沿 / issue #35 lookback 保护）同样挡住
+        // 定期驱逐——`i64::MAX` = 无 pin。
+        let retention_ns = self.retention_floor_ns();
+        let pinned = retention_ns != i64::MAX;
+
+        // 无状态流式窗（`over == 0`）：只要存在已注册的活消费者（`acked_floor != u64::MAX`）
+        // 且无回看/D4 保留 pin，已全量 ack 的前置批次不再有任意读者会回看，Phase 1 直接静音
+        // 回收，避免堆满 `max_window_bytes` 后触发内存驱逐 WARN 刷屏。
+        // 无消费者输出窗（`acked_floor == u64::MAX`）与 pinned/lookback 窗保持不驱逐。
+        if self.over == Duration::ZERO {
+            if acked_floor == u64::MAX || pinned {
+                return;
+            }
+            self.evict_front_while(|tb| tb.seq < acked_floor);
+            return;
+        }
+
+        // `over > 0` 但无时间列（仅 Rust API 直接构造场景；`.wfs` 已强制要求 `time` 列）：
+        // 保持原有 no-op 契约。
+        if self.time_col_index.is_none() {
             return;
         }
 
         let over_nanos = self.over.as_nanos() as i64;
         // Saturating: an uninitialized event-time watermark (i64::MIN, e.g.
         // windows appended without `append_with_watermark`) must not panic and
-        // must not evict anything (no batch time < i64::MIN).
+        // must not evict valid-timestamp batches (no valid batch time < i64::MIN).
         let cutoff = now_nanos.saturating_sub(over_nanos);
-        // D4：保留 pin（deferred join 评估前沿）同样挡住时间驱逐——`pinned &&
-        // event_time_range.1 ≥ retention_ns` 的批可能含挂起实例要评估的行，
-        // over 不能删它们（正确性不依赖 over）。`i64::MAX` = 无 pin → 跳过。
-        let retention_ns = self.retention_floor_ns();
-        let pinned = retention_ns != i64::MAX;
 
+        self.evict_front_while(|tb| {
+            let expired = if tb.event_time_range.1 == i64::MAX {
+                // 声明了时间列但该批所有行时间值为空（哨兵 `i64::MAX`）：
+                // 事件时间水位线永远无法令 `i64::MAX < cutoff` 成立，既会令本窗
+                // 永不时间回收，也会队头阻塞其后的有效时间批次。未 pin 且已 ack 时
+                // 按摄入时间兜底过期；pinned/lookback 窗由下方 `!(pinned && ...)`
+                // 拦截（`i64::MAX >= retention_ns` 恒成立），维持 fail-safe 语义。
+                now_instant.saturating_duration_since(tb.ingested_at) >= self.over
+            } else {
+                tb.event_time_range.1 < cutoff
+            };
+            expired && tb.seq < acked_floor && !(pinned && tb.event_time_range.1 >= retention_ns)
+        });
+    }
+
+    fn evict_front_while<F>(&self, mut predicate: F)
+    where
+        F: FnMut(&TimedBatch) -> bool,
+    {
         let mut evicted = false;
         {
             let mut log = self.log.write().expect("window log lock poisoned");
@@ -67,9 +126,7 @@ impl Window {
                     let Some((_, tb)) = log.first_key_value() else {
                         break;
                     };
-                    tb.event_time_range.1 < cutoff
-                        && tb.seq < acked_floor
-                        && !(pinned && tb.event_time_range.1 >= retention_ns)
+                    predicate(tb)
                 };
                 if !removable {
                     break;
