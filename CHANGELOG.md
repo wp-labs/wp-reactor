@@ -4,6 +4,28 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.22.0] — 2026-12-18
+
+### Added
+
+- **缺失时间列与驱逐原因可观测性**：新增按窗口指标 `window.missing_time_total`、
+  `evictor.ingest_fallback_evicted_total` 与 `evictor.stateless_reclaimed_total`；
+  无有效时间戳批次首次出现时输出带窗名、声明时间列、`over` 与批次来源的 `WARN`，
+  后续按 10 分钟节流并在重复告警时附带被抑制批次数。
+
+### Changed
+
+- **驱逐指标口径更精确**：`evictor.time_evicted_total` 现仅统计事件时间过期批次；
+  摄入时间兜底回收与 `over = 0` 已消费批次回收改计入新增的拆分指标，不再混入时间驱逐。
+
+### Fixed
+
+- **缺失时间列 / 无状态 `over = 0` 消费窗口不再长期顶满内存并刷屏驱逐告警**：声明了
+  `time` 列但入窗批次时间列全空时，未 pin 且已 ack 的批次超过 `over` 后按摄入时间兜底回收，
+  并解除混合窗口的队头阻塞（lookback / D4 retention pin 窗口仍保持 fail-safe 保留）；
+  `over = 0` 且存在消费者、无 lookback / D4 pin 的窗口按 `acked_floor` 静默回收已消费批次，
+  无消费者输出窗行为不变。
+
 ## [2.21.0] — 2026-12-17
 
 ### Added
