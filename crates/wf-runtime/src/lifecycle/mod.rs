@@ -40,9 +40,9 @@ pub use types::RuleCatalogEntry;
 
 use bootstrap::load_and_compile;
 use spawn::{
-    cleanup_leftover_spill_files, metrics_record_to_data_record, spawn_alert_task,
-    spawn_evictor_task, spawn_metrics_task, spawn_provider_refresh_task, spawn_receiver_task,
-    spawn_rule_tasks, spawn_threshold_refresh_task, spawn_window_actors,
+    cleanup_leftover_spill_files, dispatch_monitor_batch, spawn_alert_task, spawn_evictor_task,
+    spawn_metrics_task, spawn_provider_refresh_task, spawn_receiver_task, spawn_rule_tasks,
+    spawn_threshold_refresh_task, spawn_window_actors,
 };
 use types::TaskGroup;
 
@@ -856,10 +856,7 @@ pub(crate) async fn export_final_metrics(
     if records.is_empty() {
         return;
     }
-    for record in records {
-        let data = metrics_record_to_data_record(&record);
-        dispatcher.dispatch_to_monitor(&data).await;
-    }
+    dispatch_monitor_batch(dispatcher, records).await;
 }
 
 /// Join a task-group supervisor handle, wrapping both join failures and the

@@ -105,12 +105,9 @@ impl MonitorFilter {
 
     /// Decide whether `record` is forwarded to the monitor sinks.
     pub(crate) fn allows(&self, record: &MetricsRecord) -> bool {
-        let stage = record.field_value("stage").unwrap_or("");
-        let name = record.field_value("name").unwrap_or("");
         // An empty `label` is semantically "no target": treat it the same as an
         // absent field so global rules (`target` omitted) still cover it.
-        let label = record.field_value("label").filter(|l| !l.is_empty());
-        self.allows_metric(stage, name, label)
+        self.allows_metric(&record.stage, &record.name, record.label_name())
     }
 
     /// Decide whether the metric identified by `stage` / `name` / `label`
@@ -201,15 +198,13 @@ mod tests {
     use wf_config::{MetricsMonitorRule, MonitorDefault};
 
     fn record(stage: &str, name: &str, label: Option<&str>) -> MetricsRecord {
-        let mut fields = vec![
-            ("stage".to_string(), stage.to_string()),
-            ("name".to_string(), name.to_string()),
-        ];
-        if let Some(label) = label {
-            fields.push(("label".to_string(), label.to_string()));
+        MetricsRecord {
+            stage: stage.to_string(),
+            name: name.to_string(),
+            value: crate::metrics::MetricValue::Int(1),
+            label: label.map(str::to_string),
+            ..MetricsRecord::default()
         }
-        fields.push(("value".to_string(), "1".to_string()));
-        MetricsRecord { fields }
     }
 
     fn rule(stage: Option<&str>, name: Option<&str>, target: Option<&str>) -> MetricsMonitorRule {
@@ -323,8 +318,8 @@ mod tests {
         ];
         filter.retain_allowed(&mut records);
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0].field_value("name"), Some("matches_total"));
-        assert_eq!(records[1].field_value("name"), Some("decode_seconds_p50"));
+        assert_eq!(records[0].name, "matches_total");
+        assert_eq!(records[1].name, "decode_seconds_p50");
     }
 
     #[test]

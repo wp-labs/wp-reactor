@@ -597,13 +597,22 @@ async fn final_metrics_export_writes_tail_of_stream_emitted_total() {
     let path = dir.path().join("data/out_dat/monitor.jsonl");
     let data = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("monitor file {} not found: {e}", path.display()));
+    let records: Vec<serde_json::Value> = data
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
     assert!(
-        data.contains("emitted_total") && data.contains("r4_rule"),
+        records.iter().any(|v| {
+            v.get("__name__").and_then(|x| x.as_str()) == Some("wf_alert_emitted_total")
+                && v.get("rule_name").and_then(|x| x.as_str()) == Some("r4_rule")
+        }),
         "final export must write the tail-of-stream emitted_total; got: {data}"
     );
     assert!(
-        data.lines()
-            .any(|l| l.contains("emitted_total") && l.contains("\"2\"")),
+        records.iter().any(|v| {
+            v.get("__name__").and_then(|x| x.as_str()) == Some("wf_alert_emitted_total")
+                && v.get("values").and_then(|x| x.as_u64()) == Some(2)
+        }),
         "emitted_total must carry the post-flush delta (2), got: {data}"
     );
 }
@@ -668,9 +677,13 @@ async fn final_metrics_export_drains_counters_once() {
 
     let path = dir.path().join("data/out_dat/monitor.jsonl");
     let data = std::fs::read_to_string(&path).unwrap();
-    let deltas: Vec<&str> = data
+    let deltas: Vec<serde_json::Value> = data
         .lines()
-        .filter(|l| l.contains("\"emitted_total\"") && l.contains("r4_rule"))
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| {
+            v.get("__name__").and_then(|x| x.as_str()) == Some("wf_alert_emitted_total")
+                && v.get("rule_name").and_then(|x| x.as_str()) == Some("r4_rule")
+        })
         .collect();
     assert_eq!(
         deltas.len(),
@@ -678,7 +691,10 @@ async fn final_metrics_export_drains_counters_once() {
         "两次导出各写一条（首条=2，次条=0 drain 后）: {data}"
     );
     assert_eq!(
-        deltas.iter().filter(|l| l.contains("\"2\"")).count(),
+        deltas
+            .iter()
+            .filter(|v| v.get("values").and_then(|x| x.as_u64()) == Some(2))
+            .count(),
         1,
         "增量 2 只写一次（第二次导出不得重复）: {data}"
     );
@@ -711,14 +727,24 @@ async fn final_metrics_export_captures_multiple_rules() {
 
     let path = dir.path().join("data/out_dat/monitor.jsonl");
     let data = std::fs::read_to_string(&path).unwrap();
+    let records: Vec<serde_json::Value> = data
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
     assert!(
-        data.lines()
-            .any(|l| l.contains("emitted_total") && l.contains("r4_rule") && l.contains("\"1\"")),
+        records.iter().any(|v| {
+            v.get("__name__").and_then(|x| x.as_str()) == Some("wf_alert_emitted_total")
+                && v.get("rule_name").and_then(|x| x.as_str()) == Some("r4_rule")
+                && v.get("values").and_then(|x| x.as_u64()) == Some(1)
+        }),
         "r4_rule 增量 1 必须导出: {data}"
     );
     assert!(
-        data.lines()
-            .any(|l| l.contains("emitted_total") && l.contains("q8_rule") && l.contains("\"2\"")),
+        records.iter().any(|v| {
+            v.get("__name__").and_then(|x| x.as_str()) == Some("wf_alert_emitted_total")
+                && v.get("rule_name").and_then(|x| x.as_str()) == Some("q8_rule")
+                && v.get("values").and_then(|x| x.as_u64()) == Some(2)
+        }),
         "q8_rule 增量 2 必须导出: {data}"
     );
 }
@@ -948,24 +974,18 @@ async fn run_metrics_task_applies_monitor_filter_to_batches() {
     handle.abort();
 
     assert!(
-        !batch
-            .iter()
-            .any(|r| r.field_value("name") == Some("events_total")),
+        !batch.iter().any(|r| r.name == "events_total"),
         "excluded events_total must not reach the monitor channel"
     );
     assert!(
-        batch
-            .iter()
-            .any(|r| r.field_value("name") == Some("route_calls_total")),
+        batch.iter().any(|r| r.name == "route_calls_total"),
         "non-excluded counters must still be emitted to the monitor channel"
     );
     // `events_total` shares the `rule` stage with `matches_total`; the latter
     // being present proves the absence of `events_total` is the filter at work,
     // not the rule stage simply producing no records.
     assert!(
-        batch
-            .iter()
-            .any(|r| r.field_value("name") == Some("matches_total")),
+        batch.iter().any(|r| r.name == "matches_total"),
         "other rule-stage records must survive the filter"
     );
 }

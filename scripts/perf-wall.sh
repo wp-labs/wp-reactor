@@ -153,8 +153,8 @@ s = 0
 for line in open(sys.argv[1], errors='replace'):
     try: o = json.loads(line)
     except Exception: continue
-    if o.get('name') == 'append_total':
-        s += int(o.get('value', 0))
+    if o.get('__name__') == 'wf_window_append_total':
+        s += int(o.get('values', 0))
 print(s)
 PYEOF
 )
@@ -164,8 +164,8 @@ lag = {}
 for line in open(sys.argv[1], errors='replace'):
     try: o = json.loads(line)
     except Exception: continue
-    if o.get('name') == 'acked_lag':
-        lag[o.get('label','?')] = int(o.get('value', 0))
+    if o.get('__name__') == 'wf_window_acked_lag':
+        lag[o.get('window_name','?')] = int(o.get('values', 0))
 print(sum(lag.values()))
 PYEOF
 )

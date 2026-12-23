@@ -1,7 +1,7 @@
 //! `MetricsSnapshot` → `MetricsRecord` 序列化（metrics 结构拆件，2026-09-04）。
 //!
 //! 把一次 `snapshot()` 拍下的 [`MetricsSnapshot`]（struct 声明留父层，字段对
-//! metrics 子树可见）摊平成 sink/监控通道传输用的扁平 key-value 记录。记录
+//! metrics 子树可见）摊平成 sink/监控通道传输用的 [`MetricsRecord`]。记录
 //! 构建 helper（`metric`/`metric_with_type`/`metric_source_reason`/
 //! `metric_double`/`hist_p50`/`hist_p99`/`percentile`）留父层收口——测试与
 //! 本模块都经 `use super::*` 取用。
@@ -42,16 +42,10 @@ impl MetricsSnapshot {
         for (source, by_machine) in &self.receiver_source_machine_rows {
             let source_type = self.source_types.get(source).cloned().unwrap_or_default();
             for (machine, v) in by_machine {
-                out.push(MetricsRecord {
-                    fields: vec![
-                        ("stage".into(), "receiver".into()),
-                        ("name".into(), "rows_total".into()),
-                        ("label".into(), source.clone()),
-                        ("source_type".into(), source_type.clone()),
-                        ("machine".into(), machine.clone()),
-                        ("value".into(), v.to_string()),
-                    ],
-                });
+                let mut record =
+                    metric_with_type("receiver", "rows_total", source, &source_type, *v);
+                record.labels.push(("machine".into(), machine.clone()));
+                out.push(record);
             }
         }
         for (source, v) in &self.receiver_source_decode_errors {
@@ -247,16 +241,10 @@ impl MetricsSnapshot {
         for (rule, by_machine) in &self.alert_emitted_detail {
             for (machine, by_scope) in by_machine {
                 for (scope, v) in by_scope {
-                    out.push(MetricsRecord {
-                        fields: vec![
-                            ("stage".into(), "alert".into()),
-                            ("name".into(), "emitted_detail".into()),
-                            ("label".into(), rule.clone()),
-                            ("machine".into(), machine.clone()),
-                            ("scope_key".into(), scope.clone()),
-                            ("value".into(), v.to_string()),
-                        ],
-                    });
+                    let mut record = metric("alert", "emitted_detail", rule, *v);
+                    record.labels.push(("machine".into(), machine.clone()));
+                    record.labels.push(("scope_key".into(), scope.clone()));
+                    out.push(record);
                 }
             }
         }

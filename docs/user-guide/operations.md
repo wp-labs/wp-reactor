@@ -273,7 +273,7 @@ report_interval = "15s"
 # prometheus_listen 为保留字段（默认 "127.0.0.1:9901"）；不会启动 HTTP /metrics 监听
 ```
 
-当前实现通过 monitor sink 按 `report_interval` 周期导出 NDJSON 指标记录（每条记录带 `stage` / `name` / label / value），**不暴露 Prometheus HTTP 端点**；`prometheus_listen` 为保留字段（仅解析/校验并在启动日志中回显，不会创建监听端口），启动日志会明确提示未监听 `/metrics`。
+当前实现通过 monitor sink 按 `report_interval` 周期导出 NDJSON 指标记录（每条记录带 `__name__` / `values` / `ts` / `instance`），**不暴露 Prometheus HTTP 端点**；`prometheus_listen` 为保留字段（仅解析/校验并在启动日志中回显，不会创建监听端口），启动日志会明确提示未监听 `/metrics`。指标名为 `wf_{stage}_{name}`，例如 `wf_receiver_rows_total`。
 
 | stage | name | 含义 |
 |-------|------|------|

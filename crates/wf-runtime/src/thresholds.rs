@@ -1112,11 +1112,11 @@ rule r_dyn_hyst {{
             .to_records()
             .into_iter()
             .find(|r| {
-                r.field_value("stage") == Some("threshold")
-                    && r.field_value("name") == Some("refresh_total")
-                    && r.field_value("label") == Some(label)
+                r.stage == "threshold"
+                    && r.name == "refresh_total"
+                    && r.label.as_deref() == Some(label)
             })
-            .and_then(|r| r.field_value("value").and_then(|v| v.parse().ok()))
+            .and_then(|r| r.value.as_u64())
             .unwrap_or(0)
     }
 

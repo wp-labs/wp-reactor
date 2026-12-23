@@ -961,8 +961,8 @@ mod tests {
         assert!(m2.rule_flush_seconds.is_empty());
     }
 
-    fn record_fields(records: &[MetricsRecord]) -> Vec<Vec<(String, String)>> {
-        records.iter().map(|r| r.fields.clone()).collect()
+    fn record_fields(records: &[MetricsRecord]) -> Vec<MetricsRecord> {
+        records.to_vec()
     }
 
     /// Registration pruning must be exactly equivalent to filtering the full
@@ -1062,7 +1062,7 @@ mod tests {
         let records = m.snapshot().to_records();
         let pairs: HashSet<(&str, &str)> = records
             .iter()
-            .filter_map(|r| Some((r.field_value("stage")?, r.field_value("name")?)))
+            .map(|r| (r.stage.as_str(), r.name.as_str()))
             .collect();
         for &(stage, name, _) in super::filter::EXTERNAL_CONSUMER_METRICS {
             if (stage, name) == ("window", "memory_bytes")
@@ -1129,11 +1129,8 @@ mod tests {
         let find = |records: &[MetricsRecord], stage: &str, name: &str| -> Option<String> {
             records
                 .iter()
-                .find(|r| {
-                    r.field_value("stage") == Some(stage) && r.field_value("name") == Some(name)
-                })
-                .and_then(|r| r.field_value("value"))
-                .map(str::to_string)
+                .find(|r| r.stage == stage && r.name == name)
+                .map(|r| r.value.to_string())
         };
         let records = m.snapshot().to_records();
         assert_eq!(

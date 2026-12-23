@@ -112,11 +112,9 @@ fn snapshot_stats_over_limit_drains() {
     // 导出记录带 `stats_over_limit_total` 名。
     let records = snap.to_records();
     assert!(records.iter().any(|r| {
-        r.fields
-            .iter()
-            .any(|(k, v)| k == "name" && v == "stats_over_limit_total")
-            && r.fields.iter().any(|(k, v)| k == "label" && v == "r1")
-            && r.fields.iter().any(|(k, v)| k == "value" && v == "5")
+        r.name == "stats_over_limit_total"
+            && r.label.as_deref() == Some("r1")
+            && r.value == MetricValue::Int(5)
     }));
     // drain → 0。
     assert_eq!(metrics.snapshot().rule_stats_over_limit.get("r1"), Some(&0));
@@ -299,11 +297,11 @@ fn to_records_produces_expected_structure() {
     let records = snap.to_records();
     assert!(!records.is_empty());
     // Each record should have stage, name, value fields
+    let pid = std::process::id().to_string();
     for r in &records {
-        let keys: Vec<&str> = r.fields.iter().map(|(k, _)| k.as_str()).collect();
-        assert!(keys.contains(&"stage"));
-        assert!(keys.contains(&"name"));
-        assert!(keys.contains(&"value"));
+        assert!(!r.stage.is_empty());
+        assert!(!r.name.is_empty());
+        assert_eq!(r.instance, pid);
     }
 }
 
@@ -338,23 +336,11 @@ fn receiver_window_miss_metrics_are_grouped_by_source_and_reason() {
         records
             .iter()
             .find(|record| {
-                record
-                    .fields
-                    .iter()
-                    .any(|(k, v)| k == "name" && v == "window_miss_total")
-                    && record.fields.iter().any(|(k, v)| k == "label" && v == "s1")
-                    && record
-                        .fields
-                        .iter()
-                        .any(|(k, v)| k == "reason" && v == reason)
+                record.name == "window_miss_total"
+                    && record.label.as_deref() == Some("s1")
+                    && record.extra_label("reason") == Some(reason)
             })
-            .and_then(|record| {
-                record
-                    .fields
-                    .iter()
-                    .find(|(k, _)| k == "value")
-                    .and_then(|(_, v)| v.parse().ok())
-            })
+            .and_then(|record| record.value.as_u64())
             .unwrap_or(0)
     };
 
@@ -401,11 +387,7 @@ fn alert_counters() {
     let records = m.snapshot().to_records();
     let emitted: Vec<_> = records
         .iter()
-        .filter(|r| {
-            r.fields
-                .iter()
-                .any(|(k, v)| k == "name" && v == "emitted_total")
-        })
+        .filter(|r| r.name == "emitted_total")
         .collect();
     assert_eq!(emitted.len(), 1);
 }
@@ -442,14 +424,10 @@ fn rule_memory_bytes_gauge_sums_deltas_and_is_exported() {
     // 负值钳 0（gauge 恒非负，同实例计数）。
     m.adjust_rule_memory_bytes("r1", -5);
     assert_eq!(m.snapshot().rule_memory_bytes["r1"], 0);
-    // 导出记录：stage=rule name=memory_bytes label=r1（metrics.ndjson 可消费）。
+    // 内部记录：stage=rule name=memory_bytes label=r1；导出时 label 落成 rule_name。
     let recs = m.snapshot().to_records();
     assert!(recs.iter().any(|r| {
-        r.fields.iter().any(|(k, v)| k == "stage" && v == "rule")
-            && r.fields
-                .iter()
-                .any(|(k, v)| k == "name" && v == "memory_bytes")
-            && r.fields.iter().any(|(k, v)| k == "label" && v == "r1")
+        r.stage == "rule" && r.name == "memory_bytes" && r.label.as_deref() == Some("r1")
     }));
 }
 
@@ -472,11 +450,8 @@ fn window_memory_accounting_gauges_are_exported() {
     );
     let recs = metrics.snapshot().to_records();
     let has = |recs: &Vec<MetricsRecord>, stage: &str, name: &str, label: &str| -> bool {
-        recs.iter().any(|r| {
-            r.fields.iter().any(|(k, v)| k == "stage" && v == stage)
-                && r.fields.iter().any(|(k, v)| k == "name" && v == name)
-                && r.fields.iter().any(|(k, v)| k == "label" && v == label)
-        })
+        recs.iter()
+            .any(|r| r.stage == stage && r.name == name && r.label.as_deref() == Some(label))
     };
     assert!(
         has(&recs, "window", "memory_bytes", "w1"),

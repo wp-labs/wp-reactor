@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -135,20 +136,127 @@ pub struct RuleRuntimeStats {
     pub emitted_total: u64,
 }
 
-/// A single metrics data point — lightweight key-value pairs for sink transport.
-#[derive(Debug, Clone, ::jumo_derive::Jumo)]
+/// Numeric sample carried by a [`MetricsRecord`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MetricValue {
+    Int(u64),
+    Float(f64),
+}
+
+impl MetricValue {
+    pub fn as_u64(self) -> Option<u64> {
+        match self {
+            Self::Int(value) => Some(value),
+            Self::Float(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for MetricValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(value) => write!(f, "{value}"),
+            Self::Float(value) => write!(f, "{value}"),
+        }
+    }
+}
+
+/// A single metrics data point used by monitor filtering and sink transport.
+#[derive(Debug, Clone, PartialEq, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Runtime", module = "Runtime.Metrics")]
 pub struct MetricsRecord {
-    pub fields: Vec<(String, String)>,
+    pub stage: String,
+    pub name: String,
+    pub value: MetricValue,
+    pub label: Option<String>,
+    pub instance: String,
+    /// Extra labels such as `source_type`, `machine`, `reason`, `rule`, `window`.
+    pub labels: Vec<(String, String)>,
+}
+
+impl Default for MetricsRecord {
+    fn default() -> Self {
+        Self {
+            stage: String::new(),
+            name: String::new(),
+            value: MetricValue::Int(0),
+            label: None,
+            instance: process_instance().to_string(),
+            labels: Vec::new(),
+        }
+    }
 }
 
 impl MetricsRecord {
-    /// Value of the first field with the given key, if present.
-    pub(crate) fn field_value(&self, key: &str) -> Option<&str> {
-        self.fields
+    #[cfg(test)]
+    pub(crate) fn extra_label(&self, key: &str) -> Option<&str> {
+        self.labels
             .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub(crate) fn label_name(&self) -> Option<&str> {
+        self.label.as_deref().filter(|label| !label.is_empty())
+    }
+
+    pub(crate) fn to_data_record(&self, ts_ms: i64) -> wp_model_core::model::DataRecord {
+        use wp_model_core::model::{DataRecord, DataType, Field, FieldStorage, Value};
+
+        let mut out = DataRecord::default();
+        let metric_name = format!("wf_{}_{}", self.stage, self.name);
+        out.push(FieldStorage::from_owned(Field::new(
+            DataType::Chars,
+            "__name__",
+            Value::from(metric_name.as_str()),
+        )));
+        match self.value {
+            MetricValue::Int(value) => {
+                out.push(FieldStorage::from_owned(Field::new(
+                    DataType::Int,
+                    "values",
+                    Value::from(value as i64),
+                )));
+            }
+            MetricValue::Float(value) => {
+                out.push(FieldStorage::from_owned(Field::new(
+                    DataType::Float,
+                    "values",
+                    Value::from(value),
+                )));
+            }
+        }
+        out.push(FieldStorage::from_owned(Field::new(
+            DataType::Int,
+            "ts",
+            Value::from(ts_ms),
+        )));
+        out.push(FieldStorage::from_owned(Field::new(
+            DataType::Chars,
+            "instance",
+            Value::from(self.instance.as_str()),
+        )));
+        if let Some(label) = self.label_name() {
+            let label_name = match self.stage.as_str() {
+                "rule" | "alert" => "rule_name",
+                "window" => "window_name",
+                "threshold" => "result",
+                _ => "source_name",
+            };
+            out.push(FieldStorage::from_owned(Field::new(
+                DataType::Chars,
+                label_name,
+                Value::from(label),
+            )));
+        }
+        for (key, value) in &self.labels {
+            out.push(FieldStorage::from_owned(Field::new(
+                DataType::Chars,
+                key,
+                Value::from(value.as_str()),
+            )));
+        }
+        out
     }
 }
 
@@ -229,15 +337,32 @@ pub(crate) struct MetricsSnapshot {
     alloc: Option<alloc_stats::AllocStats>,
 }
 
+/// Process PID is constant for the lifetime of the process; cache the string
+/// so snapshot serialization does not re-format it on every export.
+fn process_instance() -> &'static str {
+    static PID: OnceLock<String> = OnceLock::new();
+    PID.get_or_init(|| std::process::id().to_string())
+}
+
 // `to_records`（摊平成 `MetricsRecord`）下沉在 `records` 子模块；metric* 记录
 // 构建 helper 收口于此（`records` 与测试经 `use super::*` 共用）。
-fn metric(stage: &str, name: &str, label: &str, value: u64) -> MetricsRecord {
-    let mut fields = vec![("stage".into(), stage.into()), ("name".into(), name.into())];
-    if !label.is_empty() {
-        fields.push(("label".into(), label.into()));
+fn new_record(
+    stage: &str,
+    name: impl Into<String>,
+    label: &str,
+    value: MetricValue,
+) -> MetricsRecord {
+    MetricsRecord {
+        stage: stage.into(),
+        name: name.into(),
+        value,
+        label: (!label.is_empty()).then(|| label.to_string()),
+        ..MetricsRecord::default()
     }
-    fields.push(("value".into(), value.to_string()));
-    MetricsRecord { fields }
+}
+
+fn metric(stage: &str, name: &str, label: &str, value: u64) -> MetricsRecord {
+    new_record(stage, name, label, MetricValue::Int(value))
 }
 
 fn metric_with_type(
@@ -247,15 +372,13 @@ fn metric_with_type(
     source_type: &str,
     value: u64,
 ) -> MetricsRecord {
-    let mut fields = vec![("stage".into(), stage.into()), ("name".into(), name.into())];
-    if !label.is_empty() {
-        fields.push(("label".into(), label.into()));
-    }
+    let mut record = metric(stage, name, label, value);
     if !source_type.is_empty() {
-        fields.push(("source_type".into(), source_type.into()));
+        record
+            .labels
+            .push(("source_type".into(), source_type.into()));
     }
-    fields.push(("value".into(), value.to_string()));
-    MetricsRecord { fields }
+    record
 }
 
 fn metric_source_reason(
@@ -266,55 +389,30 @@ fn metric_source_reason(
     reason: &str,
     value: u64,
 ) -> MetricsRecord {
-    let mut fields = vec![
-        ("stage".into(), stage.into()),
-        ("name".into(), name.into()),
-        ("label".into(), label.into()),
-    ];
-    if !source_type.is_empty() {
-        fields.push(("source_type".into(), source_type.into()));
-    }
-    fields.push(("reason".into(), reason.into()));
-    fields.push(("value".into(), value.to_string()));
-    MetricsRecord { fields }
+    let mut record = metric_with_type(stage, name, label, source_type, value);
+    record.labels.push(("reason".into(), reason.into()));
+    record
 }
 
 fn metric_double(stage: &str, name: &str, rule: &str, window: &str, value: u64) -> MetricsRecord {
-    MetricsRecord {
-        fields: vec![
-            ("stage".into(), stage.into()),
-            ("name".into(), name.into()),
-            ("rule".into(), rule.into()),
-            ("window".into(), window.into()),
-            ("value".into(), value.to_string()),
-        ],
-    }
+    let mut record = new_record(stage, name, "", MetricValue::Int(value));
+    record.labels = vec![
+        ("rule".into(), rule.into()),
+        ("window".into(), window.into()),
+    ];
+    record
+}
+
+fn hist_record(stage: &str, name: String, label: &str, value: f64) -> MetricsRecord {
+    new_record(stage, name, label, MetricValue::Float(value))
 }
 
 fn hist_p50(stage: &str, name: &str, label: &str, h: &HistogramSnapshot) -> MetricsRecord {
-    let p50 = percentile(h, 0.50);
-    let mut fields = vec![
-        ("stage".into(), stage.into()),
-        ("name".into(), format!("{}_p50", name)),
-    ];
-    if !label.is_empty() {
-        fields.push(("label".into(), label.into()));
-    }
-    fields.push(("value".into(), format!("{:.6}", p50)));
-    MetricsRecord { fields }
+    hist_record(stage, format!("{name}_p50"), label, percentile(h, 0.50))
 }
 
 fn hist_p99(stage: &str, name: &str, label: &str, h: &HistogramSnapshot) -> MetricsRecord {
-    let p99 = percentile(h, 0.99);
-    let mut fields = vec![
-        ("stage".into(), stage.into()),
-        ("name".into(), format!("{}_p99", name)),
-    ];
-    if !label.is_empty() {
-        fields.push(("label".into(), label.into()));
-    }
-    fields.push(("value".into(), format!("{:.6}", p99)));
-    MetricsRecord { fields }
+    hist_record(stage, format!("{name}_p99"), label, percentile(h, 0.99))
 }
 
 fn percentile(h: &HistogramSnapshot, p: f64) -> f64 {

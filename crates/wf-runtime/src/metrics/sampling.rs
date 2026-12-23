@@ -67,6 +67,7 @@ impl RuntimeMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::MetricValue;
     use arrow::array::{Int64Array, TimestampNanosecondArray};
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use arrow::record_batch::RecordBatch;
@@ -136,10 +137,10 @@ mod tests {
         let recs = snap.to_records();
         assert!(
             recs.iter().any(|r| {
-                r.field_value("stage") == Some("window")
-                    && r.field_value("name") == Some("missing_time_total")
-                    && r.field_value("label") == Some("gateway_metrics")
-                    && r.field_value("value") == Some("2")
+                r.stage == "window"
+                    && r.name == "missing_time_total"
+                    && r.label.as_deref() == Some("gateway_metrics")
+                    && r.value == MetricValue::Int(2)
             }),
             "window.missing_time_total 指标记录必须导出"
         );

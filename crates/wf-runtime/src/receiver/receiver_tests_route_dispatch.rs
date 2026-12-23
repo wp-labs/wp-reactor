@@ -78,23 +78,13 @@ async fn route_and_dispatch_records_receiver_metrics() {
     .await;
 
     let records = metrics.snapshot().to_records();
-    let rows = records.iter().find(|r| {
-        r.fields
-            .iter()
-            .any(|(k, v)| k == "name" && v == "rows_total")
-            && r.fields.iter().any(|(k, v)| k == "label" && v == "src")
-    });
+    let rows = records
+        .iter()
+        .find(|r| r.name == "rows_total" && r.label.as_deref() == Some("src"));
     let Some(rows) = rows else {
         panic!("expected receiver rows_total metric for source 'src'");
     };
-    let value: u64 = rows
-        .fields
-        .iter()
-        .find(|(k, _)| k == "value")
-        .expect("value field")
-        .1
-        .parse()
-        .expect("numeric value");
+    let value = rows.value.as_u64().expect("numeric value");
     assert_eq!(value, 1);
     wait_for_rows(&router, 1).await;
 }

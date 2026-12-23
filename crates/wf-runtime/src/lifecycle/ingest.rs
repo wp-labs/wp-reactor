@@ -196,18 +196,8 @@ mod tests {
                 .snapshot()
                 .to_records()
                 .into_iter()
-                .find(|r| {
-                    r.fields
-                        .iter()
-                        .any(|(k, v)| k == "name" && v == "rows_total")
-                        && r.fields.iter().any(|(k, v)| k == "label" && v == source)
-                })
-                .and_then(|r| {
-                    r.fields
-                        .iter()
-                        .find(|(k, _)| k == "value")
-                        .and_then(|(_, v)| v.parse::<u64>().ok())
-                })
+                .find(|r| r.name == "rows_total" && r.label.as_deref() == Some(source))
+                .and_then(|r| r.value.as_u64())
                 .unwrap_or(0)
         };
 

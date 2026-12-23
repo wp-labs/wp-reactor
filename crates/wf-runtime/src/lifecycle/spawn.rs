@@ -50,7 +50,6 @@ use crate::engine_task::{
 use crate::error::{RuntimeReason, RuntimeResult};
 use crate::evictor_task;
 use crate::metrics::{MetricsRecord, MonRecv, RuntimeMetrics, run_metrics_task};
-use wp_model_core::model::{DataRecord, DataType, Field, FieldStorage, Value};
 
 use super::types::{RunRule, RunRuleKind, TaskGroup};
 
@@ -61,7 +60,7 @@ pub(super) use receiver::spawn_receiver_task;
 #[path = "spawn_metrics.rs"]
 mod metrics;
 
-pub(super) use metrics::{metrics_record_to_data_record, spawn_metrics_task};
+pub(super) use metrics::{dispatch_monitor_batch, spawn_metrics_task};
 
 // 仅测试（spawn_coverage* / mod tests）消费的 receiver 组 helper——lib 构建无生产
 // 使用，`#[allow(unused_imports)]` 组合（StatsBucket / accumulate_* 先例）。
