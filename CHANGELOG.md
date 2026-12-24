@@ -4,6 +4,12 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.23.0] — latest
+
+### Changed
+
+- **自监控改为标准样本**：全部 monitor 出口统一写入 `__name__` / `values` / `ts` / `instance` 记录。指标名为 `wf_{stage}_{name}`，同一批次共用 Unix 毫秒 `ts`，`instance` 为本进程 PID。
+
 ## [2.22.0] — 2026-12-18
 
 ### Added

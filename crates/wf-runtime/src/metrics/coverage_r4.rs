@@ -22,14 +22,6 @@ fn metrics() -> RuntimeMetrics {
     )
 }
 
-fn record_field<'a>(record: &'a MetricsRecord, name: &str) -> Option<&'a str> {
-    record
-        .fields
-        .iter()
-        .find(|(k, _)| k == name)
-        .map(|(_, v)| v.as_str())
-}
-
 #[test]
 fn to_records_exports_alert_emitted_detail_per_scope() {
     let m = metrics();
@@ -40,20 +32,15 @@ fn to_records_exports_alert_emitted_detail_per_scope() {
     let records = m.snapshot().to_records();
     let detail: Vec<&MetricsRecord> = records
         .iter()
-        .filter(|r| {
-            r.fields
-                .iter()
-                .any(|(k, v)| k == "name" && v == "emitted_detail")
-        })
+        .filter(|r| r.name == "emitted_detail")
         .collect();
     assert_eq!(detail.len(), 3, "one detail record per (machine, scope)");
-    let field = record_field;
-    assert_eq!(field(detail[0], "label"), Some("r1"));
-    assert_eq!(field(detail[0], "machine"), Some("machine-a"));
-    assert_eq!(field(detail[0], "scope_key"), Some("sip=10.0.0.1"));
-    assert_eq!(field(detail[0], "value"), Some("1"));
+    assert_eq!(detail[0].label.as_deref(), Some("r1"));
+    assert_eq!(detail[0].extra_label("machine"), Some("machine-a"));
+    assert_eq!(detail[0].extra_label("scope_key"), Some("sip=10.0.0.1"));
+    assert_eq!(detail[0].value, MetricValue::Int(1));
     // stage/name 形状与其它 alert 记录一致。
-    assert_eq!(field(detail[0], "stage"), Some("alert"));
+    assert_eq!(detail[0].stage, "alert");
 }
 
 #[test]

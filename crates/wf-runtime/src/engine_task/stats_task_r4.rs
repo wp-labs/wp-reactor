@@ -417,18 +417,8 @@ fn over_limit_reported(metrics: &crate::metrics::RuntimeMetrics, rule: &str) -> 
         .snapshot()
         .to_records()
         .iter()
-        .find(|r| {
-            r.fields
-                .iter()
-                .any(|(k, v)| k == "name" && v == "stats_over_limit_total")
-                && r.fields.iter().any(|(k, v)| k == "label" && v == rule)
-        })
-        .and_then(|r| {
-            r.fields
-                .iter()
-                .find(|(k, _)| k == "value")
-                .map(|(_, v)| v.parse::<u64>().unwrap_or(0))
-        })
+        .find(|r| r.name == "stats_over_limit_total" && r.label.as_deref() == Some(rule))
+        .and_then(|r| r.value.as_u64())
         .unwrap_or(0)
 }
 

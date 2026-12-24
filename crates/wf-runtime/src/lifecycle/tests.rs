@@ -538,15 +538,10 @@ rule repeated_fail_bursts {
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
             .filter(|v| {
-                v.get("stage").and_then(|x| x.as_str()) == Some("alert")
-                    && v.get("name").and_then(|x| x.as_str()) == Some("emitted_total")
-                    && v.get("label").and_then(|x| x.as_str()) == Some("brute_force_then_scan")
+                v.get("__name__").and_then(|x| x.as_str()) == Some("wf_alert_emitted_total")
+                    && v.get("rule_name").and_then(|x| x.as_str()) == Some("brute_force_then_scan")
             })
-            .filter_map(|v| {
-                v.get("value")
-                    .and_then(|x| x.as_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-            })
+            .filter_map(|v| v.get("values").and_then(|x| x.as_u64()))
             .sum();
         assert!(
             total >= 1,

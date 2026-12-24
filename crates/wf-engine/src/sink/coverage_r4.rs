@@ -443,6 +443,52 @@ async fn monitor_dispatch_stop_and_stop_monitor_lanes() {
     // Successful monitor dispatch + a failing monitor's error is swallowed.
     dispatcher.dispatch_to_monitor(&sample_record()).await;
     assert!(captured.lock().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn monitor_dispatch_sends_same_record_to_all_sinks() {
+    let file_captured = Arc::new(StdMutex::new(None));
+    let vm_captured = Arc::new(StdMutex::new(None));
+    let mut file = capture_runtime(Arc::clone(&file_captured), None, Vec::new());
+    file.spec.kind = "file".to_string();
+    let mut vm = capture_runtime(Arc::clone(&vm_captured), None, Vec::new());
+    vm.spec.kind = "victoriametrics".to_string();
+    let dispatcher = SinkDispatcher::new(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![Arc::new(file), Arc::new(vm)],
+    );
+
+    let mut record = DataRecord::default();
+    record.push(FieldStorage::from_owned(Field::new(
+        DataType::Chars,
+        "__name__",
+        ModelValue::from("wf_receiver_rows_total"),
+    )));
+    record.push(FieldStorage::from_owned(Field::new(
+        DataType::Chars,
+        "instance",
+        ModelValue::from(std::process::id().to_string().as_str()),
+    )));
+    dispatcher.dispatch_to_monitor(&record).await;
+
+    let file_record = file_captured.lock().unwrap().clone().expect("file record");
+    let vm_record = vm_captured.lock().unwrap().clone().expect("vm record");
+    assert_eq!(
+        file_record
+            .field("__name__")
+            .map(|f| f.get_value().to_string()),
+        Some("wf_receiver_rows_total".to_string())
+    );
+    assert_eq!(
+        vm_record
+            .field("__name__")
+            .map(|f| f.get_value().to_string()),
+        Some("wf_receiver_rows_total".to_string())
+    );
+    assert!(file_record.field("name").is_none());
+    assert!(vm_record.field("name").is_none());
 
     // Accessors.
     assert_eq!(dispatcher.monitor_sinks().len(), 2);

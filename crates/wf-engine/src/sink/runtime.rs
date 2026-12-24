@@ -913,7 +913,11 @@ mod tests {
         }
     }
 
-    fn stop_runtime(handles: usize, live_workers: Vec<usize>, stops: &Arc<AtomicUsize>) -> SinkRuntime {
+    fn stop_runtime(
+        handles: usize,
+        live_workers: Vec<usize>,
+        stops: &Arc<AtomicUsize>,
+    ) -> SinkRuntime {
         SinkRuntime {
             name: "stop".to_string(),
             spec: ResolvedSinkSpec {
@@ -948,9 +952,17 @@ mod tests {
         let stops = Arc::new(AtomicUsize::new(0));
         let runtime = stop_runtime(1, vec![2], &stops);
         runtime.stop_worker(0).await.unwrap();
-        assert_eq!(stops.load(Ordering::SeqCst), 0, "first worker must not stop shared handle");
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            0,
+            "first worker must not stop shared handle"
+        );
         runtime.stop_worker(1).await.unwrap();
-        assert_eq!(stops.load(Ordering::SeqCst), 1, "last worker stops shared handle");
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "last worker stops shared handle"
+        );
     }
 
     #[tokio::test]

@@ -176,28 +176,24 @@ fn to_records_covers_machine_double_and_hist_records() {
     m.observe_event_e2e_latency(Duration::from_millis(4));
 
     let records = m.snapshot().to_records();
-    let names: Vec<&str> = records.iter().map(|r| r.field("name").unwrap()).collect();
+    let names: Vec<&str> = records.iter().map(|r| r.name.as_str()).collect();
 
     // Per-machine rows_total record with the machine label.
     let machine_record = records
         .iter()
-        .find(|r| {
-            r.fields
-                .iter()
-                .any(|(k, v)| k == "machine" && v == "10.0.0.1")
-        })
+        .find(|r| r.extra_label("machine") == Some("10.0.0.1"))
         .expect("machine record");
-    assert_eq!(machine_record.field("name"), Some("rows_total"));
-    assert_eq!(machine_record.field("source_type"), Some("file"));
+    assert_eq!(machine_record.name, "rows_total");
+    assert_eq!(machine_record.extra_label("source_type"), Some("file"));
 
     // Double-label cursor gap record.
     let gap = records
         .iter()
-        .find(|r| r.field("name") == Some("cursor_gap_total"))
+        .find(|r| r.name == "cursor_gap_total")
         .expect("cursor gap record");
-    assert_eq!(gap.field("rule"), Some("r1"));
-    assert_eq!(gap.field("window"), Some("w1"));
-    assert_eq!(gap.field("value"), Some("1"));
+    assert_eq!(gap.extra_label("rule"), Some("r1"));
+    assert_eq!(gap.extra_label("window"), Some("w1"));
+    assert_eq!(gap.value, MetricValue::Int(1));
 
     // Histogram p50/p99 records.
     assert!(names.contains(&"scan_timeout_seconds_p50"));
@@ -209,9 +205,9 @@ fn to_records_covers_machine_double_and_hist_records() {
     let per_source_rows = records
         .iter()
         .filter(|r| {
-            r.field("name") == Some("rows_total")
-                && r.fields.iter().any(|(k, v)| k == "label" && v == "s1")
-                && !r.fields.iter().any(|(k, _)| k == "machine")
+            r.name == "rows_total"
+                && r.label.as_deref() == Some("s1")
+                && r.extra_label("machine").is_none()
         })
         .count();
     assert_eq!(per_source_rows, 0);
@@ -344,31 +340,22 @@ fn maybe_build_metrics_disabled_and_enabled() {
 fn metric_helpers_emit_expected_fields() {
     // `metric` with an empty label omits the label field.
     let rec = metric("stage", "name", "", 7);
-    assert!(!rec.fields.iter().any(|(k, _)| k == "label"));
+    assert!(rec.label.is_none());
     let rec = metric("stage", "name", "lbl", 7);
-    assert_eq!(rec.field("label"), Some("lbl"));
+    assert_eq!(rec.label.as_deref(), Some("lbl"));
 
     // metric_with_type omits source_type when empty.
     let rec = metric_with_type("s", "n", "l", "", 1);
-    assert!(!rec.fields.iter().any(|(k, _)| k == "source_type"));
+    assert!(rec.extra_label("source_type").is_none());
     let rec = metric_with_type("s", "n", "l", "file", 1);
-    assert_eq!(rec.field("source_type"), Some("file"));
+    assert_eq!(rec.extra_label("source_type"), Some("file"));
 
     // metric_source_reason always carries reason.
     let rec = metric_source_reason("s", "n", "l", "file", "why", 2);
-    assert_eq!(rec.field("reason"), Some("why"));
+    assert_eq!(rec.extra_label("reason"), Some("why"));
 
     // metric_double carries rule + window labels.
     let rec = metric_double("s", "n", "r1", "w1", 3);
-    assert_eq!(rec.field("rule"), Some("r1"));
-    assert_eq!(rec.field("window"), Some("w1"));
-}
-
-impl MetricsRecord {
-    fn field(&self, name: &str) -> Option<&str> {
-        self.fields
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
-    }
+    assert_eq!(rec.extra_label("rule"), Some("r1"));
+    assert_eq!(rec.extra_label("window"), Some("w1"));
 }

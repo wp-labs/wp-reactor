@@ -181,26 +181,11 @@ fn window_miss_metric_value(records: &[MetricsRecord], source: &str, reason: &st
     records
         .iter()
         .find(|record| {
-            record
-                .fields
-                .iter()
-                .any(|(k, v)| k == "name" && v == "window_miss_total")
-                && record
-                    .fields
-                    .iter()
-                    .any(|(k, v)| k == "label" && v == source)
-                && record
-                    .fields
-                    .iter()
-                    .any(|(k, v)| k == "reason" && v == reason)
+            record.name == "window_miss_total"
+                && record.label.as_deref() == Some(source)
+                && record.extra_label("reason") == Some(reason)
         })
-        .and_then(|record| {
-            record
-                .fields
-                .iter()
-                .find(|(k, _)| k == "value")
-                .and_then(|(_, v)| v.parse().ok())
-        })
+        .and_then(|record| record.value.as_u64())
         .unwrap_or(0)
 }
 

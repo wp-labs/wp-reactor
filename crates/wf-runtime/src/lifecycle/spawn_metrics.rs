@@ -1,6 +1,6 @@
 //! 监控指标任务组构造（2026-09-03 自 spawn.rs 拆出）：`spawn_metrics_task` 按配置
 //! 拉起 metrics 上报任务，`run_monitor_consumer` 消费监控帧并转发到 sink dispatcher，
-//! `metrics_record_to_data_record` 转 DataRecord。生命周期编排见 `lifecycle/mod.rs`。
+//! `MetricsRecord::to_data_record` 转 DataRecord。生命周期编排见 `lifecycle/mod.rs`。
 
 use super::*;
 use crate::metrics::MonSend;
@@ -51,10 +51,7 @@ fn spawn_monitor_channel(dispatcher: &Option<Arc<SinkDispatcher>>) -> Option<Mon
 
 async fn run_monitor_consumer(mut rx: MonRecv, dispatcher: Arc<SinkDispatcher>) {
     while let Some(records) = rx.recv().await {
-        for record in records {
-            let data = metrics_record_to_data_record(&record);
-            dispatcher.dispatch_to_monitor(&data).await;
-        }
+        dispatch_monitor_batch(&dispatcher, records).await;
     }
     // Monitor channel closed: this consumer exits, but the monitor sinks are
     // stopped by `Reactor::wait` after the final metrics export (the shutdown
@@ -62,27 +59,21 @@ async fn run_monitor_consumer(mut rx: MonRecv, dispatcher: Arc<SinkDispatcher>) 
     // sinks here would drop the tail-of-stream counters from metrics.ndjson).
 }
 
-pub(crate) fn metrics_record_to_data_record(record: &MetricsRecord) -> DataRecord {
-    let mut out = DataRecord::default();
-    for (key, value) in &record.fields {
-        let field = Field::new(DataType::Chars, key, Value::from(value.as_str()));
-        out.push(FieldStorage::from_owned(field));
+pub(crate) async fn dispatch_monitor_batch(
+    dispatcher: &SinkDispatcher,
+    records: Vec<MetricsRecord>,
+) {
+    let ts_ms = chrono::Utc::now().timestamp_millis();
+    for record in records {
+        let data = record.to_data_record(ts_ms);
+        dispatcher.dispatch_to_monitor(&data).await;
     }
-    // 墙钟时间戳（RFC3339 UTC，与 daemon 日志同格式）：metrics.ndjson 每行可
-    // 与墙梯档位时间线对齐（2026-08-31 排查——此前无时间戳，采样无法对应
-    // recv/decode/floor/rules/full 各档）。
-    let ts = chrono::Utc::now().to_rfc3339();
-    out.push(FieldStorage::from_owned(Field::new(
-        DataType::Chars,
-        "time",
-        Value::from(ts.as_str()),
-    )));
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::MetricValue;
 
     fn empty_dispatcher() -> Arc<SinkDispatcher> {
         // 无路由/默认/error/monitor sink 的裸 dispatcher：monitor 派发为 noop。
@@ -105,11 +96,12 @@ mod tests {
             run_monitor_consumer(rx, d).await;
         });
         tx.send(vec![MetricsRecord {
-            fields: vec![("stage".to_string(), "receiver".to_string())],
+            stage: "receiver".to_string(),
+            ..MetricsRecord::default()
         }])
         .await
         .expect("send batch");
-        tx.send(vec![MetricsRecord { fields: vec![] }])
+        tx.send(vec![MetricsRecord::default()])
             .await
             .expect("send batch");
         drop(tx);
@@ -118,14 +110,70 @@ mod tests {
     }
 
     #[test]
-    fn empty_record_keeps_only_timestamp_field() {
-        let record = MetricsRecord { fields: vec![] };
-        let data = metrics_record_to_data_record(&record);
+    fn empty_record_still_emits_standard_metric_fields() {
+        let record = MetricsRecord::default();
+        let data = record.to_data_record(1797991205000);
+        assert_eq!(
+            data.field("__name__").map(|f| f.get_value().to_string()),
+            Some("wf__".to_string())
+        );
+        assert_eq!(
+            data.field("values").map(|f| f.get_value().to_string()),
+            Some("0".to_string())
+        );
+        assert_eq!(
+            data.field("ts").map(|f| f.get_value().to_string()),
+            Some("1797991205000".to_string())
+        );
+        assert_eq!(
+            data.field("instance").map(|f| f.get_value().to_string()),
+            Some(std::process::id().to_string())
+        );
         assert!(data.field("stage").is_none());
-        let time = data
-            .field("time")
-            .map(|f| f.get_value().to_string())
-            .expect("time field must always exist");
-        chrono::DateTime::parse_from_rfc3339(&time).expect("time must be RFC3339");
+        assert!(data.field("time").is_none());
+    }
+
+    #[test]
+    fn data_record_uses_standard_fields_and_process_id() {
+        let record = MetricsRecord {
+            stage: "receiver".to_string(),
+            name: "rows_total".to_string(),
+            value: MetricValue::Int(300),
+            label: Some("source-a".to_string()),
+            instance: "23456".to_string(),
+            labels: vec![
+                ("source_type".to_string(), "kafka".to_string()),
+                ("machine".to_string(), "node-a".to_string()),
+            ],
+        };
+        let data = record.to_data_record(1797991205000);
+        assert_eq!(
+            data.field("__name__").map(|f| f.get_value().to_string()),
+            Some("wf_receiver_rows_total".to_string())
+        );
+        assert_eq!(
+            data.field("values").map(|f| f.get_value().to_string()),
+            Some("300".to_string())
+        );
+        assert_eq!(
+            data.field("ts").map(|f| f.get_value().to_string()),
+            Some("1797991205000".to_string())
+        );
+        assert_eq!(
+            data.field("instance").map(|f| f.get_value().to_string()),
+            Some("23456".to_string())
+        );
+        assert_eq!(
+            data.field("source_name").map(|f| f.get_value().to_string()),
+            Some("source-a".to_string())
+        );
+        assert_eq!(
+            data.field("source_type").map(|f| f.get_value().to_string()),
+            Some("kafka".to_string())
+        );
+        assert!(data.field("stage").is_none());
+        assert!(data.field("name").is_none());
+        assert!(data.field("label").is_none());
+        assert!(data.field("time").is_none());
     }
 }
