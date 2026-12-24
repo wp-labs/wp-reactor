@@ -4,7 +4,7 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
-## [2.23.0] — latest
+## [2.23.0] — 2026-12-21
 
 ### Changed
 
