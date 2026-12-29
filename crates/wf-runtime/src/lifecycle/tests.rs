@@ -542,10 +542,11 @@ rule repeated_fail_bursts {
                     && v.get("rule_name").and_then(|x| x.as_str()) == Some("brute_force_then_scan")
             })
             .filter_map(|v| v.get("values").and_then(|x| x.as_u64()))
-            .sum();
+            .max()
+            .unwrap_or(0);
         assert!(
             total >= 1,
-            "shutdown 后 metrics.ndjson 必须含规则的 EMIT 计数（tick 或 wait() 尾部导出），got total={total}: {data}"
+            "shutdown 后 metrics.ndjson 必须含规则的 EMIT 累计计数（tick 或 wait() 尾部导出），got total={total}: {data}"
         );
 
         let _ = std::fs::remove_dir_all(root);

@@ -62,10 +62,10 @@ fn percentile_empty_returns_zero() {
     assert_eq!(percentile(&snap, 0.99), 0.0);
 }
 
-// -- snapshot drain -------------------------------------------------------
+// -- snapshot cumulative counters ----------------------------------------
 
 #[test]
-fn snapshot_drains_counters_preserves_gauges() {
+fn snapshot_keeps_cumulative_counters_and_gauges() {
     let metrics = RuntimeMetrics::new(
         &["r1".to_string()],
         &["w1".to_string()],
@@ -76,12 +76,11 @@ fn snapshot_drains_counters_preserves_gauges() {
     metrics.inc_receiver_connection();
     metrics.inc_rule_match("r1");
     assert_eq!(metrics.snapshot().receiver_connections, 2);
-    // After drain, counter resets to 0
-    assert_eq!(metrics.snapshot().receiver_connections, 0);
+    assert_eq!(metrics.snapshot().receiver_connections, 2);
 }
 
 #[test]
-fn snapshot_window_append_resets() {
+fn snapshot_window_append_keeps_cumulative() {
     let metrics = RuntimeMetrics::new(
         &["r1".to_string()],
         &["w1".to_string()],
@@ -91,18 +90,18 @@ fn snapshot_window_append_resets() {
     metrics.add_window_append("w1", 100);
     metrics.add_window_append("w1", 200);
     assert_eq!(metrics.snapshot().window_append.get("w1"), Some(&300));
-    assert_eq!(metrics.snapshot().window_append.get("w1"), Some(&0));
+    assert_eq!(metrics.snapshot().window_append.get("w1"), Some(&300));
 }
 
 #[test]
-fn snapshot_stats_over_limit_drains() {
+fn snapshot_stats_over_limit_keeps_cumulative() {
     let metrics = RuntimeMetrics::new(
         &["r1".to_string()],
         &["w1".to_string()],
         &[],
         BTreeMap::new(),
     );
-    // 增量语义: 多次上报累加（stats close 每窗 delta）。
+    // 多次上报累加（stats close 每窗 delta）。
     metrics.inc_rule_stats_over_limit("r1", 3);
     metrics.inc_rule_stats_over_limit("r1", 2);
     let snap = metrics.snapshot();
@@ -116,8 +115,7 @@ fn snapshot_stats_over_limit_drains() {
             && r.label.as_deref() == Some("r1")
             && r.value == MetricValue::Int(5)
     }));
-    // drain → 0。
-    assert_eq!(metrics.snapshot().rule_stats_over_limit.get("r1"), Some(&0));
+    assert_eq!(metrics.snapshot().rule_stats_over_limit.get("r1"), Some(&5));
 }
 
 // -- per-window route counters --------------------------------------------
@@ -261,7 +259,7 @@ fn alert_channel_full_increments() {
     metrics.inc_alert_channel_full();
     metrics.inc_alert_channel_full();
     assert_eq!(metrics.snapshot().alert_channel_full, 2);
-    assert_eq!(metrics.snapshot().alert_channel_full, 0);
+    assert_eq!(metrics.snapshot().alert_channel_full, 2);
 }
 
 // -- E2E latency ----------------------------------------------------------
@@ -318,11 +316,32 @@ fn receiver_source_machine_rows() {
             .get("10.0.0.1"),
         Some(&150)
     );
-    // drain clears
-    assert!(m.snapshot().receiver_source_machine_rows.is_empty());
+    assert_eq!(
+        m.snapshot()
+            .receiver_source_machine_rows
+            .get("s1")
+            .unwrap()
+            .get("10.0.0.1"),
+        Some(&150)
+    );
     // empty machine_id is skipped
     m.add_receiver_source_machine_rows("s1", "", 100);
-    assert!(m.snapshot().receiver_source_machine_rows.is_empty());
+    assert_eq!(
+        m.snapshot()
+            .receiver_source_machine_rows
+            .get("s1")
+            .unwrap()
+            .get("10.0.0.1"),
+        Some(&150)
+    );
+    assert!(
+        m.snapshot()
+            .receiver_source_machine_rows
+            .get("s1")
+            .unwrap()
+            .get("")
+            .is_none()
+    );
 }
 
 #[test]
@@ -346,7 +365,21 @@ fn receiver_window_miss_metrics_are_grouped_by_source_and_reason() {
 
     assert_eq!(value_for("unknown_stream_schema"), 2);
     assert_eq!(value_for("missing_stream_tag_field"), 1);
-    assert!(m.snapshot().receiver_window_misses.is_empty());
+    let snap2 = m.snapshot();
+    assert_eq!(
+        snap2
+            .receiver_window_misses
+            .get("s1")
+            .and_then(|r| r.get("unknown_stream_schema")),
+        Some(&2)
+    );
+    assert_eq!(
+        snap2
+            .receiver_window_misses
+            .get("s1")
+            .and_then(|r| r.get("missing_stream_tag_field")),
+        Some(&1)
+    );
 }
 
 #[test]
@@ -362,8 +395,16 @@ fn alert_emitted_detail() {
         .get("10.0.0.1")
         .unwrap();
     assert_eq!(detail.get("sip=10.0.0.1"), Some(&2));
-    // drain clears
-    assert!(m.snapshot().alert_emitted_detail.is_empty());
+    assert_eq!(
+        m.snapshot()
+            .alert_emitted_detail
+            .get("r1")
+            .unwrap()
+            .get("10.0.0.1")
+            .unwrap()
+            .get("sip=10.0.0.1"),
+        Some(&2)
+    );
     // empty machine_id → "-"
     m.inc_alert_emitted("r1", "", "key=val");
     assert!(
@@ -381,7 +422,7 @@ fn alert_counters() {
     m.inc_sink_dispatch_failed();
     m.inc_sink_dispatch_failed();
     assert_eq!(m.snapshot().alert_sink_dispatch_failed, 2);
-    assert_eq!(m.snapshot().alert_sink_dispatch_failed, 0);
+    assert_eq!(m.snapshot().alert_sink_dispatch_failed, 2);
     // plain emitted_total when no detail
     m.inc_alert_emitted("r1", "", "");
     let records = m.snapshot().to_records();
@@ -472,21 +513,101 @@ fn window_memory_accounting_gauges_are_exported() {
 }
 
 #[test]
-fn rule_runtime_stats_survive_metrics_snapshot_drain() {
+fn rule_runtime_stats_match_metrics_snapshot() {
     let metrics = RuntimeMetrics::new(&["r1".to_string()], &[], &[], BTreeMap::new());
     metrics.inc_rule_match("r1");
     metrics.inc_rule_match("r1");
     metrics.inc_alert_emitted_total("r1");
-    // Interval export drains the deltas used for metrics records; the admin
-    // stats view must still report cumulative totals afterwards.
     let snap = metrics.snapshot();
     assert_eq!(snap.rule_matches.get("r1"), Some(&2));
     assert_eq!(snap.alert_emitted.get("r1"), Some(&1));
     let stats = metrics.rule_runtime_stats();
     assert_eq!(stats["r1"].matches_total, 2);
     assert_eq!(stats["r1"].emitted_total, 1);
-    // A second snapshot sees zero interval delta but cumulative stays.
     let snap2 = metrics.snapshot();
-    assert_eq!(snap2.rule_matches.get("r1"), Some(&0));
+    assert_eq!(snap2.rule_matches.get("r1"), Some(&2));
     assert_eq!(metrics.rule_runtime_stats()["r1"].matches_total, 2);
+}
+
+#[test]
+fn to_data_record_wraps_counter_past_i64_max() {
+    let record = MetricsRecord {
+        stage: "receiver".into(),
+        name: "rows_total".into(),
+        value: MetricValue::Int(i64::MAX as u64 + 1),
+        kind: MetricKind::Counter,
+        label: None,
+        instance: "1".into(),
+        labels: Vec::new(),
+    };
+    assert_eq!(record.kind, MetricKind::Counter);
+    let data = record.to_data_record(1);
+    let values = data
+        .field("values")
+        .map(|f| f.get_value().clone())
+        .expect("values field");
+    assert_eq!(values, wp_model_core::model::Value::from(0_i64));
+    assert_eq!(
+        data.field("type").map(|f| f.get_value().to_string()),
+        Some("counter".to_string())
+    );
+}
+
+#[test]
+fn to_data_record_saturates_gauge_past_i64_max() {
+    let record = MetricsRecord {
+        stage: "window".into(),
+        name: "memory_bytes".into(),
+        value: MetricValue::Int(i64::MAX as u64 + 1),
+        kind: MetricKind::Gauge,
+        label: Some("w1".into()),
+        instance: "1".into(),
+        labels: Vec::new(),
+    };
+    assert_eq!(record.kind, MetricKind::Gauge);
+    let data = record.to_data_record(1);
+    let values = data
+        .field("values")
+        .map(|f| f.get_value().clone())
+        .expect("values field");
+    assert_eq!(values, wp_model_core::model::Value::from(i64::MAX));
+    assert_eq!(
+        data.field("type").map(|f| f.get_value().to_string()),
+        Some("gauge".to_string())
+    );
+}
+
+#[test]
+fn snapshot_records_declare_counter_and_gauge_kinds() {
+    let metrics = RuntimeMetrics::new(
+        &["r1".to_string()],
+        &["w1".to_string()],
+        &[],
+        BTreeMap::new(),
+    );
+    metrics.inc_rule_match("r1");
+    let records = metrics.snapshot().to_records();
+    let kind_of = |stage: &str, name: &str| {
+        records
+            .iter()
+            .find(|record| record.stage == stage && record.name == name)
+            .map(|record| record.kind)
+    };
+
+    assert_eq!(kind_of("receiver", "rows_total"), None);
+    assert_eq!(
+        kind_of("receiver", "connections_total"),
+        Some(MetricKind::Counter)
+    );
+    assert_eq!(kind_of("rule", "matches_total"), Some(MetricKind::Counter));
+    assert_eq!(kind_of("rule", "instances"), Some(MetricKind::Gauge));
+    assert_eq!(kind_of("rule", "memory_bytes"), Some(MetricKind::Gauge));
+    assert_eq!(kind_of("alert", "append_nanos"), Some(MetricKind::Counter));
+    assert_eq!(kind_of("alert", "channel_depth"), Some(MetricKind::Gauge));
+    assert_eq!(kind_of("window", "memory_bytes"), Some(MetricKind::Gauge));
+    assert_eq!(kind_of("window", "append_total"), Some(MetricKind::Counter));
+    assert_eq!(
+        kind_of("receiver", "decode_seconds_p50"),
+        Some(MetricKind::Gauge)
+    );
 }

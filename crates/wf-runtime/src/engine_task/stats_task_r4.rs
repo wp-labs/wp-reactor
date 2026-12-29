@@ -410,8 +410,7 @@ async fn close_with_non_field_key_skips_key_field_injection() {
 // 状态内存 guard 告警（metrics + 每窗 wf_warn）
 // ---------------------------------------------------------------------------
 
-/// 从快照记录中取 `rule.stats_over_limit_total` 的 label 值（快照是 drain 语义——
-/// 每次调用 `snapshot()` 即消费并清零计数, 断言用一次取一次）。
+/// 从快照记录中取 `rule.stats_over_limit_total` 的累计值。
 fn over_limit_reported(metrics: &crate::metrics::RuntimeMetrics, rule: &str) -> u64 {
     metrics
         .snapshot()
@@ -438,7 +437,7 @@ fn guard_plan_and_limit(task: &mut StatsTask) {
 }
 
 /// 状态内存 guard 告警: close 时按窗口增量上报 metrics（delta 记账, 不重复）。
-/// 两个窗口各拒收 9 个新键 → 两次 close 各上报 9（不是第二次报累计 18）。
+/// 两个窗口各拒收 9 个新键 → 快照累计依次为 9、18。
 #[tokio::test]
 async fn close_current_window_reports_over_limit_delta() {
     let metrics = Arc::new(crate::metrics::RuntimeMetrics::new(
@@ -489,8 +488,8 @@ async fn close_current_window_reports_over_limit_delta() {
     task.flush().await;
     assert_eq!(
         over_limit_reported(&metrics, "stats_r4_rule"),
-        9,
-        "窗口 2 增量 9（delta 记账, 不是累计 18）"
+        18,
+        "窗口 2 再上报增量 9 后，累计为 18"
     );
 }
 
@@ -574,6 +573,6 @@ async fn close_current_window_all_rejected_window_still_reports() {
     assert_eq!(
         over_limit_reported(&metrics, "stats_r4_rule"),
         10,
-        "全被拒窗口仍上报拒收增量"
+        "全被拒窗口仍上报拒收累计"
     );
 }

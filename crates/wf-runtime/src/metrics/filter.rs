@@ -202,6 +202,7 @@ mod tests {
             stage: stage.to_string(),
             name: name.to_string(),
             value: crate::metrics::MetricValue::Int(1),
+            kind: crate::metrics::MetricKind::Gauge,
             label: label.map(str::to_string),
             ..MetricsRecord::default()
         }

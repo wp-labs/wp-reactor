@@ -818,10 +818,9 @@ impl Reactor {
     /// shutdown flush (deferred EOS retry / stats close flush) may increment
     /// counters after the metrics task's last tick, and the metrics task exits
     /// before the rules in the LIFO drain — so without this export the
-    /// tail-of-stream deltas are missing from metrics.ndjson. Reads the shared
-    /// `RuntimeMetrics` atomics (still final after the rules exit), so the
-    /// export is exact and never double-counts (the metrics task drained its
-    /// share on its last tick).
+    /// tail-of-stream cumulative counters are missing from metrics.ndjson.
+    /// Reads the shared `RuntimeMetrics` atomics (still final after the rules
+    /// exit) and writes the current process totals.
     async fn export_final_metrics(&self, dispatcher: &Option<Arc<SinkDispatcher>>) {
         export_final_metrics(
             &self.metrics,

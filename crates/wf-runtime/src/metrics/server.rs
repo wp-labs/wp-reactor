@@ -66,13 +66,10 @@ pub async fn run_metrics_task(
                     let snap = metrics.snapshot();
                     let mut records = snap.to_records();
                     monitor_filter.retain_allowed(&mut records);
-                    // Backpressure instead of drop: `snapshot()` above already
-                    // drained (swap(0)) every counter, so a `try_send` on a full
-                    // channel would silently lose that drained increment — the
-                    // append/emit totals the bench relies on would undercount
-                    // (q3 emitted_total / q5 append_total both drifted ~15-25%).
-                    // `send().await` parks the metrics loop until the monitor
-                    // consumer drains, so no drained batch is ever discarded.
+                    // Backpressure instead of drop: keep the metrics loop
+                    // aligned with the monitor consumer so a full channel does
+                    // not skip a periodic cumulative sample. Latest values can
+                    // still be recovered from the next tick or shutdown export.
                     if sender.send(records).await.is_err() {
                         wf_debug!(sys, "monitor channel closed, dropping metrics snapshot");
                     }

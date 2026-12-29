@@ -114,10 +114,10 @@ fn counters_flow_through_snapshot() {
 
     assert_eq!(snap.window_evict.get("w1"), Some(&2));
 
-    // Second snapshot: counters are drained, gauges persist.
+    // Second snapshot: counters stay cumulative, gauges persist.
     let snap2 = m.snapshot();
-    assert_eq!(snap2.receiver_connections, 0);
-    assert_eq!(snap2.router_delivered, 0);
+    assert_eq!(snap2.receiver_connections, snap.receiver_connections);
+    assert_eq!(snap2.router_delivered, snap.router_delivered);
     assert_eq!(snap2.rule_instances.get("r1"), Some(&2));
     assert_eq!(snap2.alert_channel_depth, 3);
 }
@@ -152,17 +152,18 @@ fn inc_alert_emitted_detail_bounds_scope_cap() {
         .expect("detail rows");
     assert_eq!(detail.len(), cap);
 
-    // The detail map resets per interval (drained by snapshot): a new scope
-    // in the next interval is tracked again.
+    // Detail map stays process-lifetime: a new scope after the cap is ignored,
+    // and previously tracked scopes keep their cumulative counts.
     m.inc_alert_emitted("r1", "m1", "scope-new");
     let snap = m.snapshot();
-    assert_eq!(snap.alert_emitted.get("r1"), Some(&1));
+    assert_eq!(snap.alert_emitted.get("r1"), Some(&((cap + 6) as u64)));
     let detail = snap
         .alert_emitted_detail
         .get("r1")
         .and_then(|m| m.get("m1"))
         .expect("detail rows");
-    assert_eq!(detail.len(), 1);
+    assert_eq!(detail.len(), cap);
+    assert!(!detail.contains_key("scope-new"));
 }
 
 #[test]
@@ -337,25 +338,26 @@ fn maybe_build_metrics_disabled_and_enabled() {
 }
 
 #[test]
-fn metric_helpers_emit_expected_fields() {
-    // `metric` with an empty label omits the label field.
-    let rec = metric("stage", "name", "", 7);
+fn typed_metric_helpers_emit_expected_fields() {
+    // `counter` with an empty label omits the label field and carries its type.
+    let rec = counter("stage", "name", "", 7);
     assert!(rec.label.is_none());
-    let rec = metric("stage", "name", "lbl", 7);
+    assert_eq!(rec.kind, MetricKind::Counter);
+    let rec = counter("stage", "name", "lbl", 7);
     assert_eq!(rec.label.as_deref(), Some("lbl"));
 
-    // metric_with_type omits source_type when empty.
-    let rec = metric_with_type("s", "n", "l", "", 1);
+    // `counter_with_type` omits source_type when empty.
+    let rec = counter_with_type("s", "n", "l", "", 1);
     assert!(rec.extra_label("source_type").is_none());
-    let rec = metric_with_type("s", "n", "l", "file", 1);
+    let rec = counter_with_type("s", "n", "l", "file", 1);
     assert_eq!(rec.extra_label("source_type"), Some("file"));
 
-    // metric_source_reason always carries reason.
-    let rec = metric_source_reason("s", "n", "l", "file", "why", 2);
+    // `counter_source_reason` always carries reason.
+    let rec = counter_source_reason("s", "n", "l", "file", "why", 2);
     assert_eq!(rec.extra_label("reason"), Some("why"));
 
-    // metric_double carries rule + window labels.
-    let rec = metric_double("s", "n", "r1", "w1", 3);
+    // `counter_double` carries rule + window labels.
+    let rec = counter_double("s", "n", "r1", "w1", 3);
     assert_eq!(rec.extra_label("rule"), Some("r1"));
     assert_eq!(rec.extra_label("window"), Some("w1"));
 }

@@ -190,7 +190,7 @@ mod tests {
             &["s1".to_string()],
             std::collections::BTreeMap::new(),
         ));
-        // snapshot 按读取重置计数器 → 用增量断言（delta 语义对累加口径同样成立）。
+        // snapshot 读取进程累计值。
         let rows_total = |metrics: &Arc<RuntimeMetrics>, source: &str| -> u64 {
             metrics
                 .snapshot()
@@ -230,8 +230,8 @@ mod tests {
         .await;
         let after_cut = rows_total(&metrics, "s1");
         assert_eq!(
-            after_cut, 0,
-            "cut_append: 普通流被丢，帧指标不增（snapshot 按读取重置，0 = 本区间无帧计入）"
+            after_cut, 3,
+            "cut_append: 普通流被丢，累计 rows_total 保持未切时的 3"
         );
 
         route_and_dispatch(
@@ -246,7 +246,7 @@ mod tests {
         .await;
         let after_sentinel = rows_total(&metrics, "s1");
         assert_eq!(
-            after_sentinel, 3,
+            after_sentinel, 6,
             "cut_append: 哨兵流豁免（测量协议必须活）"
         );
         crate::perf_diag::reset_perf_diag();

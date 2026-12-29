@@ -8,7 +8,8 @@ All notable changes to wp-reactor will be documented in this file.
 
 ### Changed
 
-- **自监控改为标准样本**：全部 monitor 出口统一写入 `__name__` / `values` / `ts` / `instance` 记录。指标名为 `wf_{stage}_{name}`，同一批次共用 Unix 毫秒 `ts`，`instance` 为本进程 PID。
+- **自监控改为标准样本**：全部 monitor 出口统一写入 `__name__` / `values` / `ts` / `instance` / `type` 记录。指标名为 `wf_{stage}_{name}`，同一批次共用 Unix 毫秒 `ts`，`instance` 为本进程 PID，`type` 为 `counter` 或 `gauge`。
+- **monitor 计数改为进程累计**：`*_total`、`alert.append_nanos`、`alert.emitted_detail` 等 counter 的 `values` 为启动以来累计值，空闲窗口继续输出上次累计并只更新 `ts`。gauge 与直方图 `_p50` / `_p99` 仍导出当前值。counter 写出 `values` 时若超过 `i64::MAX` 则回绕到 0；gauge 超出时饱和到 `i64::MAX`。读取 `metrics.ndjson` 时应取同一序列最新值，不能对各窗求和。VictoriaMetrics 接入已累计的 `values` 时应使用默认 gauge。
 
 ## [2.22.0] — 2026-12-18
 

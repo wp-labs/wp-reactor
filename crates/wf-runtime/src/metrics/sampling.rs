@@ -88,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_windows_exports_and_drains_missing_time_total() {
+    fn sample_windows_exports_cumulative_missing_time_total() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
             Field::new("value", DataType::Int64, false),
@@ -145,14 +145,14 @@ mod tests {
             "window.missing_time_total 指标记录必须导出"
         );
 
-        // 下一次采样与快照无新增缺失批次 → 归零。
+        // 下一次采样无新增缺失批次，累计值保持。
         metrics.sample_windows(&router);
         assert_eq!(
             metrics
                 .snapshot()
                 .window_missing_time
                 .get("gateway_metrics"),
-            Some(&0)
+            Some(&2)
         );
     }
 }
