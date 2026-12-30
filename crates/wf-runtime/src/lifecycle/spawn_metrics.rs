@@ -73,7 +73,7 @@ pub(crate) async fn dispatch_monitor_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::MetricValue;
+    use crate::metrics::{MetricKind, MetricValue};
 
     fn empty_dispatcher() -> Arc<SinkDispatcher> {
         // 无路由/默认/error/monitor sink 的裸 dispatcher：monitor 派发为 noop。
