@@ -14,6 +14,7 @@
 | [external-lookup.md](./external-lookup.md) | 按事件逐条点查外部维表（大情报库 / 白名单），含 `knowdb.toml` 配置与黑白名单碰撞处理 |
 | [runtime-config.md](./runtime-config.md) | 配置 source、sink、window 默认值、运行时参数和输出字段 |
 | [operations.md](./operations.md) | 运行、热加载、指标、日志和排障 |
+| [metrics-reference.md](./metrics-reference.md) | 查阅运行时指标全量清单、类型、标签、统计口径和 `machine` / `scope_key` 来源 |
 | [tooling.md](./tooling.md) | 使用 `wfl` / `wfgen` / replay / explain 等开发验证工具 |
 
 ## 推荐阅读顺序

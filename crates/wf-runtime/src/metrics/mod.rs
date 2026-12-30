@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,21 +36,59 @@ pub(crate) use self::filter::MonitorFilter;
 // Re-export pub items that were originally at crate::metrics::* level
 pub use self::server::run_metrics_task;
 
-type AlertDetailCounts = BTreeMap<String, AtomicU64>;
+/// One tracked `(rule, machine, scope)` detail series.
+///
+/// Both fields are atomic so an existing series can be incremented without
+/// taking the shard write lock. Snapshot loads `count` from a cloned view
+/// `Arc` and therefore does not block those increments.
+struct AlertDetailSlot {
+    count: AtomicU64,
+    last_touch: AtomicU64,
+}
+
+type AlertDetailCounts = BTreeMap<String, Arc<AlertDetailSlot>>;
 type AlertDetailByMachine = BTreeMap<String, AlertDetailCounts>;
 type AlertDetailByRule = BTreeMap<String, AlertDetailByMachine>;
 type ReceiverMissCounts = BTreeMap<String, AtomicU64>;
 type ReceiverMissBySource = BTreeMap<String, ReceiverMissCounts>;
 
+/// One rule-hash shard of `alert.emitted_detail`.
+///
+/// Fast path looks up an existing series under a read lock, then atomically
+/// updates it. Snapshot clones the current `view` and loads counts. The
+/// write lock is held only while inserting a new scope or evicting an LRU
+/// victim, after which `view` is replaced.
+struct AlertDetailShard {
+    view: RwLock<Arc<AlertDetailByRule>>,
+}
+
+impl AlertDetailShard {
+    fn new() -> Self {
+        Self {
+            view: RwLock::new(Arc::new(BTreeMap::new())),
+        }
+    }
+
+    fn current_view(&self) -> Arc<AlertDetailByRule> {
+        self.view.read().unwrap().clone()
+    }
+
+    fn lookup(&self, rule: &str, machine: &str, scope: &str) -> Option<Arc<AlertDetailSlot>> {
+        lookup_alert_detail(&self.view.read().unwrap(), rule, machine, scope)
+    }
+}
+
 /// Shard count for the `alert_emitted_detail` map. Each rule hashes to exactly
-/// one shard, so the per-alert update lock is uncontended across rule tasks
-/// (previously all rules fought over a single global `Mutex`, and the periodic
-/// snapshot held that same lock while iterating the whole scope space).
+/// one shard, so insert/evict on different rules do not contend. Existing
+/// series increments and snapshot loads do not take the write lock.
 const ALERT_DETAIL_SHARDS: usize = 64;
-/// Per-rule cap on distinct scope keys tracked in alert detail. Beyond this,
-/// new scopes count only toward `alert_emitted_total` (the authoritative per-
-/// rule total). Bounds both memory and per-snapshot ndjson volume on
-/// high-cardinality rules (e.g. a pass-through rule keyed on a wide id space).
+/// Per `(rule, machine)` cap on distinct scope keys tracked in alert detail.
+/// When the cap is reached, inserting a new scope evicts the least recently
+/// sampled series for that pair. Evicted series stop being exported; if the
+/// same scope is sampled again later it starts from 1. Exact totals remain in
+/// `alert_emitted_total`. The cap bounds both memory and per-snapshot ndjson
+/// volume on high-cardinality rules (e.g. a pass-through rule keyed on a wide
+/// id space).
 const ALERT_DETAIL_MAX_SCOPES_PER_RULE: usize = 1024;
 
 /// FNV-1a over the rule name → shard index. Cheap, deterministic within a
@@ -61,6 +100,15 @@ fn alert_detail_shard(rule: &str) -> usize {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash % ALERT_DETAIL_SHARDS
+}
+
+fn lookup_alert_detail(
+    view: &AlertDetailByRule,
+    rule: &str,
+    machine: &str,
+    scope: &str,
+) -> Option<Arc<AlertDetailSlot>> {
+    view.get(rule)?.get(machine)?.get(scope).cloned()
 }
 
 const DEFAULT_HISTOGRAM_BUCKETS_SECONDS: &[f64] = &[
@@ -697,7 +745,9 @@ pub struct RuntimeMetrics {
     /// 丢弃**不伪造 resolved**，消费侧 watchdog 兜底；此指标用于发现“告警永远
     /// 不恢复”的容量缺口。
     alert_episodes_dropped_total: BTreeMap<String, AtomicI64>,
-    alert_emitted_detail_shards: Vec<Mutex<AlertDetailByRule>>,
+    alert_emitted_detail_shards: Vec<AlertDetailShard>,
+    /// Monotonic recency stamp for `alert_emitted_detail` LRU eviction.
+    alert_detail_touch: AtomicU64,
     alert_channel_send_failed_total: AtomicU64,
     alert_sink_dispatch_failed_total: AtomicU64,
     alert_channel_full_total: AtomicU64,

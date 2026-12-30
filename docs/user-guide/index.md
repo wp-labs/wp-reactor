@@ -13,6 +13,7 @@
 - [外部维表点查（external）](./external-lookup.md)
 - [语言参考](./language-reference.md)
 - [运行时配置](./runtime-config.md)
+- [运行时指标清单](./metrics-reference.md)
 - [性能诊断模式（perf-diag）](./perf-diag.md)
 - [开发与测试工具](./tooling.md)
 

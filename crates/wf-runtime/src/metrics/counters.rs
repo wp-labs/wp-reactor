@@ -225,8 +225,9 @@ impl RuntimeMetrics {
             alert_resolved_total: rule_map("alert", "resolved_total"),
             alert_episodes_dropped_total: rule_map_i64("alert", "episodes_dropped_total"),
             alert_emitted_detail_shards: (0..ALERT_DETAIL_SHARDS)
-                .map(|_| Mutex::new(BTreeMap::new()))
+                .map(|_| AlertDetailShard::new())
                 .collect(),
+            alert_detail_touch: AtomicU64::new(0),
             alert_channel_send_failed_total: AtomicU64::new(0),
             alert_sink_dispatch_failed_total: AtomicU64::new(0),
             alert_channel_full_total: AtomicU64::new(0),
@@ -475,7 +476,8 @@ impl RuntimeMetrics {
         }
     }
 
-    /// Per-machine/per-scope detail — allocation + sharded mutex per call.
+    /// Per-machine/per-scope detail. Existing series increment atomically;
+    /// insert/evict takes the shard write lock and replaces the current view.
     /// Callers on hot alert paths should sample this (see rule_task emit).
     pub fn inc_alert_emitted_detail(&self, rule: &str, machine_id: &str, scope_key: &str) {
         if machine_id.is_empty() && scope_key.is_empty() {
@@ -487,20 +489,46 @@ impl RuntimeMetrics {
             machine_id
         };
         let scope = if scope_key.is_empty() { "-" } else { scope_key };
-        // Sharded by rule: only this rule's task contends on its own shard.
-        let mut map = self.alert_emitted_detail_shards[alert_detail_shard(rule)]
-            .lock()
-            .unwrap();
-        let by_machine = map.entry(rule.to_string()).or_default();
-        let by_scope = by_machine.entry(machine.to_string()).or_default();
-        if by_scope.len() >= ALERT_DETAIL_MAX_SCOPES_PER_RULE && !by_scope.contains_key(scope) {
-            // Bounded: count only in alert_emitted_total for new scopes.
+        let shard = &self.alert_emitted_detail_shards[alert_detail_shard(rule)];
+        if let Some(slot) = shard.lookup(rule, machine, scope) {
+            self.touch_alert_detail_slot(&slot);
             return;
         }
-        let v = by_scope
-            .entry(scope.to_string())
-            .or_insert_with(|| AtomicU64::new(0));
-        v.fetch_add(1, Ordering::Relaxed);
+
+        let mut view = shard.view.write().unwrap();
+        if let Some(slot) = lookup_alert_detail(&view, rule, machine, scope) {
+            drop(view);
+            self.touch_alert_detail_slot(&slot);
+            return;
+        }
+
+        let mut next = (**view).clone();
+        let by_machine = next.entry(rule.to_string()).or_default();
+        let by_scope = by_machine.entry(machine.to_string()).or_default();
+        if by_scope.len() >= ALERT_DETAIL_MAX_SCOPES_PER_RULE {
+            let victim = by_scope
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_touch.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone());
+            if let Some(victim) = victim {
+                by_scope.remove(&victim);
+            }
+        }
+        let touch_seq = self.alert_detail_touch.fetch_add(1, Ordering::Relaxed) + 1;
+        by_scope.insert(
+            scope.to_string(),
+            Arc::new(AlertDetailSlot {
+                count: AtomicU64::new(1),
+                last_touch: AtomicU64::new(touch_seq),
+            }),
+        );
+        *view = Arc::new(next);
+    }
+
+    fn touch_alert_detail_slot(&self, slot: &AlertDetailSlot) {
+        let touch_seq = self.alert_detail_touch.fetch_add(1, Ordering::Relaxed) + 1;
+        slot.count.fetch_add(1, Ordering::Relaxed);
+        slot.last_touch.store(touch_seq, Ordering::Relaxed);
     }
 
     fn read_source_machine_rows(&self) -> BTreeMap<String, BTreeMap<String, u64>> {
@@ -510,14 +538,15 @@ impl RuntimeMetrics {
     fn read_emitted_detail(&self) -> BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>> {
         let mut result = BTreeMap::new();
         for shard in &self.alert_emitted_detail_shards {
-            let map = shard.lock().unwrap();
-            for (rule, by_machine) in map.iter() {
+            // Clone the current view, then load atomics without holding the write lock.
+            let by_rule = shard.current_view();
+            for (rule, by_machine) in by_rule.iter() {
                 let mut machine_map = BTreeMap::new();
                 for (machine, by_scope) in by_machine {
                     let counts: BTreeMap<String, u64> = by_scope
                         .iter()
-                        .map(|(scope, v)| (scope.clone(), v.load(Ordering::Relaxed)))
-                        .filter(|(_, v)| *v > 0)
+                        .map(|(scope, slot)| (scope.clone(), slot.count.load(Ordering::Relaxed)))
+                        .filter(|(_, value)| *value > 0)
                         .collect();
                     if !counts.is_empty() {
                         machine_map.insert(machine.clone(), counts);

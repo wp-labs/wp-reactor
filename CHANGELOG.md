@@ -4,12 +4,23 @@ All notable changes to wp-reactor will be documented in this file.
 
 本文件记录面向使用者的变更（行为、DSL、公开 API、配置）；内部实现细节与测试计数不在此展开。段标题 = 版本号 + 发布日期，`-- latest` 仅用于尚未发布的版本。
 
+## [2.24.0] — latest
+
+### Added
+
+- **运行时指标清单**：用户手册新增 `docs/user-guide/metrics-reference.md`，列出当前 monitor 样本的名称、`type`、标签和读取口径。
+
+### Changed
+
+- **自监控样本增加 `type`**：monitor 记录在 `__name__` / `values` / `ts` / `instance` 之外增加 `type`，取值为 `counter` 或 `gauge`。
+- **monitor 计数改为进程累计**：`*_total`、`alert.append_nanos`、`alert.emitted_detail` 等 counter 的 `values` 为启动以来累计值，空闲窗口继续输出上次累计并只更新 `ts`。gauge 与直方图 `_p50` / `_p99` 仍导出当前值。counter 写出 `values` 时若超过 `i64::MAX` 则回绕到 0；gauge 超出时饱和到 `i64::MAX`。读取 `metrics.ndjson` 时应取同一序列最新值，不能对各窗求和。VictoriaMetrics 接入已累计的 `values` 时应使用默认 gauge。
+- **`alert.emitted_detail` 改为有上限的常驻抽样明细**：按 1/64 抽样记录 `(rule, machine, scope_key)`，`values` 是抽样后的原始累计数，不乘回 64。每个 `(rule, machine)` 最多保留 1024 个 `scope_key`；达到上限后新 scope 会淘汰该 machine 上最久未再采样的序列。被淘汰的序列停止导出，若之后再次被抽中则从 1 重新累计。权威总量仍看 `alert.emitted_total`。每个导出周期会重复写出当前仍保留的全部 detail 序列，单周期体积上限约为 `1024 × machine 数 × 规则数`。
+
 ## [2.23.0] — 2026-12-21
 
 ### Changed
 
-- **自监控改为标准样本**：全部 monitor 出口统一写入 `__name__` / `values` / `ts` / `instance` / `type` 记录。指标名为 `wf_{stage}_{name}`，同一批次共用 Unix 毫秒 `ts`，`instance` 为本进程 PID，`type` 为 `counter` 或 `gauge`。
-- **monitor 计数改为进程累计**：`*_total`、`alert.append_nanos`、`alert.emitted_detail` 等 counter 的 `values` 为启动以来累计值，空闲窗口继续输出上次累计并只更新 `ts`。gauge 与直方图 `_p50` / `_p99` 仍导出当前值。counter 写出 `values` 时若超过 `i64::MAX` 则回绕到 0；gauge 超出时饱和到 `i64::MAX`。读取 `metrics.ndjson` 时应取同一序列最新值，不能对各窗求和。VictoriaMetrics 接入已累计的 `values` 时应使用默认 gauge。
+- **自监控改为标准样本**：全部 monitor 出口统一写入 `__name__` / `values` / `ts` / `instance` 记录。指标名为 `wf_{stage}_{name}`，同一批次共用 Unix 毫秒 `ts`，`instance` 为本进程 PID。
 
 ## [2.22.0] — 2026-12-18
 

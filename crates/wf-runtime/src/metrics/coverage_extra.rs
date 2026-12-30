@@ -151,9 +151,14 @@ fn inc_alert_emitted_detail_bounds_scope_cap() {
         .and_then(|m| m.get("m1"))
         .expect("detail rows");
     assert_eq!(detail.len(), cap);
+    // The five extra scopes already evicted scope-0..scope-4.
+    assert!(!detail.contains_key("scope-0"));
+    assert!(!detail.contains_key("scope-4"));
+    assert_eq!(detail.get("scope-5"), Some(&1));
+    assert_eq!(detail.get(&format!("scope-{}", cap + 4)), Some(&1));
 
-    // Detail map stays process-lifetime: a new scope after the cap is ignored,
-    // and previously tracked scopes keep their cumulative counts.
+    // Cap is process-lifetime and bounded: a new scope evicts the least
+    // recently sampled scope, while surviving series keep cumulative counts.
     m.inc_alert_emitted("r1", "m1", "scope-new");
     let snap = m.snapshot();
     assert_eq!(snap.alert_emitted.get("r1"), Some(&((cap + 6) as u64)));
@@ -163,7 +168,77 @@ fn inc_alert_emitted_detail_bounds_scope_cap() {
         .and_then(|m| m.get("m1"))
         .expect("detail rows");
     assert_eq!(detail.len(), cap);
-    assert!(!detail.contains_key("scope-new"));
+    assert_eq!(detail.get("scope-new"), Some(&1));
+    assert!(!detail.contains_key("scope-5"));
+    assert_eq!(detail.get("scope-6"), Some(&1));
+    assert_eq!(detail.get(&format!("scope-{}", cap + 4)), Some(&1));
+}
+
+#[test]
+fn inc_alert_emitted_detail_lru_keeps_recently_touched_scope() {
+    let m = metrics(&["r1"], &[], &[]);
+    let cap = ALERT_DETAIL_MAX_SCOPES_PER_RULE;
+    for i in 0..cap {
+        m.inc_alert_emitted_detail("r1", "m1", &format!("scope-{i}"));
+    }
+    // Refresh the oldest scope so the next insertion evicts scope-1 instead.
+    m.inc_alert_emitted_detail("r1", "m1", "scope-0");
+    m.inc_alert_emitted_detail("r1", "m1", "scope-new");
+    let detail = m
+        .snapshot()
+        .alert_emitted_detail
+        .get("r1")
+        .and_then(|rows| rows.get("m1"))
+        .expect("detail rows")
+        .clone();
+    assert_eq!(detail.len(), cap);
+    assert_eq!(detail.get("scope-0"), Some(&2));
+    assert!(!detail.contains_key("scope-1"));
+    assert_eq!(detail.get("scope-new"), Some(&1));
+    assert_eq!(detail.get("scope-2"), Some(&1));
+}
+
+#[test]
+fn emitted_detail_keeps_counts_under_concurrent_snapshot() {
+    let m = std::sync::Arc::new(metrics(&["r1"], &[], &[]));
+    m.inc_alert_emitted_detail("r1", "m1", "s1");
+
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let m = std::sync::Arc::clone(&m);
+        workers.push(std::thread::spawn(move || {
+            for _ in 0..1000 {
+                m.inc_alert_emitted_detail("r1", "m1", "s1");
+            }
+        }));
+    }
+    let reader = {
+        let m = std::sync::Arc::clone(&m);
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                let snap = m.snapshot();
+                let _ = snap
+                    .alert_emitted_detail
+                    .get("r1")
+                    .and_then(|rows| rows.get("m1"))
+                    .and_then(|rows| rows.get("s1"));
+            }
+        })
+    };
+
+    for worker in workers {
+        worker.join().expect("detail increment worker");
+    }
+    reader.join().expect("detail snapshot reader");
+
+    let detail = m
+        .snapshot()
+        .alert_emitted_detail
+        .get("r1")
+        .and_then(|rows| rows.get("m1"))
+        .expect("detail rows")
+        .clone();
+    assert_eq!(detail.get("s1"), Some(&4001));
 }
 
 #[test]
