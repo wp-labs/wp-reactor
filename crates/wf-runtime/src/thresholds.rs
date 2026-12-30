@@ -1156,6 +1156,7 @@ rule r_dyn_hyst {{
             loop {
                 if (wf_engine::thresholds::load(&firing_slot) - 10.0).abs() < 1e-9
                     && (wf_engine::thresholds::load(&recovery_slot) - 9.0).abs() < 1e-9
+                    && threshold_metric_value(&metrics, "ok") >= 2
                 {
                     break;
                 }
@@ -1171,7 +1172,9 @@ rule r_dyn_hyst {{
         let calls_before_failure = calls.load(TestOrdering::SeqCst);
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if calls.load(TestOrdering::SeqCst) > calls_before_failure {
+                if calls.load(TestOrdering::SeqCst) > calls_before_failure
+                    && threshold_metric_value(&metrics, "err") >= 1
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1179,7 +1182,6 @@ rule r_dyn_hyst {{
         })
         .await
         .expect("failure tick happened");
-        tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(wf_engine::thresholds::load(&firing_slot), 10.0);
         assert!((wf_engine::thresholds::load(&recovery_slot) - 9.0).abs() < 1e-9);
         assert!(threshold_metric_value(&metrics, "err") >= 1);
