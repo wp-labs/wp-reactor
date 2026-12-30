@@ -565,10 +565,10 @@ async fn spawn_metrics_task_with_monitor_sink() {
 }
 
 /// shutdown 尾部 metrics 导出：规则 shutdown flush（deferred EOS 重试 / stats
-/// close flush）的 `emitted_total` 增量发生在 metrics 任务最后 tick 之后——
-/// `export_final_metrics` 必须把这些尾部计数器写入 monitor sink，否则
-/// `verify-nexmark --engine-emit`（读 metrics.ndjson）漏计 EMIT（q8 82k vs 33k
-/// 的指标捕获竞态）。
+/// close flush）的 `emitted_total` 发生在 metrics 任务最后 tick 之后——
+/// `export_final_metrics` 必须把尾部累计计数写入 monitor sink，否则
+/// `verify-nexmark --engine-emit`（读 metrics.ndjson）会停在 flush 前的累计值
+/// （q8 82k vs 33k 的指标捕获竞态）。
 #[tokio::test]
 async fn final_metrics_export_writes_tail_of_stream_emitted_total() {
     let dir = tempfile::tempdir().unwrap();
@@ -578,7 +578,7 @@ async fn final_metrics_export_writes_tail_of_stream_emitted_total() {
     // monitor 导出走 dispatcher.monitor_sinks（不经 SinkFanout::by_sink 通道）。
 
     let m = metrics();
-    // 模拟 shutdown flush 期间（metrics 任务最后一次 tick 之后）的 emit 增量。
+    // 模拟 shutdown flush 期间（metrics 任务最后一次 tick 之后）的 emit。
     // 规则名必须是 metrics 构造时注册的名字（inc_alert_emitted_total 按名查找）。
     m.inc_alert_emitted_total("r4_rule");
     m.inc_alert_emitted_total("r4_rule");
@@ -613,7 +613,7 @@ async fn final_metrics_export_writes_tail_of_stream_emitted_total() {
             v.get("__name__").and_then(|x| x.as_str()) == Some("wf_alert_emitted_total")
                 && v.get("values").and_then(|x| x.as_u64()) == Some(2)
         }),
-        "emitted_total must carry the post-flush delta (2), got: {data}"
+        "emitted_total must carry the post-flush cumulative count (2), got: {data}"
     );
 }
 
@@ -646,11 +646,10 @@ async fn final_metrics_export_noop_without_dispatcher() {
     crate::lifecycle::export_final_metrics(&Some(m), &router, &None, &Default::default()).await;
 }
 
-/// 最终导出 **drain** 计数器：第二次导出不再重复写 emitted_total 增量
-/// （metrics 任务最后 tick 已 drain 其份额；尾部导出只写 flush 期间增量一次）
-/// ——bench `--verify` 对 metrics.ndjson 求和，重复导出会双计数。
+/// 最终导出写进程累计值：第二次导出重复当前累计，不把计数清零。
+/// 读取 `metrics.ndjson` 时应取同一序列的最新 `values`，不能对各窗求和。
 #[tokio::test]
-async fn final_metrics_export_drains_counters_once() {
+async fn final_metrics_export_keeps_cumulative_counters() {
     let dir = tempfile::tempdir().unwrap();
     write_monitor_sink_layout(dir.path());
     let dispatcher = build_dispatcher(dir.path()).await;
@@ -677,7 +676,7 @@ async fn final_metrics_export_drains_counters_once() {
 
     let path = dir.path().join("data/out_dat/monitor.jsonl");
     let data = std::fs::read_to_string(&path).unwrap();
-    let deltas: Vec<serde_json::Value> = data
+    let totals: Vec<serde_json::Value> = data
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .filter(|v: &serde_json::Value| {
@@ -685,22 +684,16 @@ async fn final_metrics_export_drains_counters_once() {
                 && v.get("rule_name").and_then(|x| x.as_str()) == Some("r4_rule")
         })
         .collect();
-    assert_eq!(
-        deltas.len(),
-        2,
-        "两次导出各写一条（首条=2，次条=0 drain 后）: {data}"
-    );
-    assert_eq!(
-        deltas
+    assert_eq!(totals.len(), 2, "两次导出各写一条累计值: {data}");
+    assert!(
+        totals
             .iter()
-            .filter(|v| v.get("values").and_then(|x| x.as_u64()) == Some(2))
-            .count(),
-        1,
-        "增量 2 只写一次（第二次导出不得重复）: {data}"
+            .all(|v| v.get("values").and_then(|x| x.as_u64()) == Some(2)),
+        "两次导出都应写出累计 2: {data}"
     );
 }
 
-/// 最终导出覆盖**全部**注册规则（snapshot 整体 drain map，非单规则）。
+/// 最终导出覆盖**全部**注册规则（snapshot 读取整张 map，非单规则）。
 #[tokio::test]
 async fn final_metrics_export_captures_multiple_rules() {
     let dir = tempfile::tempdir().unwrap();
@@ -737,7 +730,7 @@ async fn final_metrics_export_captures_multiple_rules() {
                 && v.get("rule_name").and_then(|x| x.as_str()) == Some("r4_rule")
                 && v.get("values").and_then(|x| x.as_u64()) == Some(1)
         }),
-        "r4_rule 增量 1 必须导出: {data}"
+        "r4_rule 累计 1 必须导出: {data}"
     );
     assert!(
         records.iter().any(|v| {
@@ -745,7 +738,7 @@ async fn final_metrics_export_captures_multiple_rules() {
                 && v.get("rule_name").and_then(|x| x.as_str()) == Some("q8_rule")
                 && v.get("values").and_then(|x| x.as_u64()) == Some(2)
         }),
-        "q8_rule 增量 2 必须导出: {data}"
+        "q8_rule 累计 2 必须导出: {data}"
     );
 }
 

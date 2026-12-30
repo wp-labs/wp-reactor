@@ -169,79 +169,6 @@ impl TaskGroup {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn wait_aborts_task_that_never_exits() {
-        // A task that yields forever and never returns. After shutdown is
-        // requested the join layer must force-abort it after
-        // GROUP_JOIN_TIMEOUT instead of hanging shutdown.
-        let mut group = TaskGroup::new("test_hung");
-        group.push(tokio::spawn(async {
-            loop {
-                tokio::task::yield_now().await;
-            }
-        }));
-        let cancel = CancellationToken::new();
-        let wait = tokio::spawn(group.wait(cancel.clone()));
-        // Deterministic under the paused clock: let `wait()` complete its
-        // first poll (parking on the plain join) BEFORE requesting shutdown.
-        tokio::task::yield_now().await;
-        cancel.cancel();
-        // Let `wait()` observe the cancellation and arm the shared deadline.
-        tokio::task::yield_now().await;
-        // Advance the mock clock past the join timeout; this lets the join
-        // layer's sleep branch fire, abort the hung task, and return Ok.
-        tokio::time::advance(GROUP_JOIN_TIMEOUT + Duration::from_millis(50)).await;
-        let result = wait.await.expect("wait task should finish after abort");
-        assert!(result.is_ok(), "wait should force-abort and return Ok");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn wait_does_not_abort_before_shutdown() {
-        // Regression: group watchers are spawned at startup. The join timeout
-        // must NOT be armed before shutdown is requested — a long-running
-        // task that outlives GROUP_JOIN_TIMEOUT must survive until it
-        // completes naturally.
-        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = completed.clone();
-        let mut group = TaskGroup::new("test_long_lived");
-        group.push(tokio::spawn(async move {
-            tokio::time::sleep(GROUP_JOIN_TIMEOUT * 3).await;
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }));
-        let cancel = CancellationToken::new();
-        let wait = tokio::spawn(group.wait(cancel.clone()));
-        tokio::task::yield_now().await;
-        // Advance well past GROUP_JOIN_TIMEOUT with NO shutdown requested:
-        // the task must still be alive (no premature abort).
-        tokio::time::advance(GROUP_JOIN_TIMEOUT * 2).await;
-        assert!(
-            !completed.load(std::sync::atomic::Ordering::SeqCst),
-            "task must not be aborted before shutdown is requested"
-        );
-        // Let it finish naturally (still no cancel) — wait returns Ok.
-        tokio::time::advance(GROUP_JOIN_TIMEOUT * 2).await;
-        let result = wait
-            .await
-            .expect("wait should finish on natural completion");
-        assert!(result.is_ok());
-        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn wait_returns_when_all_tasks_complete() {
-        let mut group = TaskGroup::new("test_fast");
-        group.push(tokio::spawn(async { Ok(()) }));
-        group.push(tokio::spawn(async { Ok(()) }));
-        let result = group.wait(CancellationToken::new()).await;
-        assert!(result.is_ok());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // RunRule — one per compiled rule (construction interface)
 // ---------------------------------------------------------------------------
@@ -381,4 +308,77 @@ pub(crate) struct BootstrapData {
     pub window_configs: Vec<wf_config::WindowConfig>,
     pub intermediate_targets: HashSet<String>,
     pub external_runtime: Option<std::sync::Arc<crate::external::ExternalRuntime>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_aborts_task_that_never_exits() {
+        // A task that yields forever and never returns. After shutdown is
+        // requested the join layer must force-abort it after
+        // GROUP_JOIN_TIMEOUT instead of hanging shutdown.
+        let mut group = TaskGroup::new("test_hung");
+        group.push(tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        }));
+        let cancel = CancellationToken::new();
+        let wait = tokio::spawn(group.wait(cancel.clone()));
+        // Deterministic under the paused clock: let `wait()` complete its
+        // first poll (parking on the plain join) BEFORE requesting shutdown.
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        // Let `wait()` observe the cancellation and arm the shared deadline.
+        tokio::task::yield_now().await;
+        // Advance the mock clock past the join timeout; this lets the join
+        // layer's sleep branch fire, abort the hung task, and return Ok.
+        tokio::time::advance(GROUP_JOIN_TIMEOUT + Duration::from_millis(50)).await;
+        let result = wait.await.expect("wait task should finish after abort");
+        assert!(result.is_ok(), "wait should force-abort and return Ok");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_does_not_abort_before_shutdown() {
+        // Regression: group watchers are spawned at startup. The join timeout
+        // must NOT be armed before shutdown is requested — a long-running
+        // task that outlives GROUP_JOIN_TIMEOUT must survive until it
+        // completes naturally.
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = completed.clone();
+        let mut group = TaskGroup::new("test_long_lived");
+        group.push(tokio::spawn(async move {
+            tokio::time::sleep(GROUP_JOIN_TIMEOUT * 3).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }));
+        let cancel = CancellationToken::new();
+        let wait = tokio::spawn(group.wait(cancel.clone()));
+        tokio::task::yield_now().await;
+        // Advance well past GROUP_JOIN_TIMEOUT with NO shutdown requested:
+        // the task must still be alive (no premature abort).
+        tokio::time::advance(GROUP_JOIN_TIMEOUT * 2).await;
+        assert!(
+            !completed.load(std::sync::atomic::Ordering::SeqCst),
+            "task must not be aborted before shutdown is requested"
+        );
+        // Let it finish naturally (still no cancel) — wait returns Ok.
+        tokio::time::advance(GROUP_JOIN_TIMEOUT * 2).await;
+        let result = wait
+            .await
+            .expect("wait should finish on natural completion");
+        assert!(result.is_ok());
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn wait_returns_when_all_tasks_complete() {
+        let mut group = TaskGroup::new("test_fast");
+        group.push(tokio::spawn(async { Ok(()) }));
+        group.push(tokio::spawn(async { Ok(()) }));
+        let result = group.wait(CancellationToken::new()).await;
+        assert!(result.is_ok());
+    }
 }

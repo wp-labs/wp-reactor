@@ -114,10 +114,10 @@ fn counters_flow_through_snapshot() {
 
     assert_eq!(snap.window_evict.get("w1"), Some(&2));
 
-    // Second snapshot: counters are drained, gauges persist.
+    // Second snapshot: counters stay cumulative, gauges persist.
     let snap2 = m.snapshot();
-    assert_eq!(snap2.receiver_connections, 0);
-    assert_eq!(snap2.router_delivered, 0);
+    assert_eq!(snap2.receiver_connections, snap.receiver_connections);
+    assert_eq!(snap2.router_delivered, snap.router_delivered);
     assert_eq!(snap2.rule_instances.get("r1"), Some(&2));
     assert_eq!(snap2.alert_channel_depth, 3);
 }
@@ -151,18 +151,94 @@ fn inc_alert_emitted_detail_bounds_scope_cap() {
         .and_then(|m| m.get("m1"))
         .expect("detail rows");
     assert_eq!(detail.len(), cap);
+    // The five extra scopes already evicted scope-0..scope-4.
+    assert!(!detail.contains_key("scope-0"));
+    assert!(!detail.contains_key("scope-4"));
+    assert_eq!(detail.get("scope-5"), Some(&1));
+    assert_eq!(detail.get(&format!("scope-{}", cap + 4)), Some(&1));
 
-    // The detail map resets per interval (drained by snapshot): a new scope
-    // in the next interval is tracked again.
+    // Cap is process-lifetime and bounded: a new scope evicts the least
+    // recently sampled scope, while surviving series keep cumulative counts.
     m.inc_alert_emitted("r1", "m1", "scope-new");
     let snap = m.snapshot();
-    assert_eq!(snap.alert_emitted.get("r1"), Some(&1));
+    assert_eq!(snap.alert_emitted.get("r1"), Some(&((cap + 6) as u64)));
     let detail = snap
         .alert_emitted_detail
         .get("r1")
         .and_then(|m| m.get("m1"))
         .expect("detail rows");
-    assert_eq!(detail.len(), 1);
+    assert_eq!(detail.len(), cap);
+    assert_eq!(detail.get("scope-new"), Some(&1));
+    assert!(!detail.contains_key("scope-5"));
+    assert_eq!(detail.get("scope-6"), Some(&1));
+    assert_eq!(detail.get(&format!("scope-{}", cap + 4)), Some(&1));
+}
+
+#[test]
+fn inc_alert_emitted_detail_lru_keeps_recently_touched_scope() {
+    let m = metrics(&["r1"], &[], &[]);
+    let cap = ALERT_DETAIL_MAX_SCOPES_PER_RULE;
+    for i in 0..cap {
+        m.inc_alert_emitted_detail("r1", "m1", &format!("scope-{i}"));
+    }
+    // Refresh the oldest scope so the next insertion evicts scope-1 instead.
+    m.inc_alert_emitted_detail("r1", "m1", "scope-0");
+    m.inc_alert_emitted_detail("r1", "m1", "scope-new");
+    let detail = m
+        .snapshot()
+        .alert_emitted_detail
+        .get("r1")
+        .and_then(|rows| rows.get("m1"))
+        .expect("detail rows")
+        .clone();
+    assert_eq!(detail.len(), cap);
+    assert_eq!(detail.get("scope-0"), Some(&2));
+    assert!(!detail.contains_key("scope-1"));
+    assert_eq!(detail.get("scope-new"), Some(&1));
+    assert_eq!(detail.get("scope-2"), Some(&1));
+}
+
+#[test]
+fn emitted_detail_keeps_counts_under_concurrent_snapshot() {
+    let m = std::sync::Arc::new(metrics(&["r1"], &[], &[]));
+    m.inc_alert_emitted_detail("r1", "m1", "s1");
+
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let m = std::sync::Arc::clone(&m);
+        workers.push(std::thread::spawn(move || {
+            for _ in 0..1000 {
+                m.inc_alert_emitted_detail("r1", "m1", "s1");
+            }
+        }));
+    }
+    let reader = {
+        let m = std::sync::Arc::clone(&m);
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                let snap = m.snapshot();
+                let _ = snap
+                    .alert_emitted_detail
+                    .get("r1")
+                    .and_then(|rows| rows.get("m1"))
+                    .and_then(|rows| rows.get("s1"));
+            }
+        })
+    };
+
+    for worker in workers {
+        worker.join().expect("detail increment worker");
+    }
+    reader.join().expect("detail snapshot reader");
+
+    let detail = m
+        .snapshot()
+        .alert_emitted_detail
+        .get("r1")
+        .and_then(|rows| rows.get("m1"))
+        .expect("detail rows")
+        .clone();
+    assert_eq!(detail.get("s1"), Some(&4001));
 }
 
 #[test]
@@ -337,25 +413,26 @@ fn maybe_build_metrics_disabled_and_enabled() {
 }
 
 #[test]
-fn metric_helpers_emit_expected_fields() {
-    // `metric` with an empty label omits the label field.
-    let rec = metric("stage", "name", "", 7);
+fn typed_metric_helpers_emit_expected_fields() {
+    // `counter` with an empty label omits the label field and carries its type.
+    let rec = counter("stage", "name", "", 7);
     assert!(rec.label.is_none());
-    let rec = metric("stage", "name", "lbl", 7);
+    assert_eq!(rec.kind, MetricKind::Counter);
+    let rec = counter("stage", "name", "lbl", 7);
     assert_eq!(rec.label.as_deref(), Some("lbl"));
 
-    // metric_with_type omits source_type when empty.
-    let rec = metric_with_type("s", "n", "l", "", 1);
+    // `counter_with_type` omits source_type when empty.
+    let rec = counter_with_type("s", "n", "l", "", 1);
     assert!(rec.extra_label("source_type").is_none());
-    let rec = metric_with_type("s", "n", "l", "file", 1);
+    let rec = counter_with_type("s", "n", "l", "file", 1);
     assert_eq!(rec.extra_label("source_type"), Some("file"));
 
-    // metric_source_reason always carries reason.
-    let rec = metric_source_reason("s", "n", "l", "file", "why", 2);
+    // `counter_source_reason` always carries reason.
+    let rec = counter_source_reason("s", "n", "l", "file", "why", 2);
     assert_eq!(rec.extra_label("reason"), Some("why"));
 
-    // metric_double carries rule + window labels.
-    let rec = metric_double("s", "n", "r1", "w1", 3);
+    // `counter_double` carries rule + window labels.
+    let rec = counter_double("s", "n", "r1", "w1", 3);
     assert_eq!(rec.extra_label("rule"), Some("r1"));
     assert_eq!(rec.extra_label("window"), Some("w1"));
 }

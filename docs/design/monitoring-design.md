@@ -15,7 +15,7 @@ Receiver ──► Router ──► Window │ 指标采集  │
                     run_metrics_task() 定时循环
                          report_interval
                                    │
-                          snapshot() drain
+                       snapshot() 累计读取
                                    │
                         to_data_records()
                           → Vec<Record>
@@ -198,7 +198,7 @@ Per-window 只有 gauges（总量），没有速率：
 
 ### 为什么比 wp-stats 更简单
 
-warp-fusion 的指标是**预聚合**的——key 数量在启动时就确定（规则名来自 WFL，窗口名来自 WFS）。不存在 wp-motor 那种 "每条规则 × 每个源 IP" 的维度爆炸问题，所以不需要 LRU。
+warp-fusion 的多数指标是**预聚合**的——key 数量在启动时就确定（规则名来自 WFL，窗口名来自 WFS）。例外是 `alert.emitted_detail`：它按 `(rule, machine, scope_key)` 抽样展开，每个 `(rule, machine)` 用 1024 上限加 LRU 淘汰限制基数。
 
 | | wp-stats | warp-fusion |
 |---|---|---|
@@ -216,13 +216,12 @@ RuntimeMetrics (已有，保留)
   │  AtomicU64 inc/observe（热路径，不变）
   ▼
 snapshot() → MetricsSnapshot
-  │  drain counters，重置为 0
+  │  读取进程累计 counter / 当前 gauge，不重置
   ▼
-to_data_records() → Vec<DataRecord>
+to_records() → Vec<MetricsRecord>
   │  {
-  │    stage: "match", name: "rule_hits", rule: "port_scan", value: 12345,
-  │    stage: "window", name: "memory_bytes", window: "conn_events", value: 1048576,
-  │    stage: "rule", name: "match_latency_p50", rule: "port_scan", value: 0.5,
+  │    __name__: "wf_rule_matches_total", values: 12345, ts: ..., instance: "...", type: "counter", rule_name: "port_scan",
+  │    __name__: "wf_window_memory_bytes", values: 1048576, ts: ..., instance: "...", type: "gauge", window_name: "conn_events",
   │    ...
   │  }
   ▼
@@ -249,15 +248,17 @@ pub struct MetricsRecord {
 }
 ```
 
+当前 monitor 出口写出标准样本：`__name__` / `values` / `ts` / `instance` / `type`。`type` 为 `counter` 或 `gauge`。counter 的 `values` 是进程累计值，读取 `metrics.ndjson` 时应取同一序列最新值，不能对各窗求和。`alert.emitted_detail` 同样按累计 counter 导出，但每个 `(rule, machine)` 最多保留 1024 个 scope，满了按最近采样时间淘汰最久未更新的序列。
+
 ```rust
 // 核心新增代码
 impl RuntimeMetrics {
-    /// report_interval 触发时调用：drain 所有计数器，产出 MetricsSnapshot
+    /// report_interval 触发时调用：读取进程累计计数，产出 MetricsSnapshot
     fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
-            counters: self.drain_counters(),     // swap(0) AtomicU64
+            counters: self.read_counters(),      // 累计 load AtomicU64
             gauges:   self.read_gauges(),        // 不重置，只读当前值
-            histograms: self.drain_histograms(), // swap(empty)，保留原始 bucket counts
+            histograms: self.read_histograms(),  // 不重置，保留原始 bucket counts
         }
     }
 }
@@ -442,7 +443,7 @@ async fn run_metrics_task(...) {
 
 | 项目 | 说明 | 工作量 |
 |------|------|--------|
-| snapshot() + to_data_records() | drain AtomicU64 → DataRecord | 0.5d |
+| snapshot() + to_data_records() | 累计读取 AtomicU64 → DataRecord | 0.5d |
 | MonSend channel + monitor sink group | 指标进入 sink 管线 | 1d |
 | 通道背压 gauge | `metrics/`（counters.rs）+ `alert_task.rs` | 0.5d |
 | 端到端延迟 histogram | `metrics/`（counters.rs）+ `engine_task/rule_task/` | 0.5d |

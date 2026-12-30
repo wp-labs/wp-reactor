@@ -344,7 +344,7 @@ mod tests {
 
     fn block_on<F: Future>(future: F) -> F::Output {
         let mut cx = Context::from_waker(Waker::noop());
-        let mut future = Box::pin(future);
+        let mut future = std::pin::pin!(future);
         loop {
             match future.as_mut().poll(&mut cx) {
                 Poll::Ready(value) => return value,

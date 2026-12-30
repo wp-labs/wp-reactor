@@ -1,11 +1,11 @@
-//! `RuntimeMetrics` 核心计数面 + 注册/采样/drain 接口（metrics 结构拆件，
+//! `RuntimeMetrics` 核心计数面 + 注册/采样/快照接口（metrics 结构拆件，
 //! 2026-09-04）。
 //!
 //! [`RuntimeMetrics`] 的 struct 声明留父层 `mod.rs`（字段私有于 metrics 子树，
 //! sampling/server 与各测试仍可直读）；全量 `impl` 下沉本文件：计数接口
 //! （receiver/router/rule/alert/window/evict 的 inc/observe）、注册（`new`）、
 //! 采样（`interval_snapshot`/`interval_rates`/`interval_table`/`summary_line`）
-//! 与 drain 成快照（`snapshot` + drain/read helpers）。类型/常量/helper 经
+//! 与累计快照（`snapshot` + read helpers）。类型/常量/helper 经
 //! `use super::*` 从父层取得。
 
 use super::*;
@@ -225,8 +225,9 @@ impl RuntimeMetrics {
             alert_resolved_total: rule_map("alert", "resolved_total"),
             alert_episodes_dropped_total: rule_map_i64("alert", "episodes_dropped_total"),
             alert_emitted_detail_shards: (0..ALERT_DETAIL_SHARDS)
-                .map(|_| Mutex::new(BTreeMap::new()))
+                .map(|_| AlertDetailShard::new())
                 .collect(),
+            alert_detail_touch: AtomicU64::new(0),
             alert_channel_send_failed_total: AtomicU64::new(0),
             alert_sink_dispatch_failed_total: AtomicU64::new(0),
             alert_channel_full_total: AtomicU64::new(0),
@@ -475,7 +476,8 @@ impl RuntimeMetrics {
         }
     }
 
-    /// Per-machine/per-scope detail — allocation + sharded mutex per call.
+    /// Per-machine/per-scope detail. Existing series increment atomically;
+    /// insert/evict takes the shard write lock and replaces the current view.
     /// Callers on hot alert paths should sample this (see rule_task emit).
     pub fn inc_alert_emitted_detail(&self, rule: &str, machine_id: &str, scope_key: &str) {
         if machine_id.is_empty() && scope_key.is_empty() {
@@ -487,75 +489,96 @@ impl RuntimeMetrics {
             machine_id
         };
         let scope = if scope_key.is_empty() { "-" } else { scope_key };
-        // Sharded by rule: only this rule's task contends on its own shard.
-        let mut map = self.alert_emitted_detail_shards[alert_detail_shard(rule)]
-            .lock()
-            .unwrap();
-        let by_machine = map.entry(rule.to_string()).or_default();
-        let by_scope = by_machine.entry(machine.to_string()).or_default();
-        if by_scope.len() >= ALERT_DETAIL_MAX_SCOPES_PER_RULE && !by_scope.contains_key(scope) {
-            // Bounded: count only in alert_emitted_total for new scopes.
+        let shard = &self.alert_emitted_detail_shards[alert_detail_shard(rule)];
+        if let Some(slot) = shard.lookup(rule, machine, scope) {
+            self.touch_alert_detail_slot(&slot);
             return;
         }
-        let v = by_scope
-            .entry(scope.to_string())
-            .or_insert_with(|| AtomicU64::new(0));
-        v.fetch_add(1, Ordering::Relaxed);
+
+        let mut view = shard.view.write().unwrap();
+        if let Some(slot) = lookup_alert_detail(&view, rule, machine, scope) {
+            drop(view);
+            self.touch_alert_detail_slot(&slot);
+            return;
+        }
+
+        let mut next = (**view).clone();
+        let by_machine = next.entry(rule.to_string()).or_default();
+        let by_scope = by_machine.entry(machine.to_string()).or_default();
+        if by_scope.len() >= ALERT_DETAIL_MAX_SCOPES_PER_RULE {
+            let victim = by_scope
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_touch.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone());
+            if let Some(victim) = victim {
+                by_scope.remove(&victim);
+            }
+        }
+        let touch_seq = self.alert_detail_touch.fetch_add(1, Ordering::Relaxed) + 1;
+        by_scope.insert(
+            scope.to_string(),
+            Arc::new(AlertDetailSlot {
+                count: AtomicU64::new(1),
+                last_touch: AtomicU64::new(touch_seq),
+            }),
+        );
+        *view = Arc::new(next);
     }
 
-    fn drain_source_machine_rows(&self) -> BTreeMap<String, BTreeMap<String, u64>> {
-        Self::drain_second_level(&self.receiver_source_machine_rows)
+    fn touch_alert_detail_slot(&self, slot: &AlertDetailSlot) {
+        let touch_seq = self.alert_detail_touch.fetch_add(1, Ordering::Relaxed) + 1;
+        slot.count.fetch_add(1, Ordering::Relaxed);
+        slot.last_touch.store(touch_seq, Ordering::Relaxed);
     }
 
-    fn drain_emitted_detail(&self) -> BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>> {
+    fn read_source_machine_rows(&self) -> BTreeMap<String, BTreeMap<String, u64>> {
+        Self::read_second_level(&self.receiver_source_machine_rows)
+    }
+
+    fn read_emitted_detail(&self) -> BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>> {
         let mut result = BTreeMap::new();
         for shard in &self.alert_emitted_detail_shards {
-            // Swap the whole shard out so the lock is held only for the O(1)
-            // `take`, never while iterating a large scope space (the previous
-            // global lock was held across the full drain every interval).
-            let taken = {
-                let mut map = shard.lock().unwrap();
-                std::mem::take(&mut *map)
-            };
-            for (rule, by_machine) in taken {
+            // Clone the current view, then load atomics without holding the write lock.
+            let by_rule = shard.current_view();
+            for (rule, by_machine) in by_rule.iter() {
                 let mut machine_map = BTreeMap::new();
                 for (machine, by_scope) in by_machine {
-                    let drained: BTreeMap<String, u64> = by_scope
-                        .into_iter()
-                        .map(|(scope, v)| (scope, v.into_inner()))
-                        .filter(|(_, v)| *v > 0)
+                    let counts: BTreeMap<String, u64> = by_scope
+                        .iter()
+                        .map(|(scope, slot)| (scope.clone(), slot.count.load(Ordering::Relaxed)))
+                        .filter(|(_, value)| *value > 0)
                         .collect();
-                    if !drained.is_empty() {
-                        machine_map.insert(machine, drained);
+                    if !counts.is_empty() {
+                        machine_map.insert(machine.clone(), counts);
                     }
                 }
                 if !machine_map.is_empty() {
-                    result.insert(rule, machine_map);
+                    result.insert(rule.clone(), machine_map);
                 }
             }
         }
         result
     }
 
-    fn drain_receiver_window_misses(&self) -> BTreeMap<String, BTreeMap<String, u64>> {
-        Self::drain_second_level(&self.receiver_window_miss_total)
+    fn read_receiver_window_misses(&self) -> BTreeMap<String, BTreeMap<String, u64>> {
+        Self::read_second_level(&self.receiver_window_miss_total)
     }
 
-    /// 二维计数（`String → String → AtomicU64`）的原位 drain：内层逐计数 swap 清零,
-    /// 过滤掉 0, 空内层不出现。receiver source-machine / window-miss 两图共用。
-    fn drain_second_level(
+    /// 二维计数（`String → String → AtomicU64`）的累计读取：过滤掉 0，空内层不出现。
+    /// receiver source-machine / window-miss 两图共用。
+    fn read_second_level(
         m: &std::sync::Mutex<BTreeMap<String, BTreeMap<String, AtomicU64>>>,
     ) -> BTreeMap<String, BTreeMap<String, u64>> {
         let map = m.lock().unwrap();
         let mut result = BTreeMap::new();
         for (key, inner) in map.iter() {
-            let drained: BTreeMap<String, u64> = inner
+            let counts: BTreeMap<String, u64> = inner
                 .iter()
-                .map(|(sub, v)| (sub.clone(), v.swap(0, Ordering::Relaxed)))
+                .map(|(sub, v)| (sub.clone(), v.load(Ordering::Relaxed)))
                 .filter(|(_, v)| *v > 0)
                 .collect();
-            if !drained.is_empty() {
-                result.insert(key.clone(), drained);
+            if !counts.is_empty() {
+                result.insert(key.clone(), counts);
             }
         }
         result
@@ -693,50 +716,47 @@ impl RuntimeMetrics {
         let source_types = self.source_types.clone();
         MetricsSnapshot {
             source_types,
-            receiver_connections: self.drain_counter(&self.receiver_connections_total),
-            receiver_frames: self.drain_counter(&self.receiver_frames_total),
-            receiver_source_rows: self.drain_map(&self.receiver_source_rows_total),
-            receiver_source_machine_rows: self.drain_source_machine_rows(),
-            receiver_source_decode_errors: self
-                .drain_map(&self.receiver_source_decode_errors_total),
-            receiver_source_read_errors: self.drain_map(&self.receiver_source_read_errors_total),
-            receiver_window_misses: self.drain_receiver_window_misses(),
-            router_route_calls: self.drain_counter(&self.router_route_calls_total),
-            router_delivered: self.drain_counter(&self.router_delivered_total),
-            router_dropped_late: self.drain_counter(&self.router_dropped_late_total),
-            router_skipped_non_local: self.drain_counter(&self.router_skipped_non_local_total),
-            router_source_route_errors: self.drain_map(&self.router_source_route_errors_total),
-            rule_events: self.drain_map(&self.rule_events_total),
-            rule_matches: self.drain_map(&self.rule_matches_total),
+            receiver_connections: self.read_counter(&self.receiver_connections_total),
+            receiver_frames: self.read_counter(&self.receiver_frames_total),
+            receiver_source_rows: self.read_map(&self.receiver_source_rows_total),
+            receiver_source_machine_rows: self.read_source_machine_rows(),
+            receiver_source_decode_errors: self.read_map(&self.receiver_source_decode_errors_total),
+            receiver_source_read_errors: self.read_map(&self.receiver_source_read_errors_total),
+            receiver_window_misses: self.read_receiver_window_misses(),
+            router_route_calls: self.read_counter(&self.router_route_calls_total),
+            router_delivered: self.read_counter(&self.router_delivered_total),
+            router_dropped_late: self.read_counter(&self.router_dropped_late_total),
+            router_skipped_non_local: self.read_counter(&self.router_skipped_non_local_total),
+            router_source_route_errors: self.read_map(&self.router_source_route_errors_total),
+            rule_events: self.read_map(&self.rule_events_total),
+            rule_matches: self.read_map(&self.rule_matches_total),
             rule_instances: self.read_gauge_map(&self.rule_instances),
             rule_memory_bytes: self.read_gauge_map(&self.rule_memory_bytes),
             rule_instances_rejected: self.read_gauge_map(&self.rule_instances_rejected),
-            rule_cursor_gaps: self.drain_gap_map(&self.rule_cursor_gap_total),
-            rule_stats_over_limit: self.drain_map(&self.rule_stats_over_limit_total),
-            alert_emitted: self.drain_map(&self.alert_emitted_total),
-            alert_resolved: self.drain_map(&self.alert_resolved_total),
+            rule_cursor_gaps: self.read_gap_map(&self.rule_cursor_gap_total),
+            rule_stats_over_limit: self.read_map(&self.rule_stats_over_limit_total),
+            alert_emitted: self.read_map(&self.alert_emitted_total),
+            alert_resolved: self.read_map(&self.alert_resolved_total),
             alert_episodes_dropped: self.read_gauge_map(&self.alert_episodes_dropped_total),
-            alert_emitted_detail: self.drain_emitted_detail(),
-            alert_channel_send_failed: self.drain_counter(&self.alert_channel_send_failed_total),
-            alert_sink_dispatch_failed: self.drain_counter(&self.alert_sink_dispatch_failed_total),
-            alert_channel_full: self.drain_counter(&self.alert_channel_full_total),
+            alert_emitted_detail: self.read_emitted_detail(),
+            alert_channel_send_failed: self.read_counter(&self.alert_channel_send_failed_total),
+            alert_sink_dispatch_failed: self.read_counter(&self.alert_sink_dispatch_failed_total),
+            alert_channel_full: self.read_counter(&self.alert_channel_full_total),
             alert_channel_depth: self.alert_channel_depth.load(Ordering::Relaxed),
-            alert_append_failed: self.drain_counter(&self.alert_append_failed_total),
-            alert_dispatch: self.drain_counter(&self.alert_dispatch_total),
-            alert_no_sink_records: self.drain_counter(&self.alert_no_sink_records_total),
-            alert_drain_dropped_records: self
-                .drain_counter(&self.alert_drain_dropped_records_total),
-            alert_escalate_failed: self.drain_counter(&self.alert_escalate_failed_total),
-            alert_append_nanos: self.drain_counter(&self.alert_append_nanos),
-            evictor_sweeps: self.drain_counter(&self.evictor_sweeps_total),
-            evictor_time_evicted: self.drain_counter(&self.evictor_time_evicted_total),
+            alert_append_failed: self.read_counter(&self.alert_append_failed_total),
+            alert_dispatch: self.read_counter(&self.alert_dispatch_total),
+            alert_no_sink_records: self.read_counter(&self.alert_no_sink_records_total),
+            alert_drain_dropped_records: self.read_counter(&self.alert_drain_dropped_records_total),
+            alert_escalate_failed: self.read_counter(&self.alert_escalate_failed_total),
+            alert_append_nanos: self.read_counter(&self.alert_append_nanos),
+            evictor_sweeps: self.read_counter(&self.evictor_sweeps_total),
+            evictor_time_evicted: self.read_counter(&self.evictor_time_evicted_total),
             evictor_ingest_fallback_evicted: self
-                .drain_counter(&self.evictor_ingest_fallback_evicted_total),
-            evictor_stateless_reclaimed: self
-                .drain_counter(&self.evictor_stateless_reclaimed_total),
-            evictor_memory_evicted: self.drain_counter(&self.evictor_memory_evicted_total),
-            threshold_refresh_ok: self.drain_counter(&self.threshold_refresh_ok_total),
-            threshold_refresh_err: self.drain_counter(&self.threshold_refresh_err_total),
+                .read_counter(&self.evictor_ingest_fallback_evicted_total),
+            evictor_stateless_reclaimed: self.read_counter(&self.evictor_stateless_reclaimed_total),
+            evictor_memory_evicted: self.read_counter(&self.evictor_memory_evicted_total),
+            threshold_refresh_ok: self.read_counter(&self.threshold_refresh_ok_total),
+            threshold_refresh_err: self.read_counter(&self.threshold_refresh_err_total),
             window_memory_bytes: self.read_map(&self.window_memory_bytes),
             window_allocated_bytes: self.read_map(&self.window_allocated_bytes),
             window_fanout_queued: self.read_map(&self.window_fanout_queued),
@@ -747,11 +767,11 @@ impl RuntimeMetrics {
             window_rows: self.read_map(&self.window_rows),
             window_batches: self.read_map(&self.window_batches),
             window_acked_lag: self.read_map(&self.window_acked_lag),
-            window_append: self.drain_map(&self.window_append_total),
-            window_evict: self.drain_map(&self.window_evict_total),
-            window_lookup_truncated: self.drain_map(&self.window_lookup_truncated_total),
-            window_missing_time: self.drain_map(&self.window_missing_time_total),
-            window_late: self.drain_map(&self.window_late_total),
+            window_append: self.read_map(&self.window_append_total),
+            window_evict: self.read_map(&self.window_evict_total),
+            window_lookup_truncated: self.read_map(&self.window_lookup_truncated_total),
+            window_missing_time: self.read_map(&self.window_missing_time_total),
+            window_late: self.read_map(&self.window_late_total),
             receiver_decode_latency: self.receiver_decode_seconds.snapshot(),
             alert_dispatch_latency: self.alert_dispatch_seconds.snapshot(),
             event_e2e_latency: self.event_e2e_latency_seconds.snapshot(),
@@ -769,15 +789,10 @@ impl RuntimeMetrics {
             alloc: alloc_stats::read(),
         }
     }
-    fn drain_counter(&self, c: &AtomicU64) -> u64 {
-        c.swap(0, Ordering::Relaxed)
+    fn read_counter(&self, c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
     }
-    fn drain_map(&self, m: &BTreeMap<String, AtomicU64>) -> BTreeMap<String, u64> {
-        m.iter()
-            .map(|(k, v)| (k.clone(), v.swap(0, Ordering::Relaxed)))
-            .collect()
-    }
-    fn drain_gap_map(
+    fn read_gap_map(
         &self,
         m: &BTreeMap<String, BTreeMap<String, AtomicU64>>,
     ) -> BTreeMap<String, BTreeMap<String, u64>> {
@@ -787,7 +802,7 @@ impl RuntimeMetrics {
                     rule.clone(),
                     windows
                         .iter()
-                        .map(|(w, v)| (w.clone(), v.swap(0, Ordering::Relaxed)))
+                        .map(|(w, v)| (w.clone(), v.load(Ordering::Relaxed)))
                         .collect(),
                 )
             })
@@ -1078,43 +1093,48 @@ mod tests {
     }
 
     #[test]
-    fn emitted_detail_drain_clears_and_counts() {
+    fn emitted_detail_read_keeps_counts() {
         let m = metrics();
         m.inc_alert_emitted("r1", "m1", "s1");
         m.inc_alert_emitted("r1", "m1", "s1");
         m.inc_alert_emitted("r1", "m1", "s2");
         // machine 与 scope 均空 → 不落 detail
         m.inc_alert_emitted_detail("r1", "", "");
-        let d = m.drain_emitted_detail();
+        let d = m.read_emitted_detail();
         assert_eq!(d["r1"]["m1"]["s1"], 2);
         assert_eq!(d["r1"]["m1"]["s2"], 1);
         assert!(!d["r1"].contains_key("-"));
-        // 二次 drain 为空
-        assert!(m.drain_emitted_detail().is_empty());
+        let d2 = m.read_emitted_detail();
+        assert_eq!(d2["r1"]["m1"]["s1"], 2);
+        assert_eq!(d2["r1"]["m1"]["s2"], 1);
     }
 
     #[test]
-    fn source_machine_rows_two_level_drain() {
+    fn source_machine_rows_two_level_read() {
         let m = metrics();
         m.add_receiver_source_machine_rows("s1", "node-1", 3);
         m.add_receiver_source_machine_rows("s1", "node-1", 2);
         m.add_receiver_source_machine_rows("s1", "node-2", 4);
-        let d = m.drain_source_machine_rows();
+        let d = m.read_source_machine_rows();
         assert_eq!(d["s1"]["node-1"], 5);
         assert_eq!(d["s1"]["node-2"], 4);
-        assert!(m.drain_source_machine_rows().is_empty());
+        let d2 = m.read_source_machine_rows();
+        assert_eq!(d2["s1"]["node-1"], 5);
+        assert_eq!(d2["s1"]["node-2"], 4);
     }
 
     #[test]
-    fn window_miss_two_level_drain() {
+    fn window_miss_two_level_read() {
         let m = metrics();
         m.add_receiver_window_miss("src", "late", 2);
         m.add_receiver_window_miss("src", "late", 3);
         m.add_receiver_window_miss("src", "other", 1);
-        let d = m.drain_receiver_window_misses();
+        let d = m.read_receiver_window_misses();
         assert_eq!(d["src"]["late"], 5);
         assert_eq!(d["src"]["other"], 1);
-        assert!(m.drain_receiver_window_misses().is_empty());
+        let d2 = m.read_receiver_window_misses();
+        assert_eq!(d2["src"]["late"], 5);
+        assert_eq!(d2["src"]["other"], 1);
     }
 
     #[test]

@@ -273,7 +273,18 @@ report_interval = "15s"
 # prometheus_listen 为保留字段（默认 "127.0.0.1:9901"）；不会启动 HTTP /metrics 监听
 ```
 
-当前实现通过 monitor sink 按 `report_interval` 周期导出 NDJSON 指标记录（每条记录带 `__name__` / `values` / `ts` / `instance`），**不暴露 Prometheus HTTP 端点**；`prometheus_listen` 为保留字段（仅解析/校验并在启动日志中回显，不会创建监听端口），启动日志会明确提示未监听 `/metrics`。指标名为 `wf_{stage}_{name}`，例如 `wf_receiver_rows_total`。
+当前实现通过 monitor sink 按 `report_interval` 周期导出 NDJSON 指标记录（每条记录带 `__name__` / `values` / `ts` / `instance` / `type`），**不暴露 Prometheus HTTP 端点**；`prometheus_listen` 为保留字段（仅解析/校验并在启动日志中回显，不会创建监听端口），启动日志会明确提示未监听 `/metrics`。指标名为 `wf_{stage}_{name}`，例如 `wf_receiver_rows_total`。`type` 为 `counter` 或 `gauge`。
+
+逐项说明、完整名称、标签和统计口径见[运行时指标清单](./metrics-reference.md)。
+
+counter 的 `values` 是进程启动以来的累计值。同一序列连续两窗若分别新增 300、200，会依次输出 300、500。空闲窗口对已经出现过的序列继续输出上次累计值，只更新 `ts`。gauge（如 `rule.instances`、`window.memory_bytes`）和直方图 `_p50` / `_p99` 仍导出当前值。进程重启后 counter 从 0 重新累计。counter 写出 `values` 时若超过 `i64::MAX` 则回绕到 0；gauge 超出时饱和到 `i64::MAX`。读取 `metrics.ndjson` 时应取同一序列的最新 `values`，不能把各窗记录加总。接入 VictoriaMetrics 时，已累计的 counter 也应按默认 gauge 写入最新值，不要再声明成 sink `counter`。终端周期速率表仍按窗口差分计算，不受该口径影响。
+
+| 类型 | 指标 |
+|------|------|
+| counter | 全部 `*_total`；`alert.append_nanos`；`alert.emitted_detail` |
+| gauge | `rule.instances`、`rule.memory_bytes`、`alert.channel_depth`、窗口占用/容量/落后量、`alloc` 当前值与峰值、直方图 `_p50` / `_p99` |
+
+`alert.emitted_detail` 是 1/64 抽样明细，不能当作告警总量。每个 `(rule, machine)` 最多保留 1024 个 `scope_key`；达到上限后新 scope 会淘汰该 machine 上最久未再采样的序列。权威总量看 `alert.emitted_total`。
 
 | stage | name | 含义 |
 |-------|------|------|
@@ -284,7 +295,7 @@ report_interval = "15s"
 | `alert` | `dispatch_total` / `emitted_total` / `channel_send_failed_total` / `sink_dispatch_failed_total` / `channel_full_total` | 告警分发计数 |
 | `window` | `memory_bytes` / `window_capacity_bytes` / `rows` / `batches` / `append_total` / `evict_total` / `missing_time_total` / `late_total`（按 window） | 窗口状态 |
 | `evictor` | `sweeps_total` / `time_evicted_total` / `ingest_fallback_evicted_total` / `stateless_reclaimed_total` / `memory_evicted_total` | 驱逐计数（按原因拆分） |
-| 时延 | `rule.scan_timeout_seconds` / `rule.flush_seconds` / `receiver.decode_seconds` / `alert.dispatch_seconds` / `event.e2e_latency_seconds` | 直方图，按 `_p50` / `_p99` 两条记录导出 |
+| 时延 | `rule.scan_timeout_seconds` / `rule.flush_seconds` / `receiver.decode_seconds` / `alert.dispatch_seconds` / `event.e2e_latency_seconds` | 直方图，按 `_p50` / `_p99` 两条 gauge 导出 |
 
 ### 5.3 关闭时的 RunSummary
 

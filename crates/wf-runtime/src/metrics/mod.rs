@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 // 结构拆件（2026-09-04，#[path] sibling，相对本目录）：
-// `counters` —— RuntimeMetrics 全量 impl（计数/注册/采样/drain 下沉）；
+// `counters` —— RuntimeMetrics 全量 impl（计数/注册/采样/快照 下沉）；
 // `records` —— MetricsSnapshot → MetricsRecord 序列化（to_records 下沉）。
 // struct 声明/类型别名/直方图与记录 helper 留本层收口：子树模块（sampling/
 // server/测试与新子模块）经 `use super::*` 复用私有字段与方法（可见性只向下流）。
@@ -35,21 +36,59 @@ pub(crate) use self::filter::MonitorFilter;
 // Re-export pub items that were originally at crate::metrics::* level
 pub use self::server::run_metrics_task;
 
-type AlertDetailCounts = BTreeMap<String, AtomicU64>;
+/// One tracked `(rule, machine, scope)` detail series.
+///
+/// Both fields are atomic so an existing series can be incremented without
+/// taking the shard write lock. Snapshot loads `count` from a cloned view
+/// `Arc` and therefore does not block those increments.
+struct AlertDetailSlot {
+    count: AtomicU64,
+    last_touch: AtomicU64,
+}
+
+type AlertDetailCounts = BTreeMap<String, Arc<AlertDetailSlot>>;
 type AlertDetailByMachine = BTreeMap<String, AlertDetailCounts>;
 type AlertDetailByRule = BTreeMap<String, AlertDetailByMachine>;
 type ReceiverMissCounts = BTreeMap<String, AtomicU64>;
 type ReceiverMissBySource = BTreeMap<String, ReceiverMissCounts>;
 
+/// One rule-hash shard of `alert.emitted_detail`.
+///
+/// Fast path looks up an existing series under a read lock, then atomically
+/// updates it. Snapshot clones the current `view` and loads counts. The
+/// write lock is held only while inserting a new scope or evicting an LRU
+/// victim, after which `view` is replaced.
+struct AlertDetailShard {
+    view: RwLock<Arc<AlertDetailByRule>>,
+}
+
+impl AlertDetailShard {
+    fn new() -> Self {
+        Self {
+            view: RwLock::new(Arc::new(BTreeMap::new())),
+        }
+    }
+
+    fn current_view(&self) -> Arc<AlertDetailByRule> {
+        self.view.read().unwrap().clone()
+    }
+
+    fn lookup(&self, rule: &str, machine: &str, scope: &str) -> Option<Arc<AlertDetailSlot>> {
+        lookup_alert_detail(&self.view.read().unwrap(), rule, machine, scope)
+    }
+}
+
 /// Shard count for the `alert_emitted_detail` map. Each rule hashes to exactly
-/// one shard, so the per-alert update lock is uncontended across rule tasks
-/// (previously all rules fought over a single global `Mutex`, and the 1s metric
-/// drain held that same lock while iterating the whole scope space).
+/// one shard, so insert/evict on different rules do not contend. Existing
+/// series increments and snapshot loads do not take the write lock.
 const ALERT_DETAIL_SHARDS: usize = 64;
-/// Per-rule cap on distinct scope keys tracked in alert detail. Beyond this,
-/// new scopes count only toward `alert_emitted_total` (the authoritative per-
-/// rule total). Bounds both memory and per-interval ndjson volume on
-/// high-cardinality rules (e.g. a pass-through rule keyed on a wide id space).
+/// Per `(rule, machine)` cap on distinct scope keys tracked in alert detail.
+/// When the cap is reached, inserting a new scope evicts the least recently
+/// sampled series for that pair. Evicted series stop being exported; if the
+/// same scope is sampled again later it starts from 1. Exact totals remain in
+/// `alert_emitted_total`. The cap bounds both memory and per-snapshot ndjson
+/// volume on high-cardinality rules (e.g. a pass-through rule keyed on a wide
+/// id space).
 const ALERT_DETAIL_MAX_SCOPES_PER_RULE: usize = 1024;
 
 /// FNV-1a over the rule name → shard index. Cheap, deterministic within a
@@ -61,6 +100,15 @@ fn alert_detail_shard(rule: &str) -> usize {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash % ALERT_DETAIL_SHARDS
+}
+
+fn lookup_alert_detail(
+    view: &AlertDetailByRule,
+    rule: &str,
+    machine: &str,
+    scope: &str,
+) -> Option<Arc<AlertDetailSlot>> {
+    view.get(rule)?.get(machine)?.get(scope).cloned()
 }
 
 const DEFAULT_HISTOGRAM_BUCKETS_SECONDS: &[f64] = &[
@@ -161,6 +209,39 @@ impl std::fmt::Display for MetricValue {
     }
 }
 
+/// Prometheus-style sample kind exported on monitor records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MetricKind {
+    /// Monotonic process-lifetime total.
+    Counter,
+    /// Current level, occupancy, capacity, peak, or histogram percentile.
+    #[default]
+    Gauge,
+}
+
+impl MetricKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Counter => "counter",
+            Self::Gauge => "gauge",
+        }
+    }
+}
+
+/// 将 `u64` 计数映射到 monitor `values` 可导出的非负 `i64`。
+///
+/// 计算层按 `u64` 累加；只有写出时才处理超过 [`i64::MAX`] 的值，回绕到 `0`。
+#[inline]
+fn wrapping_i64_metric_value(count: u64) -> i64 {
+    (count & (i64::MAX as u64)) as i64
+}
+
+/// 将 gauge 当前值映射到 `i64`。高水位不会回绕到 0，超出时饱和到 [`i64::MAX`]。
+#[inline]
+fn saturating_i64_metric_value(count: u64) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
 /// A single metrics data point used by monitor filtering and sink transport.
 #[derive(Debug, Clone, PartialEq, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Runtime", module = "Runtime.Metrics")]
@@ -168,6 +249,8 @@ pub struct MetricsRecord {
     pub stage: String,
     pub name: String,
     pub value: MetricValue,
+    /// 指标的 Counter/Gauge 类型，由创建该记录的代码显式指定。
+    pub kind: MetricKind,
     pub label: Option<String>,
     pub instance: String,
     /// Extra labels such as `source_type`, `machine`, `reason`, `rule`, `window`.
@@ -180,6 +263,7 @@ impl Default for MetricsRecord {
             stage: String::new(),
             name: String::new(),
             value: MetricValue::Int(0),
+            kind: MetricKind::Gauge,
             label: None,
             instance: process_instance().to_string(),
             labels: Vec::new(),
@@ -205,6 +289,7 @@ impl MetricsRecord {
 
         let mut out = DataRecord::default();
         let metric_name = format!("wf_{}_{}", self.stage, self.name);
+        let kind = self.kind;
         out.push(FieldStorage::from_owned(Field::new(
             DataType::Chars,
             "__name__",
@@ -212,10 +297,14 @@ impl MetricsRecord {
         )));
         match self.value {
             MetricValue::Int(value) => {
+                let exported = match kind {
+                    MetricKind::Counter => wrapping_i64_metric_value(value),
+                    MetricKind::Gauge => saturating_i64_metric_value(value),
+                };
                 out.push(FieldStorage::from_owned(Field::new(
                     DataType::Int,
                     "values",
-                    Value::from(value as i64),
+                    Value::from(exported),
                 )));
             }
             MetricValue::Float(value) => {
@@ -235,6 +324,11 @@ impl MetricsRecord {
             DataType::Chars,
             "instance",
             Value::from(self.instance.as_str()),
+        )));
+        out.push(FieldStorage::from_owned(Field::new(
+            DataType::Chars,
+            "type",
+            Value::from(kind.as_str()),
         )));
         if let Some(label) = self.label_name() {
             let label_name = match self.stage.as_str() {
@@ -344,35 +438,66 @@ fn process_instance() -> &'static str {
     PID.get_or_init(|| std::process::id().to_string())
 }
 
-// `to_records`（摊平成 `MetricsRecord`）下沉在 `records` 子模块；metric* 记录
-// 构建 helper 收口于此（`records` 与测试经 `use super::*` 共用）。
+// `to_records`（摊平成 `MetricsRecord`）下沉在 `records` 子模块；计数器和仪表盘
+// 构造 helper 收口于此（`records` 与测试经 `use super::*` 共用）。
 fn new_record(
     stage: &str,
     name: impl Into<String>,
     label: &str,
     value: MetricValue,
+    kind: MetricKind,
 ) -> MetricsRecord {
     MetricsRecord {
         stage: stage.into(),
         name: name.into(),
         value,
+        kind,
         label: (!label.is_empty()).then(|| label.to_string()),
         ..MetricsRecord::default()
     }
 }
 
-fn metric(stage: &str, name: &str, label: &str, value: u64) -> MetricsRecord {
-    new_record(stage, name, label, MetricValue::Int(value))
+/// 创建 Counter 指标记录。
+fn counter(stage: &str, name: &str, label: &str, value: u64) -> MetricsRecord {
+    new_record(
+        stage,
+        name,
+        label,
+        MetricValue::Int(value),
+        MetricKind::Counter,
+    )
 }
 
-fn metric_with_type(
+/// 创建整数 Gauge 指标记录。
+fn gauge(stage: &str, name: &str, label: &str, value: u64) -> MetricsRecord {
+    new_record(
+        stage,
+        name,
+        label,
+        MetricValue::Int(value),
+        MetricKind::Gauge,
+    )
+}
+
+/// 创建浮点 Gauge 指标记录，供直方图分位值使用。
+fn gauge_float(stage: &str, name: impl Into<String>, label: &str, value: f64) -> MetricsRecord {
+    new_record(
+        stage,
+        name,
+        label,
+        MetricValue::Float(value),
+        MetricKind::Gauge,
+    )
+}
+
+fn counter_with_type(
     stage: &str,
     name: &str,
     label: &str,
     source_type: &str,
     value: u64,
 ) -> MetricsRecord {
-    let mut record = metric(stage, name, label, value);
+    let mut record = counter(stage, name, label, value);
     if !source_type.is_empty() {
         record
             .labels
@@ -381,7 +506,7 @@ fn metric_with_type(
     record
 }
 
-fn metric_source_reason(
+fn counter_source_reason(
     stage: &str,
     name: &str,
     label: &str,
@@ -389,13 +514,13 @@ fn metric_source_reason(
     reason: &str,
     value: u64,
 ) -> MetricsRecord {
-    let mut record = metric_with_type(stage, name, label, source_type, value);
+    let mut record = counter_with_type(stage, name, label, source_type, value);
     record.labels.push(("reason".into(), reason.into()));
     record
 }
 
-fn metric_double(stage: &str, name: &str, rule: &str, window: &str, value: u64) -> MetricsRecord {
-    let mut record = new_record(stage, name, "", MetricValue::Int(value));
+fn counter_double(stage: &str, name: &str, rule: &str, window: &str, value: u64) -> MetricsRecord {
+    let mut record = counter(stage, name, "", value);
     record.labels = vec![
         ("rule".into(), rule.into()),
         ("window".into(), window.into()),
@@ -403,16 +528,12 @@ fn metric_double(stage: &str, name: &str, rule: &str, window: &str, value: u64) 
     record
 }
 
-fn hist_record(stage: &str, name: String, label: &str, value: f64) -> MetricsRecord {
-    new_record(stage, name, label, MetricValue::Float(value))
-}
-
 fn hist_p50(stage: &str, name: &str, label: &str, h: &HistogramSnapshot) -> MetricsRecord {
-    hist_record(stage, format!("{name}_p50"), label, percentile(h, 0.50))
+    gauge_float(stage, format!("{name}_p50"), label, percentile(h, 0.50))
 }
 
 fn hist_p99(stage: &str, name: &str, label: &str, h: &HistogramSnapshot) -> MetricsRecord {
-    hist_record(stage, format!("{name}_p99"), label, percentile(h, 0.99))
+    gauge_float(stage, format!("{name}_p99"), label, percentile(h, 0.99))
 }
 
 fn percentile(h: &HistogramSnapshot, p: f64) -> f64 {
@@ -599,8 +720,8 @@ pub struct RuntimeMetrics {
 
     rule_events_total: BTreeMap<String, AtomicU64>,
     rule_matches_total: BTreeMap<String, AtomicU64>,
-    /// Cumulative rule match count for non-draining admin queries (not exported
-    /// to the interval metrics snapshot).
+    /// Cumulative rule match count for admin queries. Monitor snapshot now
+    /// reads the same process-lifetime total from `rule_matches_total`.
     rule_matches_cumulative_total: BTreeMap<String, AtomicU64>,
     /// Gauge, summed across a rule's shards via delta reports (P2b).
     rule_instances: BTreeMap<String, AtomicI64>,
@@ -624,7 +745,9 @@ pub struct RuntimeMetrics {
     /// 丢弃**不伪造 resolved**，消费侧 watchdog 兜底；此指标用于发现“告警永远
     /// 不恢复”的容量缺口。
     alert_episodes_dropped_total: BTreeMap<String, AtomicI64>,
-    alert_emitted_detail_shards: Vec<Mutex<AlertDetailByRule>>,
+    alert_emitted_detail_shards: Vec<AlertDetailShard>,
+    /// Monotonic recency stamp for `alert_emitted_detail` LRU eviction.
+    alert_detail_touch: AtomicU64,
     alert_channel_send_failed_total: AtomicU64,
     alert_sink_dispatch_failed_total: AtomicU64,
     alert_channel_full_total: AtomicU64,
@@ -679,7 +802,7 @@ pub struct RuntimeMetrics {
     rule_flush_seconds: BTreeMap<String, Histogram>,
 }
 
-// `RuntimeMetrics` 的全量 impl（计数/注册/采样/drain）下沉在 `counters` 子模块。
+// `RuntimeMetrics` 的全量 impl（计数/注册/采样/快照）下沉在 `counters` 子模块。
 fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;

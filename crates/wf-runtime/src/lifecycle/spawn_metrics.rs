@@ -73,7 +73,7 @@ pub(crate) async fn dispatch_monitor_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::MetricValue;
+    use crate::metrics::{MetricKind, MetricValue};
 
     fn empty_dispatcher() -> Arc<SinkDispatcher> {
         // 无路由/默认/error/monitor sink 的裸 dispatcher：monitor 派发为 noop。
@@ -129,6 +129,10 @@ mod tests {
             data.field("instance").map(|f| f.get_value().to_string()),
             Some(std::process::id().to_string())
         );
+        assert_eq!(
+            data.field("type").map(|f| f.get_value().to_string()),
+            Some("gauge".to_string())
+        );
         assert!(data.field("stage").is_none());
         assert!(data.field("time").is_none());
     }
@@ -139,6 +143,7 @@ mod tests {
             stage: "receiver".to_string(),
             name: "rows_total".to_string(),
             value: MetricValue::Int(300),
+            kind: MetricKind::Counter,
             label: Some("source-a".to_string()),
             instance: "23456".to_string(),
             labels: vec![
@@ -170,6 +175,10 @@ mod tests {
         assert_eq!(
             data.field("source_type").map(|f| f.get_value().to_string()),
             Some("kafka".to_string())
+        );
+        assert_eq!(
+            data.field("type").map(|f| f.get_value().to_string()),
+            Some("counter".to_string())
         );
         assert!(data.field("stage").is_none());
         assert!(data.field("name").is_none());

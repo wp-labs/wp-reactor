@@ -149,13 +149,13 @@ measure_once() { # $1 = tag  $2 = conf  $3 = 额外 env（形如 "VAR=1 VAR2=0"�
   for i in $(seq 1 2400); do
     APP=$("$PY" - data/metrics.ndjson <<'PYEOF'
 import json, sys
-s = 0
+vals = {}
 for line in open(sys.argv[1], errors='replace'):
     try: o = json.loads(line)
     except Exception: continue
     if o.get('__name__') == 'wf_window_append_total':
-        s += int(o.get('values', 0))
-print(s)
+        vals[o.get('window_name','?')] = int(o.get('values', 0))
+print(sum(vals.values()))
 PYEOF
 )
     LAG=$("$PY" - data/metrics.ndjson <<'PYEOF'
